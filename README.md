@@ -34,25 +34,15 @@ Measured on `ERNIE-5.5-Flash-Preview` (`spark-ernie55:bc9b3c35b`, `2026-11-29`, 
 | **64K** | `65,571` | `18.618 s` | **`3,564.0 tok/s`** | 2 |
 | **128K** | `131,104` | `41.319 s` | **`3,190.0 tok/s`** | 2 |
 
-### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=400`, `T=1.0`, DSpark `k=7`)
-
-**`thinking=false` (direct output, `enable_thinking=false`):**
+### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, DSpark `k=7`)
 
 | Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT / ITL (`p50`/`p95`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **`structured`** (`count 1→200`) | **`135.2 tok/s`** | `116.4` / **`232.8 tok/s`** | `96.5` / **`385.9 tok/s`** | `75.4` / **`603.3 tok/s`** (`8/8`) | `178.2 ms` / `57.9 / 63.1 ms` |
-| **`code`** | **`78.1 tok/s`** | `54.6` / **`103.3 tok/s`** | `44.5` / **`172.8 tok/s`** | `32.5` / **`242.5 tok/s`** (`8/8`) | `220.6 ms` / `60.0 / 66.7 ms` |
-| **`prose`** | **`42.0 tok/s`** | `35.5` / **`69.9 tok/s`** | `31.5` / **`122.8 tok/s`** | `23.7` / **`177.0 tok/s`** (`8/8`) | `220.0 ms` / `49.0 / 58.0 ms` |
+| **`structured`** (`count 1→200`) | **`134.9 tok/s`** | `119.7` / **`239.3 tok/s`** | `92.7` / **`370.6 tok/s`** | `76.0` / **`607.4 tok/s`** (`8/8`) | `176.8 ms` / `58.0 / 65.0 ms` |
+| **`code`** | **`88.5 tok/s`** | `65.1` / **`126.9 tok/s`** | `48.1` / **`169.0 tok/s`** | `35.2` / **`251.9 tok/s`** (`8/8`) | `242.1 ms` / `62.7 / 70.8 ms` |
+| **`prose`** | **`44.6 tok/s`** | `37.8` / **`70.9 tok/s`** | `29.7` / **`105.2 tok/s`** | `23.0` / **`155.8 tok/s`** (`8/8`) | `219.1 ms` / `49.0 / 56.6 ms` |
 
-**`thinking=true` (reasoning enabled, `T=1.0`):**
-
-| Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT / ITL (`p50`/`p95`) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **`structured`** (`count 1→200`) | **`60.4 tok/s`** | `67.7` / **`127.2 tok/s`** | `63.4` / **`182.9 tok/s`** | `49.8` / **`312.9 tok/s`** (`8/8`) | `181.5 ms` / `55.0 / 63.9 ms` |
-| **`code`** | **`34.1 tok/s`** | `28.3` / **`55.7 tok/s`** | `25.0` / **`95.5 tok/s`** | `19.0` / **`129.2 tok/s`** (`8/8`) | `249.9 ms` / `51.1 / 61.9 ms` |
-| **`prose`** | **`35.2 tok/s`** | `33.9` / **`67.6 tok/s`** | `27.3` / **`106.7 tok/s`** | `21.7` / **`167.7 tok/s`** (`8/8`) | `185.0 ms` / `49.2 / 129.0 ms` |
-
-> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). At `C=8`, ITL `p50`/`p95` is `93.8–134.4 ms` / `108.5–152.0 ms` (`thinking=false`) and `98.2–121.2 ms` / `116.1–139.6 ms` (`thinking=true`).*
+> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). At `C=8`, ITL `p50`/`p95` is `95.1–147.2 ms` / `110.5–195.4 ms`.*
 
 ### Memory & Integrity Verification
 
@@ -114,7 +104,7 @@ To disable speculative decoding, run `NO_SPEC=1 ./scripts/tp2.sh up`.
 ### 4. Verify & Benchmark
 
 ```bash
-python3 tools/bench_sparkdash_protocol.py --url http://<api-host>:8100 --mode all --thinking both
+python3 tools/bench_sparkdash_protocol.py --url http://<api-host>:8100 --mode all
 python3 tools/bench_ernie.py --url http://<api-host>:8100
 python3 tools/quality_gate.py collect --url http://<api-host>:8100 --max-tokens 256 --out run.json
 ```

@@ -64,6 +64,7 @@ def stream_chat(
     *,
     max_tokens: int,
     temperature: float,
+    top_p: float = 0.95,
     thinking: bool | None = None,
     timeout: float = 360.0,
 ) -> dict[str, Any]:
@@ -72,7 +73,7 @@ def stream_chat(
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": temperature,
-        "top_p": 1.0,
+        "top_p": top_p,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
@@ -220,6 +221,7 @@ def run_decode_bench(
     thinking_modes: list[bool],
     max_tokens: int,
     temperature: float,
+    top_p: float = 0.95,
 ) -> list[dict[str, Any]]:
     print("\n=== DecodeBench (sparkDash protocol) ===")
     # Warmup
@@ -229,6 +231,7 @@ def run_decode_bench(
         "Count from 1 to 10.",
         max_tokens=32,
         temperature=temperature,
+        top_p=top_p,
         thinking=False,
     )
 
@@ -239,7 +242,7 @@ def run_decode_bench(
     ]
     out_rows = []
     for thinking in thinking_modes:
-        print(f"\n--- thinking={str(thinking).lower()} (max_tokens={max_tokens}, T={temperature}) ---")
+        print(f"\n--- thinking={str(thinking).lower()} (max_tokens={max_tokens}, T={temperature}, top_p={top_p}) ---")
         for ptype, conc_list in plan:
             base_prompt = DECODE_PROMPTS[ptype]
             for c in conc_list:
@@ -254,6 +257,7 @@ def run_decode_bench(
                                 p,
                                 max_tokens=max_tokens,
                                 temperature=temperature,
+                                top_p=top_p,
                                 thinking=thinking,
                             ),
                             prompts,
@@ -297,9 +301,10 @@ def main() -> None:
     ap.add_argument("--url", default="http://127.0.0.1:8100", help="OpenAI-compatible base URL")
     ap.add_argument("--model", default="ernie", help="Served model ID")
     ap.add_argument("--mode", choices=("all", "prefill", "decode"), default="all")
-    ap.add_argument("--thinking", choices=("false", "true", "both"), default="both")
-    ap.add_argument("--max-tokens", type=int, default=400)
+    ap.add_argument("--thinking", choices=("false", "true", "both"), default="false")
+    ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument(
         "--sizes",
         default="4096,8192,16384,32768,65536,131072",
@@ -312,7 +317,7 @@ def main() -> None:
     if args.mode in ("all", "decode"):
         modes = [False, True] if args.thinking == "both" else [args.thinking == "true"]
         summary["decode"] = run_decode_bench(
-            args.url, args.model, modes, args.max_tokens, args.temperature
+            args.url, args.model, modes, args.max_tokens, args.temperature, args.top_p
         )
     if args.mode in ("all", "prefill"):
         sizes = [int(x.strip()) for x in args.sizes.split(",") if x.strip()]
