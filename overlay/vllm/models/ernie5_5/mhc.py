@@ -8,6 +8,7 @@ runs the kernels in ``mhc_kernels`` (RMS factor ``1 / (sqrt(mean) + eps)``).
 """
 
 import functools
+import os
 import torch
 
 from vllm.model_executor.kernels.mhc.tilelang import (
@@ -18,6 +19,15 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 _MHC_L2_TILE_ROWS = 384
 _MHC_TAIL_SCRATCH: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_INVARIANT_PREFILL_MISC = (
+    os.environ.get("SPARK_ERNIE_INVARIANT_PREFILL_MISC", "1") != "0"
+)
+_STRICT_PREFILL_INVARIANCE = (
+    os.environ.get("SPARK_ERNIE_STRICT_PREFILL_INVARIANCE", "0") != "0"
+)
+_MHC_UNIFIED_ALL_M = (
+    os.environ.get("SPARK_ERNIE_MHC_UNIFIED_ALL_M", "0") != "0"
+)
 
 
 @functools.lru_cache(maxsize=16)
@@ -412,7 +422,17 @@ def mhc_fused_post_pre_tilelang(
     post_layer_mix_flat = post_layer_mix.view(num_tokens, hc_mult)
     comb_res_mix_flat = comb_res_mix.view(num_tokens, hc_mult, hc_mult)
 
-    fused_config = mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
+    unified_mhc_all_m = (
+        (_STRICT_PREFILL_INVARIANCE or _MHC_UNIFIED_ALL_M)
+        and hc_mult == 4
+        and hidden_size % 256 == 0
+        and residual_flat.is_cuda
+    )
+    fused_config = (
+        None
+        if unified_mhc_all_m
+        else mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
+    )
 
     post_mix_cur = torch.empty(
         num_tokens,
@@ -468,6 +488,7 @@ def mhc_fused_post_pre_tilelang(
             hc_mult == 4
             and hidden_size % 256 == 0
             and num_tokens > 512
+            and not _STRICT_PREFILL_INVARIANCE
             and norm_weight is not None
             and residual_flat.is_cuda
         ):
@@ -601,7 +622,12 @@ def mhc_fused_post_pre_tilelang(
                 if extra_pair is not None
                 else x_flat
             )
-            if hc_mult == 4 and hidden_size % 256 == 0 and num_tokens >= 256:
+            prefill_mhc_min = (
+                1
+                if (_STRICT_PREFILL_INVARIANCE or _MHC_UNIFIED_ALL_M)
+                else (65 if _INVARIANT_PREFILL_MISC else 256)
+            )
+            if hc_mult == 4 and hidden_size % 256 == 0 and num_tokens >= prefill_mhc_min:
                 from vllm.models.ernie5_5.nvidia.mhc_prefill import (
                     mhc_post_project_prefill,
                 )

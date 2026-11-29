@@ -126,6 +126,15 @@ INDEXER_QUANT_BLOCK = 128
 _BATCH_INVARIANT_VERIFY = (
     os.environ.get("SPARK_ERNIE_BATCH_INVARIANT_VERIFY", "1") != "0"
 )
+_INVARIANT_PREFILL_DENSE = (
+    os.environ.get("SPARK_ERNIE_INVARIANT_PREFILL_DENSE", "1") != "0"
+)
+_INVARIANT_PREFILL_MISC = (
+    os.environ.get("SPARK_ERNIE_INVARIANT_PREFILL_MISC", "1") != "0"
+)
+_STRICT_PREFILL_INVARIANCE = (
+    os.environ.get("SPARK_ERNIE_STRICT_PREFILL_INVARIANCE", "0") != "0"
+)
 
 
 def hadamard_rows(x: torch.Tensor, *, inplace: bool = False) -> torch.Tensor:
@@ -306,7 +315,12 @@ class VHAPostMix(nn.Module):
             and head_dim % 256 == 0
         ):
             bd = 256
-            if self.tp_size == 2 and head_dim in (256, 512) and num_tokens > 64:
+            if (
+                self.tp_size == 2
+                and head_dim in (256, 512)
+                and num_tokens > 64
+                and not _STRICT_PREFILL_INVARIANCE
+            ):
                 from vllm.distributed import get_tp_group
                 from vllm.utils.torch_utils import current_stream
 
@@ -1518,34 +1532,101 @@ class Ernie5_5Compressor(DeepseekCompressor):
         return True
 
     def declare_kernels(self) -> None:
-        pw = getattr(self, "_packed_wkv_wgate", None)
-        if pw is None:
-            return
         import tilelang.language as T
 
         from vllm.models.deepseek_v4_1.tilelang import prepare
+        from vllm.models.deepseek_v4_1.tilelang.gemm import bf16_gemm, bf16_gemm_decode
         from vllm.models.deepseek_v4_1.tilelang.vocab import packed_vocab_projection
 
         n, k = self.fused_wkv_wgate.weight.shape
-        base = pw.exponent_base
-        kw = {
-            "block_M": 16,
-            "block_N": 16,
-            "num_stages": 2,
-            "threads": 64,
-            "step_groups": 2,
-            "out_dtype": T.float32,
-        }
+        calls: list = []
+        bf16_dec_call = None
+        bf16_pref_call = None
+        if (
+            (_INVARIANT_PREFILL_MISC or _STRICT_PREFILL_INVARIANCE)
+            and self.fused_wkv_wgate.weight.dtype == torch.bfloat16
+            and n % 64 == 0
+            and k % 64 == 0
+        ):
+            if _STRICT_PREFILL_INVARIANCE:
+                bf16_dec_call = prepare.call(
+                    bf16_gemm_decode,
+                    n,
+                    k,
+                    block_M=16,
+                    block_N=64,
+                    block_K=64,
+                    num_stages=3,
+                    threads=128,
+                    out_dtype=T.float32,
+                )
+                calls.append(bf16_dec_call)
+            bf16_pref_call = prepare.call(
+                bf16_gemm,
+                n,
+                k,
+                block_M=64,
+                block_N=min(128, n),
+                block_K=64,
+                num_stages=3,
+                threads=128,
+                out_dtype=T.float32,
+            )
+            calls.append(bf16_pref_call)
+
+        pw = getattr(self, "_packed_wkv_wgate", None)
+        packed_call = None
+        if pw is not None:
+            base = pw.exponent_base
+            kw = {
+                "block_M": 16,
+                "block_N": 16,
+                "num_stages": 2,
+                "threads": 64,
+                "step_groups": 2,
+                "out_dtype": T.float32,
+            }
+            packed_call = (packed_vocab_projection, (n, k, base), kw)
+            calls.append(packed_call)
+
+        if not calls:
+            return
 
         def bind() -> None:
-            self._packed_wkv_wgate_kernel = packed_vocab_projection(n, k, base, **kw)
+            if bf16_dec_call is not None:
+                self._bf16_wkv_dec_kernel = prepare.launch(bf16_dec_call)
+            if bf16_pref_call is not None:
+                self._bf16_wkv_pref_kernel = prepare.launch(bf16_pref_call)
+            if packed_call is not None:
+                self._packed_wkv_wgate_kernel = packed_vocab_projection(
+                    n, k, pw.exponent_base, **kw
+                )
 
-        prepare.declare(
-            lambda: [(packed_vocab_projection, (n, k, base), kw)],
-            bind=bind,
-        )
+        prepare.declare(lambda: calls, bind=bind)
 
     def project_kv_score(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            (_INVARIANT_PREFILL_MISC or _STRICT_PREFILL_INVARIANCE)
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_cuda
+        ):
+            ker_bf16 = None
+            if hidden_states.shape[0] <= 64 and _STRICT_PREFILL_INVARIANCE:
+                ker_bf16 = getattr(self, "_bf16_wkv_dec_kernel", None)
+            elif hidden_states.shape[0] > 64:
+                ker_bf16 = getattr(self, "_bf16_wkv_pref_kernel", None)
+            if ker_bf16 is not None:
+                x_c = hidden_states.contiguous()
+                w = self.fused_wkv_wgate.weight
+                if not w.is_contiguous():
+                    w = w.contiguous()
+                out = torch.empty(
+                    (x_c.shape[0], w.shape[0]),
+                    dtype=torch.float32,
+                    device=x_c.device,
+                )
+                ker_bf16(x_c, w, out)
+                return out
         ker = getattr(self, "_packed_wkv_wgate_kernel", None)
         max_packed_rows = 64 if _BATCH_INVARIANT_VERIFY else 16
         if (
@@ -1663,51 +1744,25 @@ def _inv_rope_mxfp8_cast_kernel(
 
 
 _WO_A_DECODE_KERNELS: dict[tuple[int, int, int, int], object] = {}
+_WO_A_PREFILL_KERNELS: dict[tuple[int, int, int], object] = {}
 
 
-def _tilelang_wo_a_decode(
+def _run_inv_rope_mxfp8_cast(
     o: torch.Tensor,
     positions: torch.Tensor,
     cos_sin_cache: torch.Tensor,
-    wo_a: nn.Module,
+    xq: torch.Tensor,
+    xsf: torch.Tensor,
     *,
-    n_groups: int,
     nope_dim: int,
     rope_dim: int,
-    o_lora_rank: int,
-) -> torch.Tensor:
-    """In-place inverse RoPE + TileLang grouped MXFP8 decode GEMM for HCA ``wo_a``."""
+) -> None:
+    """Apply in-place inverse RoPE on ``o`` and cast rows into ``(xq, xsf)``."""
     from vllm.models.deepseek_v4_1.tilelang import pdl
-    from vllm.models.deepseek_v4_1.tilelang.gemm import (
-        DECODE_TILE_ROWS,
-        mxfp8_gemm_decode,
-        scale_words,
-    )
 
     num_tokens, num_heads, head_dim = o.shape
     half_rope = rope_dim // 2
     width = num_heads * head_dim
-    k = width // n_groups
-    block_M = next(h for h in DECODE_TILE_ROWS if num_tokens <= h)
-    key = (o_lora_rank, k, n_groups, block_M)
-    ker = _WO_A_DECODE_KERNELS.get(key)
-    if ker is None:
-        ker = mxfp8_gemm_decode(
-            o_lora_rank,
-            k,
-            block_M=block_M,
-            block_N=64,
-            block_K=256,
-            num_stages=2,
-            threads=128,
-            padded_rows=True,
-            groups=n_groups,
-        )
-        _WO_A_DECODE_KERNELS[key] = ker
-    xq = torch.empty((block_M, width), dtype=torch.float8_e4m3fn, device=o.device)
-    xsf = torch.empty(
-        (block_M, 4 * scale_words(width)), dtype=torch.uint8, device=o.device
-    )
     if head_dim == 512 and nope_dim == 448 and rope_dim == 64:
         if num_tokens > 0:
             sf_i32 = xsf.view(torch.int32)
@@ -1726,7 +1781,8 @@ def _tilelang_wo_a_decode(
                 HALF_ROPE=half_rope,
                 num_warps=4,
             )
-    else:
+        return
+    if num_tokens > 0:
         _inv_rope_inplace_kernel[(num_tokens, num_heads)](
             o,
             positions,
@@ -1749,6 +1805,101 @@ def _tilelang_wo_a_decode(
             use_packed_ue8m0=True,
             out=(xq[:num_tokens], xsf[:num_tokens]),
         )
+
+
+def _tilelang_wo_a_decode(
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    wo_a: nn.Module,
+    *,
+    n_groups: int,
+    nope_dim: int,
+    rope_dim: int,
+    o_lora_rank: int,
+) -> torch.Tensor:
+    """In-place inverse RoPE + TileLang grouped MXFP8 decode GEMM for HCA ``wo_a``."""
+    from vllm.models.deepseek_v4_1.tilelang.gemm import (
+        DECODE_TILE_ROWS,
+        mxfp8_gemm_decode,
+        scale_words,
+    )
+
+    num_tokens, num_heads, head_dim = o.shape
+    width = num_heads * head_dim
+    k = width // n_groups
+    block_M = next(h for h in DECODE_TILE_ROWS if num_tokens <= h)
+    key = (o_lora_rank, k, n_groups, block_M)
+    ker = _WO_A_DECODE_KERNELS.get(key)
+    if ker is None:
+        ker = mxfp8_gemm_decode(
+            o_lora_rank,
+            k,
+            block_M=block_M,
+            block_N=64,
+            block_K=256,
+            num_stages=2,
+            threads=128,
+            padded_rows=True,
+            groups=n_groups,
+        )
+        _WO_A_DECODE_KERNELS[key] = ker
+    xq = torch.empty((block_M, width), dtype=torch.float8_e4m3fn, device=o.device)
+    xsf = torch.empty(
+        (block_M, 4 * scale_words(width)), dtype=torch.uint8, device=o.device
+    )
+    _run_inv_rope_mxfp8_cast(
+        o, positions, cos_sin_cache, xq, xsf, nope_dim=nope_dim, rope_dim=rope_dim
+    )
+    out = torch.empty((num_tokens, n_groups * o_lora_rank), dtype=o.dtype, device=o.device)
+    ker(
+        xq,
+        wo_a.tilelang_weight.view(n_groups * o_lora_rank, k),
+        xsf.view(torch.uint32),
+        wo_a.tilelang_weight_sf,
+        out,
+    )
+    return out
+
+
+def _tilelang_wo_a_prefill(
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    wo_a: nn.Module,
+    *,
+    n_groups: int,
+    nope_dim: int,
+    rope_dim: int,
+    o_lora_rank: int,
+) -> torch.Tensor:
+    """In-place inverse RoPE + TileLang grouped MXFP8 prefill GEMM for HCA ``wo_a``."""
+    from vllm.models.deepseek_v4_1.tilelang.gemm import (
+        fp8_prefill_config,
+        mxfp8_gemm,
+        scale_words,
+    )
+
+    num_tokens, num_heads, head_dim = o.shape
+    width = num_heads * head_dim
+    k = width // n_groups
+    key = (o_lora_rank, k, n_groups)
+    ker = _WO_A_PREFILL_KERNELS.get(key)
+    if ker is None:
+        ker = mxfp8_gemm(
+            o_lora_rank,
+            k,
+            groups=n_groups,
+            **fp8_prefill_config(o_lora_rank, k, groups=n_groups),
+        )
+        _WO_A_PREFILL_KERNELS[key] = ker
+    xq = torch.empty((num_tokens, width), dtype=torch.float8_e4m3fn, device=o.device)
+    xsf = torch.empty(
+        (num_tokens, 4 * scale_words(width)), dtype=torch.uint8, device=o.device
+    )
+    _run_inv_rope_mxfp8_cast(
+        o, positions, cos_sin_cache, xq, xsf, nope_dim=nope_dim, rope_dim=rope_dim
+    )
     out = torch.empty((num_tokens, n_groups * o_lora_rank), dtype=o.dtype, device=o.device)
     ker(
         xq,
@@ -2319,11 +2470,10 @@ class Ernie5_5HCAAttentionMixin:
                 return sp.reduce_scatter(partial)
 
             return _sp_wo_b
-        if self._fused_wo_b is not None and gate.shape[0] > 64:
-            return lambda z: self._fused_wo_b(z, gate)
         l2pf_ffn = getattr(self, "_l2pf_ffn", None)
         if (
-            0 < gate.shape[0] <= 64
+            gate.shape[0] > 0
+            and (gate.shape[0] <= 64 or _INVARIANT_PREFILL_DENSE or _STRICT_PREFILL_INVARIANCE)
             and gate.dtype == torch.bfloat16
             and gate.shape[-1] % 128 == 0
             and getattr(self.wo_b, "tilelang_groups", 0) == 1
@@ -2331,10 +2481,12 @@ class Ernie5_5HCAAttentionMixin:
             from vllm.models.deepseek_v4_1.tilelang.linear import provide_mxfp8
 
             apply_sig = self._fused_wo_b is not None
-            if l2pf_ffn is not None and self.wo_b.reduce_results:
+            if l2pf_ffn is not None and gate.shape[0] <= 64 and self.wo_b.reduce_results:
                 from vllm.models.deepseek_v4_1 import l2_prefetch
 
                 def _mxfp8_l2pf_wo_b(z: torch.Tensor) -> torch.Tensor:
+                    if z.ndim == 3:
+                        z = z.transpose(0, 1).reshape(-1, gate.shape[-1]).contiguous()
                     mxfp8_z = _gated_mxfp8_cast(z, gate, apply_sigmoid=apply_sig)
                     with provide_mxfp8(mxfp8_z):
                         partial = self.wo_b.quant_method.apply(
@@ -2346,11 +2498,17 @@ class Ernie5_5HCAAttentionMixin:
                 return _mxfp8_l2pf_wo_b
 
             def _mxfp8_wo_b(z: torch.Tensor) -> torch.Tensor:
+                if z.ndim == 3:
+                    if self._fused_wo_b is not None and not _STRICT_PREFILL_INVARIANCE:
+                        return self._fused_wo_b(z, gate)
+                    z = z.transpose(0, 1).reshape(-1, gate.shape[-1]).contiguous()
                 mxfp8_z = _gated_mxfp8_cast(z, gate, apply_sigmoid=apply_sig)
                 with provide_mxfp8(mxfp8_z):
                     return self.wo_b(mxfp8_z.rows)
 
             return _mxfp8_wo_b
+        if self._fused_wo_b is not None and gate.shape[0] > 64:
+            return lambda z: self._fused_wo_b(z, gate)
         g = torch.sigmoid(gate) if self._fused_wo_b is not None else gate
         if l2pf_ffn is not None and g.shape[0] <= 64 and self.wo_b.reduce_results:
             from vllm.models.deepseek_v4_1 import l2_prefetch
@@ -3214,6 +3372,7 @@ class Ernie5_5HCAAttentionMixin:
             )
         tp2_vha_fast = (
             not self._fuse_vha_quant
+            and not _STRICT_PREFILL_INVARIANCE
             and orig_dtype == torch.bfloat16
             and num_tokens > 64
             and self.wo_a.weight.dtype == torch.float8_e4m3fn
@@ -3249,8 +3408,14 @@ class Ernie5_5HCAAttentionMixin:
                 from vllm.models.deepseek_v4_1 import l2_prefetch
 
                 l2_prefetch.issue(l2pf_wo, num_tokens)
+            use_tl_qr_cast = (
+                0 < num_tokens <= 64
+                or _STRICT_PREFILL_INVARIANCE
+                or (sp is None and _INVARIANT_PREFILL_DENSE)
+            )
             if (
                 num_tokens > 64
+                and not use_tl_qr_cast
                 and self.indexer is None
                 and qr_scale is None
                 and qr.dtype == torch.bfloat16
@@ -3309,7 +3474,8 @@ class Ernie5_5HCAAttentionMixin:
                             aux_stream,
                         )
             elif (
-                0 < num_tokens <= 64
+                num_tokens > 0
+                and use_tl_qr_cast
                 and self.indexer is None
                 and qr_scale is None
                 and qr.ndim == 2
@@ -3429,12 +3595,14 @@ class Ernie5_5HCAAttentionMixin:
         if (
             o.is_cuda
             and o.dtype == torch.bfloat16
-            and 0 < num_tokens <= 64
+            and num_tokens > 0
+            and (num_tokens <= 64 or _INVARIANT_PREFILL_DENSE or _STRICT_PREFILL_INVARIANCE)
             and hasattr(self.wo_a, "tilelang_weight_sf")
             and self.rope_head_dim % 2 == 0
             and triton.next_power_of_2(self.rope_head_dim // 2) == self.rope_head_dim // 2
         ):
-            z = _tilelang_wo_a_decode(
+            wo_a_fn = _tilelang_wo_a_decode if num_tokens <= 64 else _tilelang_wo_a_prefill
+            z = wo_a_fn(
                 o,
                 positions,
                 self.rotary_emb.cos_sin_cache,
@@ -3619,7 +3787,11 @@ def merge_swa_topk(
     num_tokens = positions.shape[0]
     if num_tokens == 0:
         return
-    if _BATCH_INVARIANT_VERIFY and num_tokens <= 64 and topk_indices.is_cuda:
+    if (
+        _BATCH_INVARIANT_VERIFY
+        and (num_tokens <= 64 or _STRICT_PREFILL_INVARIANCE)
+        and topk_indices.is_cuda
+    ):
         # Canonicalize persistent_topk output order across decode/verify batch
         # sizes so FP32 reduction order in dsa_sm120_forward is M-invariant.
         # Map -1 padding to INT32_MAX so valid indices sort to the front;
@@ -4225,18 +4397,22 @@ def _linear_splitk_reduce_kernel(
     tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-def _wk_proj_batch_invariant(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """Batch-invariant fixed split-K BF16 linear for M <= 64."""
+_WK_SPLITK_PARTIALS_LARGE: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _wk_proj_launch(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    partials: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    block_m: int,
+    split_k: int = 8,
+) -> None:
     M, K = x.shape
     N = weight.shape[0]
-    split_k = 8
-    partials_buf = _WK_SPLITK_PARTIALS.get((x.device, N))
-    if partials_buf is None:
-        partials_buf = torch.empty((split_k, 64, N), dtype=torch.float32, device=x.device)
-        _WK_SPLITK_PARTIALS[(x.device, N)] = partials_buf
-    p = partials_buf[:, :M, :]
-    out = torch.empty((M, N), dtype=x.dtype, device=x.device)
-    grid1 = (triton.cdiv(M, 16) * triton.cdiv(N, 32), split_k)
+    p = partials[:, :M, :]
+    grid1 = (triton.cdiv(M, block_m) * triton.cdiv(N, 32), split_k)
     _linear_splitk_stage1_kernel[grid1](
         x,
         weight,
@@ -4252,13 +4428,13 @@ def _wk_proj_batch_invariant(x: torch.Tensor, weight: torch.Tensor) -> torch.Ten
         p.stride(1),
         p.stride(2),
         SPLIT_K=split_k,
-        BLOCK_M=16,
+        BLOCK_M=block_m,
         BLOCK_N=32,
         BLOCK_K=64,
         num_warps=4,
         num_stages=2,
     )
-    grid2 = (triton.cdiv(M, 16), triton.cdiv(N, 64))
+    grid2 = (triton.cdiv(M, block_m), triton.cdiv(N, 64))
     _linear_splitk_reduce_kernel[grid2](
         p,
         out,
@@ -4270,10 +4446,44 @@ def _wk_proj_batch_invariant(x: torch.Tensor, weight: torch.Tensor) -> torch.Ten
         out.stride(0),
         out.stride(1),
         SPLIT_K=split_k,
-        BLOCK_M=16,
+        BLOCK_M=block_m,
         BLOCK_N=64,
         num_warps=4,
     )
+
+
+def _wk_proj_batch_invariant(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Batch-invariant fixed split-K BF16 linear across all M."""
+    M, _ = x.shape
+    N = weight.shape[0]
+    split_k = 8
+    out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+    if M <= 64:
+        partials_buf = _WK_SPLITK_PARTIALS.get((x.device, N))
+        if partials_buf is None:
+            partials_buf = torch.empty(
+                (split_k, 64, N), dtype=torch.float32, device=x.device
+            )
+            _WK_SPLITK_PARTIALS[(x.device, N)] = partials_buf
+        _wk_proj_launch(x, weight, partials_buf, out, block_m=16, split_k=split_k)
+        return out
+    chunk = 1024
+    large_buf = _WK_SPLITK_PARTIALS_LARGE.get((x.device, N))
+    if large_buf is None:
+        large_buf = torch.empty(
+            (split_k, chunk, N), dtype=torch.float32, device=x.device
+        )
+        _WK_SPLITK_PARTIALS_LARGE[(x.device, N)] = large_buf
+    for start in range(0, M, chunk):
+        end = min(start + chunk, M)
+        _wk_proj_launch(
+            x[start:end],
+            weight,
+            large_buf,
+            out[start:end],
+            block_m=64,
+            split_k=split_k,
+        )
     return out
 
 
@@ -4406,7 +4616,11 @@ class Ernie5_5Indexer(nn.Module):
             _BATCH_INVARIANT_VERIFY
             and _is_sm12()
             and hidden_states.is_cuda
-            and hidden_states.shape[0] <= 64
+            and (
+                hidden_states.shape[0] <= 64
+                or _INVARIANT_PREFILL_MISC
+                or _STRICT_PREFILL_INVARIANCE
+            )
             and hidden_states.shape[1] % 64 == 0
             and self.wk_weights_proj.weight.shape[0] % 32 == 0
             and hidden_states.dtype == torch.bfloat16
@@ -5009,8 +5223,14 @@ class Ernie5_5DSAAttention(nn.Module):
                 [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
             )
             q_c = self.q_a_layernorm(q_c)
+            use_tl_qc_cast = (
+                0 < num_tokens <= 64
+                or _STRICT_PREFILL_INVARIANCE
+                or (sp is None and _INVARIANT_PREFILL_DENSE)
+            )
             if (
                 num_tokens > 64
+                and not use_tl_qc_cast
                 and q_c.dtype == torch.bfloat16
                 and can_use_prequant_fp8(self.q_b_proj)
                 and can_use_prequant_fp8(self.o_gate)
@@ -5029,7 +5249,8 @@ class Ernie5_5DSAAttention(nn.Module):
                     )
             elif (
                 sp is None
-                and 0 < num_tokens <= 64
+                and num_tokens > 0
+                and use_tl_qc_cast
                 and q_c.ndim == 2
                 and q_c.dtype == torch.bfloat16
                 and getattr(self.q_b_proj, "tilelang_groups", 0) == 1
@@ -5405,11 +5626,10 @@ class Ernie5_5DSAAttention(nn.Module):
                     self.wo_b, o_flat * torch.sigmoid(gate), None
                 )
             return sp.reduce_scatter(partial)
-        if self._fused_wo_b is not None and num_tokens > 64:
-            return self._fused_wo_b(o.flatten(1), gate)
         l2pf_ffn = getattr(self, "_l2pf_ffn", None)
         if (
-            0 < num_tokens <= 64
+            num_tokens > 0
+            and (num_tokens <= 64 or _INVARIANT_PREFILL_DENSE or _STRICT_PREFILL_INVARIANCE)
             and o.dtype == torch.bfloat16
             and gate.shape[-1] % 128 == 0
             and getattr(self.wo_b, "tilelang_groups", 0) == 1
@@ -5417,7 +5637,7 @@ class Ernie5_5DSAAttention(nn.Module):
             from vllm.models.deepseek_v4_1.tilelang.linear import provide_mxfp8
 
             mxfp8_z = _gated_mxfp8_cast(o.flatten(1), gate, apply_sigmoid=True)
-            if l2pf_ffn is not None and self.wo_b.reduce_results:
+            if l2pf_ffn is not None and num_tokens <= 64 and self.wo_b.reduce_results:
                 from vllm.models.deepseek_v4_1 import l2_prefetch
 
                 with provide_mxfp8(mxfp8_z):
@@ -5428,6 +5648,8 @@ class Ernie5_5DSAAttention(nn.Module):
                 return tensor_model_parallel_all_reduce(partial)
             with provide_mxfp8(mxfp8_z):
                 return self.wo_b(mxfp8_z.rows)
+        if self._fused_wo_b is not None and num_tokens > 64:
+            return self._fused_wo_b(o.flatten(1), gate)
         if l2pf_ffn is not None and num_tokens <= 64 and self.wo_b.reduce_results:
             from vllm.models.deepseek_v4_1 import l2_prefetch
 

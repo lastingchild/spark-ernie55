@@ -9,9 +9,14 @@ into online softmax.
 """
 
 import functools
+import os
 import tilelang
 import tilelang.language as T
 import torch
+
+_STRICT_PREFILL_INVARIANCE = (
+    os.environ.get("SPARK_ERNIE_STRICT_PREFILL_INVARIANCE", "0") != "0"
+)
 
 NOPE_DIM = 512
 ROPE_DIM = 64
@@ -801,7 +806,7 @@ def dsa_sm120_forward(
     extend_k, decode_k, merge_k, num_segs = _get_dsa_kernels(
         heads, capacity, float(sm_scale)
     )
-    if rows <= 64:
+    if rows <= 64 and not _STRICT_PREFILL_INVARIANCE:
         out = torch.empty((rows, heads, NOPE_DIM), dtype=q.dtype, device=q.device)
         partial = torch.empty(
             (rows, num_segs, heads, NOPE_DIM), dtype=torch.float32, device=q.device

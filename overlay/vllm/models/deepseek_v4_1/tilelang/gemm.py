@@ -3154,21 +3154,38 @@ def fp8_decode_config(
     return config
 
 
-def fp8_prefill_config(N: int, K: int, groups: int = 1) -> dict:
-    """Prefill tile of an (N, K) block-32 FP8 projection.
+PREFILL_FP8_CONFIGS: dict[tuple[int, ...], dict] = {
+    # ERNIE 5.5 Flash TP2 dense & grouped wo_a prefill tiles (SM121 sweep, 2026-11-29).
+    # Keeps block_K=128 (0.00e+00 bit-exact vs decode_rows).
+    (16384, 1024): dict(swizzle_panel=6),
+    (6144, 4096): dict(swizzle_panel=6),
+    (14336, 4096): dict(swizzle_panel=6),
+    (4096, 4096): dict(swizzle_panel=6),
+    (4096, 8192): dict(swizzle_panel=6),
+    (4096, 7168): dict(swizzle_panel=6),
+    (1536, 4096): dict(swizzle_panel=8),
+    (1024, 4096): dict(swizzle_panel=8),
+    (1600, 4096): dict(swizzle_panel=0),
+    (8192, 1024): dict(swizzle_panel=0),
+    (4096, 1024): dict(swizzle_panel=0),
+    (2048, 4096): dict(swizzle_panel=0),
+    (4096, 2048): dict(swizzle_panel=0),
+    (1024, 4096, 4): dict(swizzle_panel=6),
+}
 
-    A weight larger than L2 (the DSpark main projection, 39 MB at TP4) is
-    re-read from DRAM by every row of tiles in launch order; panels of eight N
-    tiles made a 33 MB projection's 4096-row GEMM three times faster. Smaller
-    weights stay in L2 either way and run fastest unswizzled.
-    """
+
+def fp8_prefill_config(N: int, K: int, groups: int = 1) -> dict:
+    """Prefill tile of an (N, K) block-32 FP8 projection."""
     if torch.cuda.is_available():
         device = torch.cuda.current_device()
         l2_bytes = torch.cuda.get_device_properties(device).L2_cache_size
     else:
         l2_bytes = 24 * 1024 * 1024
-    swizzle_panel = 8 if l2_bytes < groups * N * K else 0
-    return dict(default_config(DECODE_ROWS + 1, K), swizzle_panel=swizzle_panel)
+    swizzle_panel = 6 if l2_bytes // 2 < groups * N * K else 0
+    config = dict(default_config(DECODE_ROWS + 1, K), swizzle_panel=swizzle_panel)
+    key = (N, K) if groups == 1 else (N, K, groups)
+    config.update(PREFILL_FP8_CONFIGS.get(key, {}))
+    return config
 
 
 def default_config(M: int, K: int) -> dict:

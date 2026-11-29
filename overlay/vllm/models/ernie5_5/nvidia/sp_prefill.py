@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import functools
+import os
 from typing import Any, Iterator
 
 import torch
@@ -3052,7 +3053,14 @@ def current_sp() -> ErnieSPRows | None:
     return _CURRENT_SP.get()
 
 
+_STRICT_PREFILL_INVARIANCE = (
+    os.environ.get("SPARK_ERNIE_STRICT_PREFILL_INVARIANCE", "0") != "0"
+)
+
+
 def should_use_sp(num_tokens: int) -> bool:
+    if _STRICT_PREFILL_INVARIANCE:
+        return False
     if num_tokens <= SP_MIN_TOKENS:
         return False
     if torch.cuda.is_current_stream_capturing():

@@ -20,6 +20,7 @@ rest of the batch.
 """
 
 from collections.abc import Callable
+import os
 from pathlib import Path
 
 import torch
@@ -241,6 +242,9 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
                 situ_linear_beta=self.moe_config.activation_situ_linear_beta,
                 prefill_block_M=96,
                 prefill_swizzle_panel=6,
+                prefill_gate_up_threads=int(
+                    os.environ.get("SPARK_ERNIE_MOE_PREFILL_THREADS", "256")
+                ),
                 num_stages=3,
                 down_num_stages=3,
                 decode_num_stages=2,

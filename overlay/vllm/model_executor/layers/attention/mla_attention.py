@@ -435,6 +435,12 @@ def _detect_output_quant_key(
 _BATCH_INVARIANT_VERIFY = (
     os.environ.get("SPARK_ERNIE_BATCH_INVARIANT_VERIFY", "1") != "0"
 )
+_INVARIANT_PREFILL_MISC = (
+    os.environ.get("SPARK_ERNIE_INVARIANT_PREFILL_MISC", "1") != "0"
+)
+_STRICT_PREFILL_INVARIANCE = (
+    os.environ.get("SPARK_ERNIE_STRICT_PREFILL_INVARIANCE", "0") != "0"
+)
 
 
 @triton.jit
@@ -511,14 +517,20 @@ def _bmm_with_disjoint_batches(
     if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
         if (
             _BATCH_INVARIANT_VERIFY
-            and lhs.shape[1] <= 64
+            and (lhs.shape[1] <= 64 or _INVARIANT_PREFILL_MISC or _STRICT_PREFILL_INVARIANCE)
             and lhs.dtype == torch.bfloat16
             and rhs.dtype == torch.bfloat16
             and out.dtype == torch.bfloat16
         ):
             B, M, K = lhs.shape
             N = rhs.shape[2]
-            grid = (B, triton.cdiv(M, 16) * triton.cdiv(N, 64))
+            if M <= 64:
+                bm, nw, ns = 16, 4, 3
+            elif N >= 512:
+                bm, nw, ns = 64, 4, 3
+            else:
+                bm, nw, ns = 64, 8, 2
+            grid = (B, triton.cdiv(M, bm) * triton.cdiv(N, 64))
             _bmm_small_m_invariant_kernel[grid](
                 lhs,
                 rhs,
@@ -535,11 +547,11 @@ def _bmm_with_disjoint_batches(
                 out.stride(0),
                 out.stride(1),
                 out.stride(2),
-                BLOCK_M=16,
+                BLOCK_M=bm,
                 BLOCK_N=64,
                 BLOCK_K=64,
-                num_warps=4,
-                num_stages=3,
+                num_warps=nw,
+                num_stages=ns,
             )
             return
         lhs = lhs.contiguous()

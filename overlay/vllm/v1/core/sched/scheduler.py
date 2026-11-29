@@ -544,6 +544,10 @@ class Scheduler(SchedulerInterface):
         self._last_prefill_step_at: float | None = None
         self._last_prefill_step_est_s: float = 0.0
         self._last_prefill_output_id: int | None = None
+        self._isolate_mixed_decode_64: bool = (
+            os.environ.get("SPARK_ERNIE_ISOLATE_MIXED_DECODE_64", "1") != "0"
+        )
+        self._isolated_prefill_turn: bool = False
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -1275,6 +1279,7 @@ class Scheduler(SchedulerInterface):
             has_possible_prefill
             and (
                 self.prefill_yield
+                or self._isolate_mixed_decode_64
                 or self.compute_share_controller is not None
                 or (
                     self.max_parallel_prefills > 1
@@ -1663,6 +1668,16 @@ class Scheduler(SchedulerInterface):
                 num_new_tokens = min(
                     num_new_tokens, token_budget, input_budget - draft_slots
                 )
+                if (
+                    self._isolate_mixed_decode_64
+                    and not isolated_prefill_step
+                    and scheduled_decode_running > 0
+                    and request.is_prefill_chunk
+                    and sum(num_scheduled_tokens.values()) + num_new_tokens > 64
+                ):
+                    self._isolated_prefill_turn = True
+                    req_index += 1
+                    continue
                 if aligned_chunk is not None and num_new_tokens < aligned_chunk:
                     # No partial chunk: wait for a step with room for all of it.
                     req_index += 1
@@ -1896,8 +1911,34 @@ class Scheduler(SchedulerInterface):
         boundary_logits_request = self._waiting_boundary_logits_request()
         reserve_boundary_logits_step = boundary_logits_request is not None
         boundary_logits_taken = False
+        has_prefill_ready = (
+            bool(self._inflight_prefills)
+            or any(r.is_prefill_chunk for r in self.running)
+            or (admission_open and bool(self.waiting or self.skipped_waiting))
+        )
+        isolated_prefill_step = (
+            self._isolate_mixed_decode_64
+            and self._isolated_prefill_turn
+            and not reserve_boundary_logits_step
+            and not interleave_decode_due
+            and has_prefill_ready
+        )
+        if isolated_prefill_step:
+            self._isolated_prefill_turn = False
         if not reserve_boundary_logits_step:
-            schedule_running_requests(initial_service_class)
+            if isolated_prefill_step:
+                schedule_running_requests("prefill")
+            elif (
+                self._isolate_mixed_decode_64
+                and has_eligible_decode
+                and has_prefill_ready
+                and initial_service_class is None
+            ):
+                schedule_running_requests("decode")
+                if any(r.is_prefill_chunk for r in self.running) and token_budget > 0:
+                    schedule_running_requests("prefill", allow_preemption=False)
+            else:
+                schedule_running_requests(initial_service_class)
 
         # Record the LoRAs in scheduled_running_reqs
         scheduled_loras: set[int] = set()
@@ -2230,6 +2271,18 @@ class Scheduler(SchedulerInterface):
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
                 else:
+                    if (
+                        self._isolate_mixed_decode_64
+                        and not isolated_prefill_step
+                        and scheduled_decode_running > 0
+                        and has_local_prefill
+                        and not boundary_logits_only
+                        and sum(num_scheduled_tokens.values())
+                        + (request.num_tokens - num_computed_tokens)
+                        > 64
+                    ):
+                        self._isolated_prefill_turn = True
+                        break
                     if defer_prefills and has_local_prefill:
                         if adaptive_defer_prefills and not num_scheduled_tokens:
                             # The selected decode class proved unrunnable after
@@ -2609,10 +2662,13 @@ class Scheduler(SchedulerInterface):
             and not admitted_short
             and token_budget > 0
         ):
-            # Prefill yield: nothing short was admitted after all, so the deferred
-            # long chunks take the step's budget as they would have.
-            yield_long = False
-            schedule_running_requests(allow_preemption=False)
+            if self._isolate_mixed_decode_64 and scheduled_decode_running > 0:
+                self._isolated_prefill_turn = True
+            else:
+                # Prefill yield: nothing short was admitted after all, so the deferred
+                # long chunks take the step's budget as they would have.
+                yield_long = False
+                schedule_running_requests(allow_preemption=False)
 
         if reserve_boundary_logits_step and not boundary_logits_taken:
             # Cache eviction, admission limits, or deferred input can prevent
@@ -2622,6 +2678,13 @@ class Scheduler(SchedulerInterface):
                 initial_service_class,
                 allow_preemption=not num_scheduled_tokens,
                 enforce_lora_limit=bool(num_scheduled_tokens),
+            )
+
+        if isolated_prefill_step and not num_scheduled_tokens:
+            schedule_running_requests(
+                initial_service_class,
+                allow_preemption=True,
+                enforce_lora_limit=False,
             )
 
         if (

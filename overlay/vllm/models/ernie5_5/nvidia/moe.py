@@ -29,6 +29,15 @@ from vllm.models.ernie5_5.config import Ernie5_5Config
 _BATCH_INVARIANT_VERIFY = (
     os.environ.get("SPARK_ERNIE_BATCH_INVARIANT_VERIFY", "1") != "0"
 )
+_INVARIANT_PREFILL_DENSE = (
+    os.environ.get("SPARK_ERNIE_INVARIANT_PREFILL_DENSE", "1") != "0"
+)
+_INVARIANT_PREFILL_MISC = (
+    os.environ.get("SPARK_ERNIE_INVARIANT_PREFILL_MISC", "1") != "0"
+)
+_STRICT_PREFILL_INVARIANCE = (
+    os.environ.get("SPARK_ERNIE_STRICT_PREFILL_INVARIANCE", "0") != "0"
+)
 
 
 @triton.jit
@@ -282,7 +291,8 @@ class Ernie5_5MLP(nn.Module):
             return sp.reduce_scatter(partial)
         if (
             gate_up.is_cuda
-            and 0 < gate_up.shape[0] <= 64
+            and gate_up.shape[0] > 0
+            and (gate_up.shape[0] <= 64 or _INVARIANT_PREFILL_DENSE or _STRICT_PREFILL_INVARIANCE)
             and gate_up.ndim == 2
             and gate_up.dtype == torch.bfloat16
             and (gate_up.shape[1] // 2) % 128 == 0
@@ -295,7 +305,7 @@ class Ernie5_5MLP(nn.Module):
             )
             with provide_mxfp8(mxfp8_x):
                 l2pf_next = getattr(self, "_l2pf_next", None)
-                if l2pf_next is not None and self.down_proj.reduce_results:
+                if l2pf_next is not None and gate_up.shape[0] <= 64 and self.down_proj.reduce_results:
                     from vllm.distributed import tensor_model_parallel_all_reduce
                     from vllm.models.deepseek_v4_1 import l2_prefetch
 
@@ -549,8 +559,14 @@ class Ernie5_5RoutedOutputTransform(nn.Module):
                 if my_rows < l_rows:
                     out[my_rows:].zero_()
                 return out
+            use_tl_latent_cast = (
+                0 < x_2d.shape[0] <= 64
+                or _STRICT_PREFILL_INVARIANCE
+                or (sp is None and _INVARIANT_PREFILL_DENSE)
+            )
             if (
                 x_2d.shape[0] > 64
+                and not use_tl_latent_cast
                 and x_2d.shape[-1] % 512 == 0
                 and x_2d.stride(-1) == 1
                 and can_use_prequant_fp8(self.up_proj)
@@ -569,7 +585,8 @@ class Ernie5_5RoutedOutputTransform(nn.Module):
                 return out
             if (
                 x_2d.is_cuda
-                and 0 < x_2d.shape[0] <= 64
+                and x_2d.shape[0] > 0
+                and use_tl_latent_cast
                 and x_2d.shape[-1] in (1024, 2048, 4096)
                 and getattr(self.up_proj, "tilelang_groups", 0) == 1
             ):
@@ -722,6 +739,8 @@ class Ernie5_5MoE(nn.Module):
         self.events = [torch.cuda.Event(), torch.cuda.Event()]
         self._packed_gate = None
         self._packed_gate_kernel = None
+        self._bf16_gate_dec_kernel = None
+        self._bf16_gate_pref_kernel = None
 
     def pack_gate_bf16(self) -> bool:
         """Pack BF16 router weights into lossless 12-bit packed_bf16 for decode.
@@ -750,31 +769,125 @@ class Ernie5_5MoE(nn.Module):
         return True
 
     def declare_kernels(self) -> None:
-        if self._packed_gate is None:
-            return
         import tilelang.language as T
 
         from vllm.models.deepseek_v4_1.tilelang import prepare
+        from vllm.models.deepseek_v4_1.tilelang.gemm import bf16_gemm, bf16_gemm_decode
         from vllm.models.deepseek_v4_1.tilelang.vocab import packed_vocab_projection
 
         n, k = self.gate.weight.shape
-        base = self._packed_gate.exponent_base
-        kw = {
-            "block_M": 16,
-            "block_N": 16,
-            "num_stages": 2,
-            "threads": 64,
-            "step_groups": 2,
-            "out_dtype": T.float32,
-        }
+        calls: list = []
+        bf16_dec_call = None
+        bf16_pref_call = None
+        if (
+            (_INVARIANT_PREFILL_MISC or _STRICT_PREFILL_INVARIANCE)
+            and self.gate.weight.dtype == torch.bfloat16
+            and self.gate.out_dtype == torch.float32
+            and n % 64 == 0
+            and k % 64 == 0
+        ):
+            if _STRICT_PREFILL_INVARIANCE:
+                bf16_dec_call = prepare.call(
+                    bf16_gemm_decode,
+                    n,
+                    k,
+                    block_M=16,
+                    block_N=64,
+                    block_K=64,
+                    num_stages=3,
+                    threads=128,
+                    out_dtype=T.float32,
+                )
+                calls.append(bf16_dec_call)
+            bf16_pref_call = prepare.call(
+                bf16_gemm,
+                n,
+                k,
+                block_M=64,
+                block_N=min(128, n),
+                block_K=64,
+                num_stages=3,
+                threads=128,
+                out_dtype=T.float32,
+            )
+            calls.append(bf16_pref_call)
+
+        packed_call = None
+        if self._packed_gate is not None:
+            base = self._packed_gate.exponent_base
+            kw = {
+                "block_M": 16,
+                "block_N": 16,
+                "num_stages": 2,
+                "threads": 64,
+                "step_groups": 2,
+                "out_dtype": T.float32,
+            }
+            packed_call = (packed_vocab_projection, (n, k, base), kw)
+            calls.append(packed_call)
+
+        if not calls:
+            return
 
         def bind() -> None:
-            self._packed_gate_kernel = packed_vocab_projection(n, k, base, **kw)
+            if bf16_dec_call is not None:
+                self._bf16_gate_dec_kernel = prepare.launch(bf16_dec_call)
+            if bf16_pref_call is not None:
+                self._bf16_gate_pref_kernel = prepare.launch(bf16_pref_call)
+            if packed_call is not None:
+                self._packed_gate_kernel = packed_vocab_projection(
+                    n, k, self._packed_gate.exponent_base, **kw
+                )
 
-        prepare.declare(
-            lambda: [(packed_vocab_projection, (n, k, base), kw)],
-            bind=bind,
-        )
+        prepare.declare(lambda: calls, bind=bind)
+
+    def _compute_gate_logits(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            (_INVARIANT_PREFILL_MISC or _STRICT_PREFILL_INVARIANCE)
+            and x.dtype == torch.bfloat16
+            and x.is_cuda
+        ):
+            ker_bf16 = None
+            if x.shape[0] <= 64 and _STRICT_PREFILL_INVARIANCE:
+                ker_bf16 = self._bf16_gate_dec_kernel
+            elif x.shape[0] > 64:
+                ker_bf16 = self._bf16_gate_pref_kernel
+            if ker_bf16 is not None:
+                x_c = x.contiguous()
+                w = self.gate.weight
+                if not w.is_contiguous():
+                    w = w.contiguous()
+                logits = torch.empty(
+                    (x_c.shape[0], w.shape[0]),
+                    dtype=torch.float32,
+                    device=x_c.device,
+                )
+                ker_bf16(x_c, w, logits)
+                return logits
+        max_packed_rows = 64 if _BATCH_INVARIANT_VERIFY else 16
+        if (
+            self._packed_gate_kernel is not None
+            and x.shape[0] <= max_packed_rows
+            and x.dtype == torch.bfloat16
+        ):
+            pw = self._packed_gate
+            x_c = x.contiguous()
+            logits = torch.empty(
+                (x_c.shape[0], self.gate.weight.shape[0]),
+                dtype=torch.float32,
+                device=x_c.device,
+            )
+            self._packed_gate_kernel(
+                x_c,
+                pw.values,
+                pw.exception_rows,
+                pw.exception_entries,
+                pw.row_offsets,
+                logits,
+            )
+            return logits
+        logits, _ = self.gate(x)
+        return logits
 
     def prepare_merged_fc1_sh_gu(self):
         hmerge = getattr(self, "_merged_fc1_sh_gu", None)
@@ -854,7 +967,7 @@ class Ernie5_5MoE(nn.Module):
             )
             if dbo is not None:
                 gh, q_mine, s_mine, my_sl, peer_sl = dbo
-                logits_local, _ = self.gate(hidden_states)
+                logits_local = self._compute_gate_logits(hidden_states)
                 scores_local_f16 = split_sigmoid_sum(
                     logits_local, self.n_routed_experts, dtype=torch.float16
                 )
@@ -1026,7 +1139,7 @@ class Ernie5_5MoE(nn.Module):
                         router_logits=r_logits,
                         shared_experts_input=shared_mine[:1].expand(T, -1),
                     )
-            logits_local, _ = self.gate(hidden_states)
+            logits_local = self._compute_gate_logits(hidden_states)
             scores_local_f16 = split_sigmoid_sum(
                 logits_local, self.n_routed_experts, dtype=torch.float16
             )
@@ -1047,36 +1160,19 @@ class Ernie5_5MoE(nn.Module):
             hidden_states = sp.gather(hidden_states)
 
         def route() -> torch.Tensor:
-            max_packed_rows = 64 if _BATCH_INVARIANT_VERIFY else 16
-            if (
-                self._packed_gate_kernel is not None
-                and hidden_states.shape[0] <= max_packed_rows
-                and hidden_states.dtype == torch.bfloat16
-            ):
-                pw = self._packed_gate
-                x_c = hidden_states.contiguous()
-                logits = torch.empty(
-                    (x_c.shape[0], self.gate.weight.shape[0]),
-                    dtype=torch.float32,
-                    device=x_c.device,
-                )
-                self._packed_gate_kernel(
-                    x_c,
-                    pw.values,
-                    pw.exception_rows,
-                    pw.exception_entries,
-                    pw.row_offsets,
-                    logits,
-                )
-            else:
-                logits, _ = self.gate(hidden_states)
+            logits = self._compute_gate_logits(hidden_states)
             return split_sigmoid_sum(logits, self.n_routed_experts)
 
         aux_stream = self.aux_stream
         if hidden_states.shape[0] > envs.VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD:
             aux_stream = None
         if (
-            0 < hidden_states.shape[0] <= 64
+            hidden_states.shape[0] > 0
+            and (
+                hidden_states.shape[0] <= 64
+                or _INVARIANT_PREFILL_DENSE
+                or _STRICT_PREFILL_INVARIANCE
+            )
             and hidden_states.ndim == 2
             and hidden_states.dtype == torch.bfloat16
             and getattr(self.fc1_latent_proj, "tilelang_groups", 0) == 1

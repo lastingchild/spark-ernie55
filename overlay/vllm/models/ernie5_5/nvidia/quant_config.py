@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Block FP8 loading of ERNIE 5 checkpoints (32x32 as MXFP8, 128x128 as is)."""
 
+import os
+
 import torch
 
 from vllm.config import VllmConfig
@@ -29,6 +31,13 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
+
+_INVARIANT_PREFILL_DENSE = (
+    os.environ.get("SPARK_ERNIE_INVARIANT_PREFILL_DENSE", "1") != "0"
+)
+_STRICT_PREFILL_INVARIANCE = (
+    os.environ.get("SPARK_ERNIE_STRICT_PREFILL_INVARIANCE", "0") != "0"
+)
 
 
 class Ernie5_5MXFP8Config(Fp8Config):
@@ -170,14 +179,28 @@ class Ernie5_5TileLangFP8LinearMethod(LinearMethodBase):
     def declare_layer_kernels(self, layer) -> None:
         from vllm.models.deepseek_v4_1.tilelang.linear import _declare_block32
 
-        _declare_block32(layer, max_rows=64)
+        max_rows = (
+            None
+            if (_INVARIANT_PREFILL_DENSE or _STRICT_PREFILL_INVARIANCE)
+            else 64
+        )
+        _declare_block32(layer, max_rows=max_rows)
 
     def get_workspace_size(self, layer, num_tokens: int) -> int:
-        return self.tilelang.get_workspace_size(layer, min(num_tokens, 64))
+        rows = (
+            num_tokens
+            if (_INVARIANT_PREFILL_DENSE or _STRICT_PREFILL_INVARIANCE)
+            else min(num_tokens, 64)
+        )
+        return self.tilelang.get_workspace_size(layer, rows)
 
     def apply(self, layer, x, bias=None):
         rows = x.shape[0] if x.ndim == 2 else x.reshape(-1, x.shape[-1]).shape[0]
-        if bias is None and rows <= 64 and x.dtype != torch.float8_e4m3fn:
+        if (
+            bias is None
+            and x.dtype != torch.float8_e4m3fn
+            and (rows <= 64 or _INVARIANT_PREFILL_DENSE or _STRICT_PREFILL_INVARIANCE)
+        ):
             return self.tilelang.apply(layer, x, None)
         if x.dtype == torch.float8_e4m3fn and bias is None:
             from .sp_prefill import lookup_prequant_fp8
@@ -254,11 +277,13 @@ class Ernie5_5TileLangWoAMethod(LinearMethodBase):
         from vllm.models.deepseek_v4_1.tilelang import prepare
         from vllm.models.deepseek_v4_1.tilelang.gemm import (
             DECODE_TILE_ROWS,
+            fp8_prefill_config,
+            mxfp8_gemm,
             mxfp8_gemm_decode,
         )
         from vllm.models.deepseek_v4_1.tilelang.linear import _warm_casts
 
-        from .attention import _WO_A_DECODE_KERNELS
+        from .attention import _WO_A_DECODE_KERNELS, _WO_A_PREFILL_KERNELS
 
         if layer.weight.ndim == 3:
             n_groups, o_lora_rank, k = map(int, layer.weight.shape)
@@ -285,15 +310,31 @@ class Ernie5_5TileLangWoAMethod(LinearMethodBase):
             )
             for block_M in DECODE_TILE_ROWS
         }
+        prefill_call = (
+            prepare.call(
+                mxfp8_gemm,
+                o_lora_rank,
+                k,
+                groups=n_groups,
+                **fp8_prefill_config(o_lora_rank, k, groups=n_groups),
+            )
+            if (_INVARIANT_PREFILL_DENSE or _STRICT_PREFILL_INVARIANCE)
+            else None
+        )
 
         def _bind() -> None:
             for block_M, c in calls.items():
                 key = (o_lora_rank, k, n_groups, block_M)
                 if key not in _WO_A_DECODE_KERNELS:
                     _WO_A_DECODE_KERNELS[key] = prepare.launch(c)
+            if prefill_call is not None:
+                pkey = (o_lora_rank, k, n_groups)
+                if pkey not in _WO_A_PREFILL_KERNELS:
+                    _WO_A_PREFILL_KERNELS[pkey] = prepare.launch(prefill_call)
 
+        all_calls = list(calls.values()) + ([prefill_call] if prefill_call is not None else [])
         prepare.declare(
-            lambda: list(calls.values()),
+            lambda: all_calls,
             bind=_bind,
             warm=lambda: _warm_casts(k * n_groups),
         )

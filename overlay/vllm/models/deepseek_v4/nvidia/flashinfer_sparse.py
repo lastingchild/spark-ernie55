@@ -45,6 +45,9 @@ _flashinfer_dsv4_workspace_by_device: dict[torch.device, torch.Tensor] = {}
 _BATCH_INVARIANT_VERIFY = (
     os.environ.get("SPARK_ERNIE_BATCH_INVARIANT_VERIFY", "1") != "0"
 )
+_STRICT_PREFILL_INVARIANCE = (
+    os.environ.get("SPARK_ERNIE_STRICT_PREFILL_INVARIANCE", "0") != "0"
+)
 _PINNED_SM120_DSV4_SHAPES: set[tuple[int, int, int, bool, bool, bool]] = set()
 
 
@@ -984,20 +987,47 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 has_sink=self.attn_sink is not None,
                 has_extra_topk_len=extra_sparse_lengths_chunk is not None,
             )
-            flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
-                query=q_chunk,
-                swa_kv_cache=swa_kv_paged,
-                workspace_buffer=self._get_workspace(q.device),
-                sparse_indices=swa_indices_chunk,
-                compressed_kv_cache=extra_kv_paged,
-                out=output[query_start:query_end],
-                bmm1_scale=self.scale,
-                sinks=self.attn_sink,
-                kv_layout="NHD",
-                swa_topk_lens=swa_lens_chunk,
-                extra_sparse_indices=extra_sparse_indices_chunk,
-                extra_sparse_topk_lens=extra_sparse_lengths_chunk,
-            )
+            workspace = self._get_workspace(q.device)
+            if _STRICT_PREFILL_INVARIANCE and q_chunk.shape[0] > 64:
+                for sub_s in range(0, q_chunk.shape[0], 64):
+                    sub_e = min(sub_s + 64, q_chunk.shape[0])
+                    flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+                        query=q_chunk[sub_s:sub_e],
+                        swa_kv_cache=swa_kv_paged,
+                        workspace_buffer=workspace,
+                        sparse_indices=swa_indices_chunk[sub_s:sub_e],
+                        compressed_kv_cache=extra_kv_paged,
+                        out=output[query_start + sub_s : query_start + sub_e],
+                        bmm1_scale=self.scale,
+                        sinks=self.attn_sink,
+                        kv_layout="NHD",
+                        swa_topk_lens=swa_lens_chunk[sub_s:sub_e],
+                        extra_sparse_indices=(
+                            extra_sparse_indices_chunk[sub_s:sub_e]
+                            if extra_sparse_indices_chunk is not None
+                            else None
+                        ),
+                        extra_sparse_topk_lens=(
+                            extra_sparse_lengths_chunk[sub_s:sub_e]
+                            if extra_sparse_lengths_chunk is not None
+                            else None
+                        ),
+                    )
+            else:
+                flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+                    query=q_chunk,
+                    swa_kv_cache=swa_kv_paged,
+                    workspace_buffer=workspace,
+                    sparse_indices=swa_indices_chunk,
+                    compressed_kv_cache=extra_kv_paged,
+                    out=output[query_start:query_end],
+                    bmm1_scale=self.scale,
+                    sinks=self.attn_sink,
+                    kv_layout="NHD",
+                    swa_topk_lens=swa_lens_chunk,
+                    extra_sparse_indices=extra_sparse_indices_chunk,
+                    extra_sparse_topk_lens=extra_sparse_lengths_chunk,
+                )
 
     def prepare_prefill_mqa_slices(
         self, q: torch.Tensor, output: torch.Tensor
