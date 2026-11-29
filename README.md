@@ -69,6 +69,19 @@ Measured on `90cfef373` (`overlay/VLLM_REV=90cfef373`, `2026-11-30`, clocks unlo
 
 ## Quickstart
 
+### Prerequisites (both DGX Spark nodes)
+
+- **UEFI Display Reserved Memory = `0.5 GB` (required for default `--gpu-memory-utilization 0.85`)**:
+  - ERNIE 5.5 Flash TP2 loads `78.0 GiB` of weights per node alongside FP8 KV cache, `86` FULL CUDA graphs, and NVMe offload staging on GB10's shared UMA pool. The stock `4 GB` display carveout reduces OS-visible RAM by `3.5 GiB` and leaves insufficient headroom for `MEMGUARD_STARTUP_GIB=4`.
+  - Enter UEFI setup (`sudo systemctl reboot --firmware-setup` with HDMI/KVM attached) and set **Advanced → Advanced Menu → Platform Configuration → Display Reserved Memory** to **`0.5 GB`** on both nodes.
+  - Verify after reboot:
+    ```bash
+    grep '^MemTotal:' /proc/meminfo
+    # Expected with 0.5 GB carveout: ~129,168,xxx kB (~123.2 GiB)
+    ```
+  - If you cannot change the UEFI carveout (stock `~119.5 GiB` `MemTotal`), lower `GPU_MEM_UTIL` to `0.82`–`0.83` when launching `scripts/tp2.sh`.
+- **Direct ConnectX-7 RoCE link** configured between the two nodes (and `kho=off` kernel boot parameter on DGX OS kernel `7.0+` via `nvidia-spark-grub-kho`).
+
 ### 1. Download the model checkpoint (both nodes)
 
 Download `baidu/ERNIE-5.5-Flash-Preview` (~155 GiB) to the same path on both DGX Spark nodes (e.g. `$HOME/models/ERNIE-5.5-Flash-Preview`):

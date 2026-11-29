@@ -165,6 +165,11 @@ case "${1:-}" in
     for node in "$HEAD" "$WORKER"; do
       ssh "$node" "docker image inspect $image >/dev/null && test -f $MODEL/config.json" \
         || { echo "$node: missing $image or $MODEL" >&2; exit 1; }
+      mem_total_kb="$(ssh "$node" "awk '/^MemTotal:/ {print \$2}' /proc/meminfo")"
+      if [ -n "$mem_total_kb" ] && [ "$mem_total_kb" -lt 128000000 ]; then
+        mem_gib="$(awk -v kb="$mem_total_kb" 'BEGIN {printf "%.1f", kb / 1048576}')"
+        echo "WARNING: $node MemTotal is ${mem_gib} GiB (< 122 GiB). Set UEFI Display Reserved Memory to 0.5 GB (Advanced -> Advanced Menu -> Platform Configuration) for GPU_MEM_UTIL=${GPU_MEM_UTIL}, or lower GPU_MEM_UTIL to 0.82-0.83." >&2
+      fi
     done
     for node in "$WORKER" "$HEAD"; do
       stop_memguard "$node"
