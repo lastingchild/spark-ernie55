@@ -1409,6 +1409,10 @@ def prepare_inputs_to_capture(
 _FULL_GRAPH_PROFILING_SAMPLES = 3
 # Floor for the extrapolated per-graph cost (driver overhead per graph).
 _MIN_PER_GRAPH_BYTES = 1 << 20
+# On integrated/UMA GPUs (e.g. GB10), each instantiated FULL CUDA graph retains
+# ~24-28 MiB of driver host AnonPages in the shared physical memory pool that
+# GPU-only free-memory sampling misses during the 3-graph profiling pass.
+_UMA_MIN_PER_GRAPH_BYTES = 24 << 20
 
 
 class _DeviceMemory(NamedTuple):
@@ -1676,10 +1680,15 @@ def _extrapolate_full_graph_memory(
     for sample in mem_samples[1:]:
         num_tokens = sample.desc.num_tokens
         reference[num_tokens] = max(sample.cost, reference.get(num_tokens, 0))
+    min_per_graph = (
+        _UMA_MIN_PER_GRAPH_BYTES
+        if current_platform.is_cuda_alike() and current_platform.is_integrated_gpu(0)
+        else _MIN_PER_GRAPH_BYTES
+    )
     points = sorted(reference.items())
     for desc in unsampled:
         cost = _interpolate_graph_cost(points, desc.num_tokens)
-        estimate += max(cost, _MIN_PER_GRAPH_BYTES)
+        estimate += max(cost, min_per_graph)
     return estimate
 
 

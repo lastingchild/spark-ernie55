@@ -2165,6 +2165,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.adaptive_verification is not None
             and not profile_only
         ):
+            gc.collect()
+            torch.accelerator.empty_cache()
+            trim_host_heap()
             with self.maybe_setup_dummy_loras(self.lora_config):
                 self.adaptive_verification.warm_tail_shapes(
                     self._dummy_run,

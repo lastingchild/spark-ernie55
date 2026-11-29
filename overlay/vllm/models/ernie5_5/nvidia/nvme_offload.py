@@ -723,7 +723,7 @@ class NVMeOffloadingSpec(OffloadingSpec):
             self.extra_config.get("nvme_bytes_to_use", 128 * (1 << 30))
         )
         self.staging_bytes: int = int(
-            self.extra_config.get("staging_bytes", 1 * (1 << 30))
+            self.extra_config.get("staging_bytes", 256 * (1 << 20))
         )
         self.n_io_threads: int = int(self.extra_config.get("n_io_threads", 16))
         self.eviction_policy: str = str(

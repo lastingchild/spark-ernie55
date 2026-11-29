@@ -10,14 +10,14 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
   - Patched NCCL 2.30.7 for `sm_121` (IB send-path fence + switchless ring)
   - Patched TileLang 0.1.15 (SM120/SM121 MXFP8/MXFP4) + DeepSeek TileKernels 2.0.0
   - `dgx-spark-networking` (sparknet) 0.5.0 one-shot RoCE collectives
-  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `90cfef373`)
+  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `2f5c96b0e`)
 - **ERNIE 5.5 GB10 optimizations**:
   - TileLang MXFP4 W4A8 MoE (`prefill_block_M=96`, `num_stages=3`, `swizzle_panel=6`, cold-DRAM decode tiles) + HCA 37-layer 12-bit `packed_bf16` + L2 prefetch schedule
   - Fused SM120 TileLang HCA+QNorm/RoPE+VHA prefill (`hca_sm120.py`), zero-copy VHA recv, symmetric HCA RS overlap, direct `send_slot` DeepGEMM writes, and DSA indexer SP half-split + multi-prefill HCA A2 DBO
   - 72 MiB 0-SM async RoCE channel + single-batch overlap & SP Own-Half/Peer-Half 0-SM DBO + mixed-step prefill/decode isolation & interleave (`2048` chunk, `stall=0.5 s`, `steps=3`)
   - Prefill 1-CTA VHA + MoE 3-way inplace + DSA SP DBO + Decode MXFP8 cast fusion + certified unimodal multimax greedy verify + batch-invariant `M <= 64` verify (`T1`–`T6`) + opt-in `STRICT=1` `M=9..2048` full prefill invariance
   - CopyDrafter (`max_drafts=24`, `min_match=16`, `64K` dense + `64`-stride sparse middle scan) + SM120 adaptive verification (concurrency-tiered `tau` + temperature bonus, ERNIE 7-step IRLS warm prior) + `TileLangConfidenceHead` + hybrid KV byte packing
-  - Per-worker `O_DIRECT` NVMe KV cache offloading (`nvme_offload.py`, `128 GiB`/node, `1 GiB` pinned staging, `wave_cap=64` streaming, `flock` orphan cleanup, `ARC`, `store_threshold=2`, `min_offload_tokens=8K`) for multi-node TP without page-cache bloat
+  - Per-worker `O_DIRECT` NVMe KV cache offloading (`nvme_offload.py`, `128 GiB`/node, `256 MiB` pinned staging reserved in UMA KV budget, `wave_cap=64` streaming, `flock` orphan cleanup, `ARC`, `store_threshold=2`, `min_offload_tokens=8K`) for multi-node TP without page-cache bloat
 
 ## Verified TP2 Benchmarks (2× DGX Spark GB10)
 
@@ -48,7 +48,7 @@ The **sparkDash** full-suite baseline below was measured on `fe07a200c` (`2026-1
 
 | Metric | Result |
 | --- | --- |
-| KV Cache Pool (`--gpu-memory-utilization 0.85`) | `2,154,820` tokens (`17.33 GiB`, `4.11×` @ `524,288` tok with `1 GiB` pinned NVMe offload staging; `free_memory=7.15 GiB`, `memguard=active`) |
+| KV Cache Pool (`--gpu-memory-utilization 0.85`, `2f5c96b0e` `DEV_TREE=0`) | `2,122,359` tokens (`16.85 GiB`, `4.05×` @ `524,288` tok with `256 MiB` pinned NVMe offload staging & UMA graph accounting; head `MemAvailable=7.31 GiB`, worker `8.57 GiB`, `memguard=active`) |
 | Batch Invariance (`M <= 64`) | `verify_c4_m64` (`T1`–`T6`): `0.000000` `max_dlp` across `C=1..4` and `tau=0/0.15/0.25` (`100% exact`) |
 | `quality_gate` (`256` tok, `fe07a200c` vs `tau=0` baseline) | `exact=10/10`, `mean_ppl=1.2913` (`dPPL=+0.00%`), `KL(p50/p95/max)=0.00000/0.00000/0.00000` (`n=2408 tok`, `loops=0/10`) |
 | NVMe KV Offload (`O_DIRECT`, `128 GiB`/node, `ARC`, `16K` min, `bc9b3c35b` baseline) | 4K (`<16K`): `0 B` written; 64K (`65,462` tok) after GPU cache reset: **`0.497 s` TTFT (`131,671 tok/s`, `48.5×` vs cold)**, 7-digit needle **`ok=True`** |
@@ -83,7 +83,7 @@ huggingface-cli download baidu/ERNIE-5.5-Flash-Preview \
 Directly on a DGX Spark node:
 
 ```bash
-DOCKER_BUILDKIT=1 docker build -t spark-ernie55:90cfef373 --build-arg VLLM_REV=90cfef373 .
+DOCKER_BUILDKIT=1 docker build -t spark-ernie55:2f5c96b0e --build-arg VLLM_REV=2f5c96b0e .
 ```
 
 Or from an orchestrator host (builds on `HEAD` and streams to `WORKER`):
@@ -98,7 +98,7 @@ cp .env.local.example .env.local   # fill in your SSH hosts, CX7 IP, and model p
 ### 3. Serve ERNIE 5.5 at TP2
 
 ```bash
-./scripts/tp2.sh up spark-ernie55:90cfef373
+./scripts/tp2.sh up spark-ernie55:2f5c96b0e
 ./scripts/tp2.sh status
 ./scripts/tp2.sh logs head
 ```
@@ -107,10 +107,10 @@ cp .env.local.example .env.local   # fill in your SSH hosts, CX7 IP, and model p
 
 ```bash
 # Create local NVMe directory on both nodes first: mkdir -p /var/tmp/ernie-kv-offload
-KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:90cfef373
+KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:2f5c96b0e
 ```
 
-Defaults when `KV_OFFLOAD_DIR` is set: `128 GiB` NVMe pool per node (`KV_OFFLOAD_NVME_BYTES`), `1 GiB` CUDA-pinned 4 KiB-aligned staging buffer (`KV_OFFLOAD_STAGING_BYTES`), `wave_cap=64` async streaming, `O_DIRECT` I/O (zero page-cache bloat), `flock`-guarded stale pool cleanup on startup, `ARC` eviction (`KV_OFFLOAD_POLICY=arc`), `store_threshold=2` (`KV_OFFLOAD_STORE_THRESHOLD`), and `min_offload_tokens=8192` (`KV_OFFLOAD_MIN_TOKENS`). Startup memguard defaults to `4 GiB` (`MEMGUARD_STARTUP_GIB=4`) and steady memguard to `3 GiB`.
+Defaults when `KV_OFFLOAD_DIR` is set: `128 GiB` NVMe pool per node (`KV_OFFLOAD_NVME_BYTES`), `256 MiB` CUDA-pinned 4 KiB-aligned staging buffer (`KV_OFFLOAD_STAGING_BYTES`, `789` slots, auto-reserved from the UMA KV budget), `wave_cap=64` async streaming, `O_DIRECT` I/O (zero page-cache bloat), `flock`-guarded stale pool cleanup on startup, `ARC` eviction (`KV_OFFLOAD_POLICY=arc`), `store_threshold=2` (`KV_OFFLOAD_STORE_THRESHOLD`), and `min_offload_tokens=8192` (`KV_OFFLOAD_MIN_TOKENS`). Startup memguard defaults to `4 GiB` (`MEMGUARD_STARTUP_GIB=4`) and steady memguard to `3 GiB`.
 
 To disable speculative decoding, run `NO_SPEC=1 ./scripts/tp2.sh up`.
 
@@ -133,7 +133,7 @@ spark-ernie55/
 ├── NOTICE                  # Upstream attributions
 ├── requirements/           # Hash-locked CUDA 13.5 SBSA debs & CuTe DSL 4.7.1 wheels
 ├── patches/                # Minimal patch series for nccl, tilelang, tile_kernels, sparknet
-├── overlay/                # vLLM Python overlay (344 files; see docs/overlay.md for upstream diff breakdown)
+├── overlay/                # vLLM Python overlay (345 files; see docs/overlay.md for upstream diff breakdown)
 ├── scripts/                # build.sh, tp2.sh, dev-sync.sh, sync-overlay.sh, sync-plugin.sh
 └── tools/                  # Benchmarks, quality gate, refdump, op/trace profilers, kernel checks
 ```

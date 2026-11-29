@@ -53,6 +53,7 @@ Attempts rejected based on measured results and their reasons. Check whether the
 | 2026-11-30 | MoE Zipf LPT expert-slot reordering (`zipf_lpt` vs `zipf_scrambled`) | Standalone `bm96, ns3, th128`: `4199` `11.691` vs `11.066 ms` (`+0.625 ms`); `8192` `16.944` vs `16.748 ms` (`+0.196 ms`) | Grouping hot experts onto adjacent slot IDs worsens L2 set/bank contention vs scrambled slots (`prefill_gate_up_threads=256` won `-0.914 ms/L` cleanly instead) |
 | 2026-11-30 | `T5` `packed_vocab_projection` at `M > 64` (Router/Compressor prefill) | `7x–21x` slower than cuBLAS at `M=4199/8192` | `block_M=16` packed scalar unpack cannot compete with tensor cores at large `M`; replaced with `G.bf16_gemm` (`block_M=64`) at `M > 64` (`0.0e+00` cross-`M` invariant) |
 | 2026-11-30 | Replacing `M <= 64` 12-bit packed Router/Compressor with `bf16_gemm` in Default Mode | `quality_gate` vs `qg_t1t6_tau0.json` dropped to `1/10 exact` (`dPPL=-3.81%`) and `decode-code T=0` fell `67.0 -> 51.2 tok/s` (`acc 3.70 -> 2.88`) | Changing FP32 accumulation order in `M <= 64` decode/verify shifts greedy trajectories and discards 25% decode router/compressor DRAM savings; keep `packed_bf16` for `M <= 64` in Default Mode (`bf16_gemm_decode` gated strictly to `STRICT=1`) |
+| 2026-11-30 | `CopyDraftsConfig(max_drafts=31)` | Tripped `startup memguard` (`4 GiB`) during `107` CUDA graph capture warmup | Extra graph-capture buckets push UMA RSS past the startup headroom floor; adopted `max_drafts=24, min_match=16` instead |
 
 ## Lossless Verification Criteria
 

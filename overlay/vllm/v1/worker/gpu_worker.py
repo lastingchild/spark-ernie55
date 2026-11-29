@@ -1399,6 +1399,33 @@ class Worker(WorkerBase):
             - cudagraph_memory_estimate_applied
         )
 
+        # On UMA hosts (e.g. GB10), CUDA-pinned host staging allocated later by
+        # OffloadingConnector/NVMeOffloadingWorker draws from the same physical
+        # memory pool as GPU KV cache. Reserve it up front so startup headroom
+        # stays safely above memguard thresholds.
+        kv_transfer_cfg = self.vllm_config.kv_transfer_config
+        if (
+            kv_transfer_cfg is not None
+            and current_platform.is_cuda_alike()
+            and current_platform.is_integrated_gpu(self.device.index or 0)
+        ):
+            extra_cfg = kv_transfer_cfg.kv_connector_extra_config or {}
+            staging_reserve = int(extra_cfg.get("staging_bytes") or 0)
+            if (
+                staging_reserve <= 0
+                and extra_cfg.get("spec_name") == "NVMeOffloadingSpec"
+            ):
+                staging_reserve = 256 * (1 << 20)
+            if staging_reserve > 0:
+                self.available_kv_cache_memory_bytes = max(
+                    0, self.available_kv_cache_memory_bytes - staging_reserve
+                )
+                logger.info_once(
+                    "Reserved %s GiB from KV cache budget for UMA KV connector "
+                    "pinned staging buffer.",
+                    format_gib(staging_reserve),
+                )
+
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(
             "Initial free memory: %s GiB; Requested memory: %f (util), %s GiB",

@@ -108,8 +108,10 @@
 - `17edc19f4` — `spec_decode: tier adaptive verification tau by concurrency (C2..4 / C5..8) and temperature`
 - `de6a43858` — `scheduler: tune mixed-step prefill/decode interleave (stall=0.5s, steps=3)`
 - `90cfef373` — `nvme_offload: add flock stale-file cleanup, wave_cap=64 streaming, store_threshold=2, min_offload_tokens=8192`
+- `dc9478ce2` — `nvme_offload: reserve UMA pinned staging in KV budget and default staging_bytes=256 MiB`
+- `2f5c96b0e` — `cudagraph: account for UMA per-graph host AnonPages (24 MiB floor) and reclaim heap before warm_tail_shapes`
 
 ### `spark-ernie55` (`main`)
 - `902cc3d` — `tp2: default max-num-scheduled-tokens=2048 for tighter mixed-step ITL`
 - `2059625` — `tp2: tune NVMe KV offload defaults (store_threshold=2, min_offload_tokens=8192)`
-- Overlay synced cleanly (`345` files, `overlay/VLLM_REV=90cfef373`), live TP2 rebooted cleanly into Default Mode (`DEV_TREE=1 DEV_UNFREEZE=0 KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload`, `health 200`, unlocked `3,003 MHz` / `performance`, `1` active `kv_tp*.bin` per node).
+- Standalone release hardening (`2f5c96b0e`, `DEV_TREE=0`): during standalone `spark-ernie55:90cfef373` boot verification, head `MemAvailable` momentarily dipped to `3.82–3.85 GiB` during `warm_tail_shapes(8448)` (tripping `MEMGUARD_STARTUP_GIB=4`). Root cause: `cudagraph_utils.py` extrapolated only GPU-side memory (`~6.8 MiB/graph`) and missed `~28 MiB/graph` of CUDA driver host `AnonPages` across `86` FULL CUDA graphs on GB10 UMA, plus `NVMeOffloadingWorker`'s unbudgeted pinned staging buffer. Adding the `24 MiB` UMA per-graph floor (`estimate 3.06 GiB` vs actual `2.66 GiB`), pre-warmup GC/heap trim, UMA staging reservation, and `256 MiB` (`789`-slot) staging default raised standalone `DEV_TREE=0` `spark-ernie55:2f5c96b0e` headroom to `MemAvailable 7.31 GiB` (head) / `8.57 GiB` (worker) with `GPU KV cache 2,122,359 tokens` (`16.85 GiB`, `4.05x` @ `524K`), `health 200`, `memguard=active`, and `1` active `kv_tp*.bin` per node.
