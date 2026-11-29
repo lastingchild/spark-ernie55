@@ -87,8 +87,8 @@ if [ -n "${KV_OFFLOAD_DIR:-}" ]; then
   KV_OFFLOAD_NVME_BYTES="${KV_OFFLOAD_NVME_BYTES:-137438953472}"
   KV_OFFLOAD_STAGING_BYTES="${KV_OFFLOAD_STAGING_BYTES:-1073741824}"
   KV_OFFLOAD_POLICY="${KV_OFFLOAD_POLICY:-arc}"
-  KV_OFFLOAD_STORE_THRESHOLD="${KV_OFFLOAD_STORE_THRESHOLD:-4}"
-  KV_OFFLOAD_MIN_TOKENS="${KV_OFFLOAD_MIN_TOKENS:-16384}"
+  KV_OFFLOAD_STORE_THRESHOLD="${KV_OFFLOAD_STORE_THRESHOLD:-2}"
+  KV_OFFLOAD_MIN_TOKENS="${KV_OFFLOAD_MIN_TOKENS:-8192}"
   serve+=(--kv-transfer-config "{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"NVMeOffloadingSpec\",\"spec_module_path\":\"vllm.models.ernie5_5.nvidia.nvme_offload\",\"nvme_dir\":\"/kv-offload\",\"nvme_bytes_to_use\":${KV_OFFLOAD_NVME_BYTES},\"staging_bytes\":${KV_OFFLOAD_STAGING_BYTES},\"n_io_threads\":16,\"eviction_policy\":\"${KV_OFFLOAD_POLICY}\",\"store_threshold\":${KV_OFFLOAD_STORE_THRESHOLD},\"min_offload_tokens\":${KV_OFFLOAD_MIN_TOKENS}}}")
 fi
 if [ "${NO_SPEC:-0}" != "1" ] && [ -n "$SPEC_CONFIG" ]; then
