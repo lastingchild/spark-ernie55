@@ -23,16 +23,16 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
 
 Measured on `ERNIE-5.5-Flash-Preview` (`vllm-ernie` `fe07a200c`, `overlay/VLLM_REV=fe07a200c` over `spark-ernie55:d34b4d570` runtime, `2026-11-29`, clocks unlocked: GPU `3,003 MHz`, CPU big cores `3.9 GHz`, `performance` governor) using `tools/bench_sparkdash_protocol.py --mode all` (**sparkDash** `PrefillBench` & `DecodeBench` protocols) with `--load-format direct --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 524288 --max-num-batched-tokens 8448 --max-num-seqs 8 --gpu-memory-utilization 0.85 --compilation-config '{"max_cudagraph_capture_size": 64}' -e VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS=sparse_mla_sm120_decode_dsv4 -e PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.85 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true}'` and `--kv-transfer-config` (`NVMeOffloadingSpec`, `128 GiB`/node):
 
-### Prefill Throughput (`sparkDash PrefillBench`, calibrated `overheadMs=135.37 ms`)
+### Prefill Throughput (`sparkDash PrefillBench`, uncalibrated `prompt_tokens / TTFT`)
 
 | Context | Prompt Tokens | Median TTFT | Prefill Throughput | Repeats |
 | --- | ---: | ---: | ---: | :---: |
-| **4K** | `3,956` | `1.174 s` | **`3,807.9 tok/s`** | 3 |
-| **8K** | `7,889` | `2.170 s` | **`3,877.7 tok/s`** | 3 |
-| **16K** | `15,732` | `4.301 s` | **`3,777.0 tok/s`** | 3 |
-| **32K** | `31,441` | `8.671 s` | **`3,683.7 tok/s`** | 3 |
-| **64K** | `62,836` | `18.094 s` | **`3,498.9 tok/s`** | 2 |
-| **128K** | `125,649` | `40.005 s` | **`3,151.5 tok/s`** | 2 |
+| **4K** | `3,956` | `1.174 s` | **`3,368.9 tok/s`** | 3 |
+| **8K** | `7,889` | `2.170 s` | **`3,635.7 tok/s`** | 3 |
+| **16K** | `15,732` | `4.301 s` | **`3,658.1 tok/s`** | 3 |
+| **32K** | `31,441` | `8.671 s` | **`3,626.2 tok/s`** | 3 |
+| **64K** | `62,836` | `18.094 s` | **`3,472.7 tok/s`** | 2 |
+| **128K** | `125,649` | `40.005 s` | **`3,140.8 tok/s`** | 2 |
 
 ### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, `n=3` median, DSpark `k=7`)
 
