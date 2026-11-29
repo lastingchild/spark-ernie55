@@ -71,12 +71,13 @@ fi
 for m in ${EXTRA_MOUNTS:-}; do run_args+=(-v "$m"); done
 
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.85}"
+MAX_NUM_SCHEDULED_TOKENS="${MAX_NUM_SCHEDULED_TOKENS:-2048}"
 serve=(
   /models/ernie --served-model-name ernie --host "$API_HOST" --port "$API_PORT" --trust-remote-code
   --tensor-parallel-size 2 --nnodes 2 --master-addr "$MASTER" --master-port 29501
   --load-format direct
   --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 524288 --max-num-seqs 8
-  --max-num-batched-tokens 8448 --max-num-scheduled-tokens 4096 --gpu-memory-utilization "$GPU_MEM_UTIL"
+  --max-num-batched-tokens 8448 --max-num-scheduled-tokens "$MAX_NUM_SCHEDULED_TOKENS" --gpu-memory-utilization "$GPU_MEM_UTIL"
   --prefill-yield short --prefill-yield-limit-s 10 --async-scheduling --mm-processor-cache-gb 0
   --compilation-config '{"max_cudagraph_capture_size": 64}'
   --kernel-config '{"linear_backend": "tilelang"}'
