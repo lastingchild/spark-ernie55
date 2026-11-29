@@ -1,6 +1,6 @@
 # Kernel Map — Which Kernel Runs Each Block
 
-Baseline = image `spark-ernie55:d34b4d570` + `vllm-ernie` `5aa73fa55` (`overlay/VLLM_REV=5aa73fa55`, 2026-11-29 18:45 KST, batch-invariant `M <= 64` verify + `DEAD_ROWS_TAU=0.15` default). Paths are relative to the `vllm-ernie` tree.
+Baseline = image `spark-ernie55:d34b4d570` + `vllm-ernie` `fe07a200c` (`overlay/VLLM_REV=fe07a200c`, 2026-11-29 20:30 KST, batch-invariant `M <= 64` verify + `DEAD_ROWS_TAU=0.15` + ERNIE 7-step IRLS warm prior / `refit=50`). Paths are relative to the `vllm-ernie` tree.
 Legacy 8K 1-chunk prefill per-block timings = Wave 4b rank0 trace (`2,431 ms` baseline, 2026-11-28 · [plans/2026-11-28-post-3500-phase-plan.md](plans/2026-11-28-post-3500-phase-plan.md)).
 
 2026-11-28: **Full b12x removal & HCA+VHA TileLang single-pass integration** — Completely stripped `b12x` from the image (`Dockerfile`, `scripts/build.sh`, deleted `scripts/b12x_situ.py`) and `ernie5_5/` paths; `tp2.sh` launches with `--moe-backend tilelang`. Pure production (`DEV_TREE=0 DEV_UNFREEZE=0`) 1-chunk 8K prefill reaches `3,617~3,655 tok/s` (4K `3,509~3,526 tok/s`).
@@ -17,7 +17,7 @@ Legacy 8K 1-chunk prefill per-block timings = Wave 4b rank0 trace (`2,431 ms` ba
 | VHA | HCA prefill fused into `hca_sm120.py` + zero-copy receive (`ptr_as_cuda_tensor` + `.cv`), Triton in-place for DSA and fallback | Same | `nvidia/hca_sm120.py` · `nvidia/attention.py` | Shortened in Stage 2D/2E |
 | mHC | TileLang `mhc_post_project_prefill` (`>= 256`, L2-tiled 384 at `> 512`) · TF32 `hc_prenorm` + `pre_big_fuse` (`> 64`) | TileLang fused post+prenorm (`_FUSED_POST_PRE_MAX_TOKENS=64`, FP32 `n_splits=8`) | `mhc.py` · `kernels/mhc/tilelang_kernels.py` · `nvidia/mhc_prefill.py` | 191.7 |
 | LM head | — | 12-bit `packed_bf16` vocab-parallel (with multimax guard) | `nvidia/model.py` | — |
-| DSpark speculative decoding | — | TileLang FP8 · screening Markov head · `TileLangConfidenceHead(steps=7)` · CopyDrafter(`max_drafts=16`) · adaptive verification (`DEAD_ROWS_TAU=0.15` default) | `nvidia/dspark.py` · `speculative.py` · `spec_decode/adaptive_verification.py` | — |
+| DSpark speculative decoding | — | TileLang FP8 · screening Markov head · `TileLangConfidenceHead(steps=7)` · CopyDrafter(`max_drafts=16`) · adaptive verification (`DEAD_ROWS_TAU=0.15` + ERNIE 7-step IRLS prior `slope=0.60`, `refit=50`) | `nvidia/dspark.py` · `speculative.py` · `spec_decode/adaptive_verification.py` · `acceptance_estimator.py` | — |
 | TP2 communication | sparknet oneshot (≤ 64 MiB) · PyNCCL `reduce_scatter_pair` · 0-SM `SpAsyncRoceChannel` (72 MiB 2-slot pinned memory) | sparknet oneshot | `nvidia/sp_prefill.py` | RDMA wait 86.3 |
 | KV cache | fp8 · grouped byte packing | | `kv_cache_utils.py` | — |
 

@@ -427,6 +427,19 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
     has_own_embed_tokens = False
     has_own_lm_head = False
     draft_id_to_target_id = None
+    # Empirically fitted 7-step IRLS warm prior for ERNIE 5.5 DSpark margin-aware
+    # confidence head (applies to ERNIE only; DeepSeek keeps its 5-step defaults).
+    confidence_margin_warm_slope: float = 0.60
+    confidence_margin_warm_intercepts: tuple[float, ...] = (
+        -1.65,
+        -1.35,
+        -1.60,
+        -1.40,
+        -1.55,
+        -1.70,
+        -1.45,
+    )
+    acceptance_refit_interval: int = 50
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()

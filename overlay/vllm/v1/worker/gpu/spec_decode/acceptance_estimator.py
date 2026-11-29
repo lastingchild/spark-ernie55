@@ -503,6 +503,7 @@ class OnlineAcceptanceEstimator:
     ):
         self.num_speculative_steps = num_speculative_steps
         self.device = device
+        self._refit_interval: int = self.REFIT_INTERVAL
         self._steps_since_refit = 0
         self._refits = 0
         self._warm_started = False
@@ -596,15 +597,23 @@ class OnlineAcceptanceEstimator:
         self,
         *,
         warm_start: bool = False,
+        prior_slope: float | None = None,
         prior_intercepts: tuple[float, ...] | list[float] | None = None,
         with_margin: bool = False,
+        refit_interval: int | None = None,
     ) -> None:
         """Reset coefficients for a scalar confidence head; ``with_margin``, for
         the feature that carries the draft's top-2 margin."""
+        if refit_interval is not None:
+            self._refit_interval = int(refit_interval)
         self.slope.fill_(
-            _WARM_MARGIN_CONFIDENCE_SLOPE
-            if with_margin and warm_start
-            else _INIT_CONFIDENCE_HEAD_SLOPE
+            float(prior_slope)
+            if prior_slope is not None
+            else (
+                _WARM_MARGIN_CONFIDENCE_SLOPE
+                if with_margin and warm_start
+                else _INIT_CONFIDENCE_HEAD_SLOPE
+            )
         )
         if warm_start or prior_intercepts is not None:
             priors = (
@@ -688,7 +697,7 @@ class OnlineAcceptanceEstimator:
             )
 
         self._steps_since_refit += 1
-        if self._steps_since_refit < self.REFIT_INTERVAL:
+        if self._steps_since_refit < self._refit_interval:
             return
         self._steps_since_refit = 0
 
@@ -836,7 +845,7 @@ class OnlineAcceptanceEstimator:
         self.counts += observed.to(torch.float32).sum(dim=0)
 
         self._steps_since_refit += 1
-        if self._steps_since_refit < self.REFIT_INTERVAL:
+        if self._steps_since_refit < self._refit_interval:
             return
         self._steps_since_refit = 0
 

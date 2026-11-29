@@ -84,3 +84,13 @@ Using `bench_concurrency_sweep.py` (`3` full runs per config across `C=1, 2, 4, 
 
 - `D1-ERNIE-FIT` outperformed `BASE-5aa73fa55` across `C=1 (+2.6%)`, `C=2 (+2.7%)`, and `C=4 (+3.4%)`, while `BASE-5aa73fa55` edged `C=8` (`215.6` vs `211.8 tok/s`, `-1.8%`, driven by `D1-ERNIE-FIT` Run 1 `C=8 code_T0` at `267.9` vs Runs 2/3 at `286.6/292.6`). Temporary env instrumentation was reverted back to `5aa73fa55` and `ernie-tp2` restored on `5aa73fa55` with unlocked clocks (`3,003 MHz / 3.9 GHz`).
 
+## 7. Final Adoption (`vllm-ernie` `fe07a200c`)
+
+- Promoted `D1-ERNIE-FIT` as ERNIE-only defaults on `Ernie5_5DSparkForCausalLM` in `vllm-ernie` commit `fe07a200c` (`vllm/models/ernie5_5/nvidia/dspark.py`, `vllm/v1/worker/gpu/spec_decode/acceptance_estimator.py`, `vllm/v1/worker/gpu/spec_decode/dspark/speculator.py`): `confidence_margin_warm_slope = 0.60`, `confidence_margin_warm_intercepts = (-1.65, -1.35, -1.60, -1.40, -1.55, -1.70, -1.45)`, and `acceptance_refit_interval = 50` (leaving DeepSeek defaults untouched).
+- Synced `spark-ernie55/overlay/` (`344` files, `overlay/VLLM_REV = fe07a200c`) and deployed `ernie-tp2` via `DEV_TREE=1` over `spark-ernie55:d34b4d570` with unlocked clocks (`GPU 3,003 MHz`, `CPU 3.9 GHz / 2.808 GHz`).
+- Post-commit live verification on `ernie-tp2`:
+  - `ERNIE_DEFAULTS: 0.6 (-1.65, -1.35, -1.6, -1.4, -1.55, -1.7, -1.45) 50`
+  - `verify_c4_m64.py --quick`: `Check 2 (quick) PASS=True`, `OVERALL_M64_C4_PASS=True` (`max_dlp=0.000000` across `C=2..4`)
+  - `quality_gate.py`: `exact=10/10`, `mean_ppl base=1.2913 opt=1.2913 (dPPL=+0.00%)`, `KL(p50/p95/max)=0.00000/0.00000/0.00000` (`n=2408 tok`, `loops=0/10`)
+  - `bench_ernie.py` (`C=1`, unlocked): `decode-code T=0 66.9` (`acc=3.76`), `decode-ko T=0 58.5` (`acc=3.05`), `decode-ko T=0.6 54.7` (`acc=2.95`), `decode-en T=0 51.7` (`acc=2.63`), `prefill-4k 3068.1`, `prefill-8k 3662.9` tok/s.
+

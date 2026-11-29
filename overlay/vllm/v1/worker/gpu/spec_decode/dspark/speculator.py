@@ -392,8 +392,23 @@ class DSparkSpeculator(DFlashSpeculator):
                 and self._vocab_parallel_greedy(local_head)
                 and getattr(self.model, "confidence_takes_margin", False)
             )
+            prior_slope = (
+                getattr(self.model, "confidence_margin_warm_slope", None)
+                if self._confidence_margin
+                else None
+            )
+            prior_intercepts = (
+                getattr(self.model, "confidence_margin_warm_intercepts", None)
+                if self._confidence_margin
+                else None
+            )
+            refit_interval = getattr(self.model, "acceptance_refit_interval", None)
             self.acceptance_estimator.reset_for_confidence_head(
-                warm_start=True, with_margin=self._confidence_margin
+                warm_start=True,
+                prior_slope=prior_slope,
+                prior_intercepts=prior_intercepts,
+                with_margin=self._confidence_margin,
+                refit_interval=refit_interval,
             )
 
     @property
