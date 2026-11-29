@@ -1,6 +1,6 @@
 # Tried and Rejected (Do Not Repeat)
 
-Attempts rejected based on measured results and their reasons. Check whether the underlying conditions below have changed before revisiting any of them. Background = the corresponding date entries in [history.md](history.md).
+Attempts rejected based on measured results and their reasons. Check whether the underlying conditions below have changed before revisiting any of them. Background = the corresponding date entries in [sessions/](sessions/) (summary in [docs/README.md](README.md)).
 
 | Date | Attempt | Result | Reason |
 |---|---|---|---|
