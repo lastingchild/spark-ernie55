@@ -82,6 +82,18 @@ Measured on `90cfef373` (`overlay/VLLM_REV=90cfef373`, `2026-11-30`, clocks unlo
   - If you cannot change the UEFI carveout (stock `~119.5 GiB` `MemTotal`), lower `GPU_MEM_UTIL` to `0.82`–`0.83` when launching `scripts/tp2.sh`.
 - **Direct ConnectX-7 RoCE link** configured between the two nodes (and `kho=off` kernel boot parameter on DGX OS kernel `7.0+` via `nvidia-spark-grub-kho`).
 
+#### Verified Host Environment (Both Nodes Identical)
+
+| Component | Verified Version / Setting |
+| --- | --- |
+| **OS / DGX OS** | Ubuntu `24.04.5 LTS` / DGX OS `7.6.0` |
+| **Linux Kernel** | `7.0.0-1025-nvidia` (`kho=off`, `CmaTotal=0 kB`) |
+| **UEFI / BIOS** | AMI `5.36_0ACUM028` (`2026-09-04`), Display Reserved Memory = `0.5 GB` (`MemTotal 123.18 GiB`) |
+| **System Firmware (`fwupdmgr`)** | UEFI `0x02009e0f` / `0x00000519`, Embedded Controller `0x03000d07` |
+| **NVIDIA Host Driver** | `580.178.04` (Driver CUDA `13.0`; container toolchain CUDA `13.5.37` SBSA) |
+| **ConnectX-7 NIC Firmware** | `28.45.4028` (`mlx5_core`, composite `28.50.1002`) |
+| **Container Runtime** | Docker `29.6.2` + NVIDIA Container Toolkit `1.20.2` |
+
 ### 1. Download the model checkpoint (both nodes)
 
 Download `baidu/ERNIE-5.5-Flash-Preview` (~155 GiB) to the same path on both DGX Spark nodes (e.g. `$HOME/models/ERNIE-5.5-Flash-Preview`):
