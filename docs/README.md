@@ -1,0 +1,36 @@
+# docs — ERNIE 5.5 Engine Development Log
+
+All development records for this engine (images, vLLM overlay, and kernels) live here. Records for operations nodes (Spark setup, wiring, LiteLLM, etc.) live outside this repo.
+
+| File | Contents |
+|---|---|
+| [model.md](model.md) | Model facts — layer structure, ERNIE-specific components, weight formats, and why ds41f kernels do not fit |
+| [kernel-map.md](kernel-map.md) | Kernels running per block, source files, 8K prefill timings, and measured GB10 specs |
+| [rejected.md](rejected.md) | Tried-and-rejected attempts with reasons, and lossless verification criteria |
+| [sessions/](sessions/) | Session logs `YYYY-MM-DD-<topic>.md` — one per session |
+| [plans/](plans/) | Plans and handoff docs (moved from Antigravity session artifacts; node names normalized to head/worker) |
+
+## Documentation Rules
+
+- Leave one record per work session in `sessions/`. Use KST timestamps and absolute dates instead of relative dates.
+- Record commits, measured numbers, and verdicts (accepted / rejected) together. Add a row to `rejected.md` for any rejected attempt.
+- Update the corresponding row in `kernel-map.md` whenever a kernel changes.
+- Write new plans in `plans/` as `YYYY-MM-DD-<topic>.md`.
+- Do not write node addresses or tokens (those belong in `.env.local`).
+
+## Milestones (TP2 · 2× GB10)
+
+| Date | Base Commit (`vllm-ernie`) | 8K prefill | Decode Korean T=0 | Notes |
+|---|---|---:|---:|---|
+| 11-26 | Initial graph bring-up | 6.4K 1,230 tok/s | 22.8 tok/s | b12x autotune disabled |
+| 11-26 | `bfe983f0d` Phase 0~2 | 1,806 | 38.6~40.3 | KV 91.7x · DSA TileLang |
+| 11-27 | `a3e37c4ca` | 2,192 | 50.1 | Fixed 3 quality gate bugs |
+| 11-27 | `7d939b5ee` | 2,454 | — | Prefill loop Iter 1~6 |
+| 11-27 | `6c8b6e34d` | 2,596 | 54.4 | Zero-copy `reduce_scatter_pair` |
+| 11-27 | `e57e0031e` Step D2 | 1-chunk 4K 2,669 | 56.0 ms/step | 0-SM DBO |
+| 11-27 | `ec0ef9995` | 1-chunk 2,738 | 49.9 tok/s (prose) | CopyDrafter · adaptive verification · KV 1.2M |
+| 11-28 | `42f5b8157` Wave 1 | 3,008 | — | SP prefill DBO · HCA A2+RS |
+| 2026-11-28 | `9eb4356d4` | 1-chunk 8K 3,617~3,655 (4K 3,509~3,526) | 55.8 (code 60.2) | b12x fully removed (TileLang MoE), HCA+VHA single-pass (`hca_sm120.py`), `vha_zc`, `hca_rs_sym`, `rs_direct_send` |
+| 2026-11-29 | `fdad4389c` | 8K 3,397 (16K 3,355 · async) | 52.3 (T=0.6 54.0 · code 67.9) | Direct Load (`21.4s`), 2-stage `memguard` (5G/3G), 1126 `--prefill-yield short`, KV `2.18M` (`4.15x`), IEEE `tanhf`/`expf` decode SiTU + D4-1/2/3 (`dPPL=+0.10%`) |
+
+Detailed numbers and conditions = `sessions/`. Next target = [plans/2026-11-28-5k-prefill-decode-update-plan.md](plans/2026-11-28-5k-prefill-decode-update-plan.md) (8K 4,700~5,150 · 16K 5,050~5,550 tok/s, decode +5~10 tok/s, KV 1.9~2.7M tok · M1~M7 memory reclamation, 1126 freeze prevention · memguard).
