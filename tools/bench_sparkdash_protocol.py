@@ -44,6 +44,19 @@ FILLER_UNIT = (
 )
 
 
+def percentile(vals: list[float], q: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    if len(s) == 1:
+        return s[0]
+    pos = (len(s) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(s) - 1)
+    frac = pos - lo
+    return s[lo] * (1.0 - frac) + s[hi] * frac
+
+
 def stream_chat(
     base_url: str,
     model: str,
@@ -75,6 +88,7 @@ def stream_chat(
     t0 = time.perf_counter()
     t_first: float | None = None
     t_last: float | None = None
+    itl_ms: list[float] = []
     chunks = 0
     usage: dict[str, Any] | None = None
 
@@ -102,6 +116,8 @@ def stream_chat(
                     now = time.perf_counter()
                     if t_first is None:
                         t_first = now
+                    elif t_last is not None:
+                        itl_ms.append((now - t_last) * 1000.0)
                     t_last = now
                     chunks += 1
 
@@ -121,6 +137,9 @@ def stream_chat(
         "ttft_ms": ttft_ms,
         "duration_ms": (t_end - t0) * 1000.0,
         "decode_tps": decode_tps,
+        "itl_ms": itl_ms,
+        "itl_p50_ms": percentile(itl_ms, 0.50),
+        "itl_p95_ms": percentile(itl_ms, 0.95),
     }
 
 
@@ -181,13 +200,15 @@ def run_prefill_bench(
             "target_tokens": target,
             "prompt_tokens": int(statistics.median(pts)),
             "median_ttft_ms": round(statistics.median(ttfts), 2),
+            "ttft_p50_ms": round(percentile(ttfts, 0.50), 2),
+            "ttft_p95_ms": round(percentile(ttfts, 0.95), 2),
             "median_tps": round(statistics.median(tps_list), 2),
             "repeats": repeats,
         }
         rows.append(row)
         print(
             f"  {target:>6d} tok | pt={row['prompt_tokens']:>6d} | "
-            f"ttft={row['median_ttft_ms']/1000:6.3f}s | "
+            f"ttft p50={row['ttft_p50_ms']/1000:6.3f}s p95={row['ttft_p95_ms']/1000:6.3f}s | "
             f"prefill={row['median_tps']:7.1f} tok/s (n={repeats})"
         )
     return rows
@@ -240,7 +261,10 @@ def run_decode_bench(
                     )
                 wall_s = time.perf_counter() - t0
                 mean_tps = statistics.mean(r["decode_tps"] for r in results)
-                med_ttft = statistics.median(r["ttft_ms"] for r in results)
+                ttfts = [r["ttft_ms"] for r in results]
+                e2es = [r["duration_ms"] for r in results]
+                all_itl = [x for r in results for x in r["itl_ms"]]
+                med_ttft = statistics.median(ttfts)
                 tot_dec = sum(max(r["completion_tokens"] - 1, 0) for r in results)
                 agg_tps = tot_dec / max(wall_s - med_ttft / 1000.0, 1e-3)
                 row = {
@@ -250,12 +274,20 @@ def run_decode_bench(
                     "mean_per_stream_tps": round(mean_tps, 2),
                     "aggregate_tps": round(agg_tps, 2),
                     "median_ttft_ms": round(med_ttft, 2),
+                    "ttft_p50_ms": round(percentile(ttfts, 0.50), 2),
+                    "ttft_p95_ms": round(percentile(ttfts, 0.95), 2),
+                    "itl_p50_ms": round(percentile(all_itl, 0.50), 2),
+                    "itl_p95_ms": round(percentile(all_itl, 0.95), 2),
+                    "e2e_p50_ms": round(percentile(e2es, 0.50), 2),
+                    "e2e_p95_ms": round(percentile(e2es, 0.95), 2),
                     "total_tokens": sum(r["completion_tokens"] for r in results),
                 }
                 out_rows.append(row)
                 print(
                     f"  {ptype:10s} C={c} | per-stream={row['mean_per_stream_tps']:6.1f} tok/s | "
-                    f"agg={row['aggregate_tps']:6.1f} tok/s | ttft={row['median_ttft_ms']:5.1f} ms"
+                    f"agg={row['aggregate_tps']:6.1f} tok/s | "
+                    f"ttft(p50/p95)={row['ttft_p50_ms']:5.1f}/{row['ttft_p95_ms']:5.1f} ms | "
+                    f"itl(p50/p95)={row['itl_p50_ms']:5.1f}/{row['itl_p95_ms']:5.1f} ms"
                 )
     return out_rows
 
@@ -267,7 +299,7 @@ def main() -> None:
     ap.add_argument("--mode", choices=("all", "prefill", "decode"), default="all")
     ap.add_argument("--thinking", choices=("false", "true", "both"), default="both")
     ap.add_argument("--max-tokens", type=int, default=400)
-    ap.add_argument("--temperature", type=float, default=0.7)
+    ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument(
         "--sizes",
         default="4096,8192,16384,32768,65536,131072",

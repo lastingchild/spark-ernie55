@@ -97,11 +97,25 @@ def collect(url: str, model: str, out_path: str, max_tokens: int) -> None:
     print(f"\nSaved {len(results)} results to {out_path} (loops={loops}/{len(results)})")
 
 
+def percentile(vals: list[float], q: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    if len(s) == 1:
+        return s[0]
+    pos = (len(s) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(s) - 1)
+    frac = pos - lo
+    return s[lo] * (1.0 - frac) + s[hi] * frac
+
+
 def compare(base_path: str, opt_path: str) -> None:
     base = {r["id"]: r for r in json.loads(Path(base_path).read_text(encoding="utf-8"))}
     opt = {r["id"]: r for r in json.loads(Path(opt_path).read_text(encoding="utf-8"))}
     exact_matches = 0
     total_ppl_base, total_ppl_opt = [], []
+    all_kls = []
     for pid, b in base.items():
         o = opt[pid]
         bt, ot = b["tokens"], o["tokens"]
@@ -109,7 +123,7 @@ def compare(base_path: str, opt_path: str) -> None:
         same = bt == ot
         if same:
             exact_matches += 1
-        # Symmetric top-5 KL on shared prefix
+        # Top-5 KL on shared prefix
         kls = []
         for i in range(first_diff):
             pb = b["top_logprobs"][i]
@@ -119,14 +133,25 @@ def compare(base_path: str, opt_path: str) -> None:
                 lo = po.get(tok, -20.0)
                 kl += math.exp(lb) * (lb - lo)
             kls.append(max(kl, 0.0))
+        all_kls.extend(kls)
         mean_kl = sum(kls) / max(len(kls), 1)
+        kl_p50 = percentile(kls, 0.50)
+        kl_p95 = percentile(kls, 0.95)
         dppl = (o["ppl"] - b["ppl"]) / max(b["ppl"], 1e-9) * 100.0
         total_ppl_base.append(b["ppl"])
         total_ppl_opt.append(o["ppl"])
-        print(f"[{pid:10s}] exact={str(same):5s} first_diff={first_diff:3d}/{len(bt):3d} kl={mean_kl:.5f} dPPL={dppl:+6.2f}% loop(b/o)={int(b['loop'])}/{int(o['loop'])}")
+        print(
+            f"[{pid:10s}] exact={str(same):5s} first_diff={first_diff:3d}/{len(bt):3d} "
+            f"kl(mean/p50/p95)={mean_kl:.5f}/{kl_p50:.5f}/{kl_p95:.5f} "
+            f"dPPL={dppl:+6.2f}% loop(b/o)={int(b['loop'])}/{int(o['loop'])}"
+        )
     mb = sum(total_ppl_base) / len(total_ppl_base)
     mo = sum(total_ppl_opt) / len(total_ppl_opt)
-    print(f"\nSummary: exact={exact_matches}/{len(base)}, mean_ppl base={mb:.4f} opt={mo:.4f} (dPPL={(mo-mb)/mb*100:+.2f}%)")
+    print(
+        f"\nSummary: exact={exact_matches}/{len(base)}, "
+        f"mean_ppl base={mb:.4f} opt={mo:.4f} (dPPL={(mo-mb)/mb*100:+.2f}%), "
+        f"KL(p50/p95/max)={percentile(all_kls, 0.50):.5f}/{percentile(all_kls, 0.95):.5f}/{max(all_kls, default=0.0):.5f} (n={len(all_kls)} tok)"
+    )
 
 
 if __name__ == "__main__":

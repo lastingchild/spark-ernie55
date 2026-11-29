@@ -34,23 +34,25 @@ Measured on `ERNIE-5.5-Flash-Preview` (`spark-ernie55:bc9b3c35b`, `2026-11-29`, 
 | **64K** | `65,571` | `18.618 s` | **`3,564.0 tok/s`** | 2 |
 | **128K** | `131,104` | `41.319 s` | **`3,190.0 tok/s`** | 2 |
 
-### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=400`, `T=0.7`, DSpark `k=7`)
+### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=400`, `T=1.0`, DSpark `k=7`)
 
 **`thinking=false` (direct output, `enable_thinking=false`):**
 
-| Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) |
-| --- | ---: | ---: | ---: | ---: |
-| **`structured`** (`count 1→200`) | **`135.6 tok/s`** | `115.9` / **`231.8 tok/s`** | `93.9` / **`375.5 tok/s`** | `75.3` / **`601.9 tok/s`** (`8/8`) |
-| **`code`** | **`93.5 tok/s`** | `73.6` / **`146.3 tok/s`** | `53.9` / **`200.0 tok/s`** | `38.2` / **`272.2 tok/s`** (`8/8`) |
-| **`prose`** | **`49.1 tok/s`** | `45.7` / **`88.1 tok/s`** | `34.0` / **`129.5 tok/s`** | `26.3` / **`196.3 tok/s`** (`8/8`) |
+| Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT / ITL (`p50`/`p95`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **`structured`** (`count 1→200`) | **`135.2 tok/s`** | `116.4` / **`232.8 tok/s`** | `96.5` / **`385.9 tok/s`** | `75.4` / **`603.3 tok/s`** (`8/8`) | `178.2 ms` / `57.9 / 63.1 ms` |
+| **`code`** | **`78.1 tok/s`** | `54.6` / **`103.3 tok/s`** | `44.5` / **`172.8 tok/s`** | `32.5` / **`242.5 tok/s`** (`8/8`) | `220.6 ms` / `60.0 / 66.7 ms` |
+| **`prose`** | **`42.0 tok/s`** | `35.5` / **`69.9 tok/s`** | `31.5` / **`122.8 tok/s`** | `23.7` / **`177.0 tok/s`** (`8/8`) | `220.0 ms` / `49.0 / 58.0 ms` |
 
-**`thinking=true` (reasoning enabled):**
+**`thinking=true` (reasoning enabled, `T=1.0`):**
 
-| Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) |
-| --- | ---: | ---: | ---: | ---: |
-| **`structured`** (`count 1→200`) | **`103.6 tok/s`** | `77.6` / **`134.4 tok/s`** | `69.3` / **`230.7 tok/s`** | `46.3` / **`331.6 tok/s`** (`8/8`) |
-| **`code`** | **`55.5 tok/s`** | `40.7` / **`80.4 tok/s`** | `41.8` / **`122.3 tok/s`** | `27.5` / **`175.2 tok/s`** (`8/8`) |
-| **`prose`** | **`48.1 tok/s`** | `33.2` / **`63.8 tok/s`** | `27.2` / **`99.2 tok/s`** | `20.6` / **`151.2 tok/s`** (`8/8`) |
+| Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT / ITL (`p50`/`p95`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **`structured`** (`count 1→200`) | **`60.4 tok/s`** | `67.7` / **`127.2 tok/s`** | `63.4` / **`182.9 tok/s`** | `49.8` / **`312.9 tok/s`** (`8/8`) | `181.5 ms` / `55.0 / 63.9 ms` |
+| **`code`** | **`34.1 tok/s`** | `28.3` / **`55.7 tok/s`** | `25.0` / **`95.5 tok/s`** | `19.0` / **`129.2 tok/s`** (`8/8`) | `249.9 ms` / `51.1 / 61.9 ms` |
+| **`prose`** | **`35.2 tok/s`** | `33.9` / **`67.6 tok/s`** | `27.3` / **`106.7 tok/s`** | `21.7` / **`167.7 tok/s`** (`8/8`) | `185.0 ms` / `49.2 / 129.0 ms` |
+
+> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). At `C=8`, ITL `p50`/`p95` is `93.8–134.4 ms` / `108.5–152.0 ms` (`thinking=false`) and `98.2–121.2 ms` / `116.1–139.6 ms` (`thinking=true`).*
 
 ### Memory & Integrity Verification
 
@@ -58,7 +60,7 @@ Measured on `ERNIE-5.5-Flash-Preview` (`spark-ernie55:bc9b3c35b`, `2026-11-29`, 
 | --- | --- |
 | KV Cache Pool (`--gpu-memory-utilization 0.85`) | `2,187,434` tokens (`17.62 GiB`, `4.17×` @ `524,288` tok; `free_memory=8.07 GiB`, `memguard=active`) |
 | NVMe KV Offload (`O_DIRECT`, `128 GiB`/node, `ARC`, `16K` min) | 4K (`<16K`): `0 B` written; 64K (`65,462` tok) after GPU cache reset: **`0.497 s` TTFT (`131,671 tok/s`, `48.5×` vs cold)**, 7-digit needle **`ok=True`** |
-| `quality_gate` (`256` tok, vs `qg_tl_256`) | `mean_ppl 1.2315–1.2535` vs `1.2690` (**`dPPL -2.95%` to `-1.22%`**), back-to-back local `T=0` **`loops=0/10`**, shared-prefix `KL 0.00000–0.02574` (`code_1` `256/256` exact) |
+| `quality_gate` (`256` tok, vs `qg_tl_256`) | `mean_ppl 1.2315–1.2535` vs `1.2690` (**`dPPL -2.95%` to `-1.22%`**), back-to-back local `T=0` **`loops=0/10`**, shared-prefix `KL p50=0.00000 / p95=0.00916` (per-prompt mean `0.00000–0.02574`, `code_1` `256/256` exact) |
 | Upstream OpenRouter `T=0` Parity (`baidu/ernie-5.5-flash-preview`) | **7/10 prompts** match upstream character-for-character from token 0 (`30–669` consecutive chars: `code_3` `669`, `en_short_2` `236`, `code_1` `167`, `ko_short_2` `70`, `en_short_1` `56`, `ko_long_2` `55`, `ko_long_1` `30`); the other 3 (`ko_short_1`, `en_long_1`, `code_2`) are bimodal token-0 splits between `'The'`/`'We'` (`98.8–99.9%` combined mass) where OpenRouter itself flips between `'The'` and `'We'` across identical `T=0` calls |
 | Long-Context Needles & `sanity.py` | `16K / 64K / 128K` needles `3/3 PASS`; `bond` (`77.3 tok/s`), `vat_rate`, `depreciation`, `korean`, `arith` PASS (all outputs accurate) |
 
