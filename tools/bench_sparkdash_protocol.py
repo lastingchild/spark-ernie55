@@ -222,6 +222,7 @@ def run_decode_bench(
     max_tokens: int,
     temperature: float,
     top_p: float = 0.95,
+    decode_repeats: int = 0,
 ) -> list[dict[str, Any]]:
     print("\n=== DecodeBench (sparkDash protocol) ===")
     # Warmup
@@ -246,49 +247,65 @@ def run_decode_bench(
         for ptype, conc_list in plan:
             base_prompt = DECODE_PROMPTS[ptype]
             for c in conc_list:
-                prompts = [f"[{ptype}-{c}-{i}-{time.time_ns()}] {base_prompt}" for i in range(c)]
-                t0 = time.perf_counter()
-                with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
-                    results = list(
-                        ex.map(
-                            lambda p: stream_chat(
-                                base_url,
-                                model,
-                                p,
-                                max_tokens=max_tokens,
-                                temperature=temperature,
-                                top_p=top_p,
-                                thinking=thinking,
-                            ),
-                            prompts,
+                reps = decode_repeats if decode_repeats > 0 else (3 if c == 1 else 1)
+                run_mean_tps: list[float] = []
+                run_agg_tps: list[float] = []
+                all_ttfts: list[float] = []
+                all_e2es: list[float] = []
+                all_itl: list[float] = []
+                total_tokens = 0
+                for rep in range(reps):
+                    prompts = [
+                        f"[{ptype}-{c}-{rep}-{i}-{time.time_ns()}] {base_prompt}"
+                        for i in range(c)
+                    ]
+                    t0 = time.perf_counter()
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
+                        results = list(
+                            ex.map(
+                                lambda p: stream_chat(
+                                    base_url,
+                                    model,
+                                    p,
+                                    max_tokens=max_tokens,
+                                    temperature=temperature,
+                                    top_p=top_p,
+                                    thinking=thinking,
+                                ),
+                                prompts,
+                            )
                         )
-                    )
-                wall_s = time.perf_counter() - t0
-                mean_tps = statistics.mean(r["decode_tps"] for r in results)
-                ttfts = [r["ttft_ms"] for r in results]
-                e2es = [r["duration_ms"] for r in results]
-                all_itl = [x for r in results for x in r["itl_ms"]]
-                med_ttft = statistics.median(ttfts)
-                tot_dec = sum(max(r["completion_tokens"] - 1, 0) for r in results)
-                agg_tps = tot_dec / max(wall_s - med_ttft / 1000.0, 1e-3)
+                    wall_s = time.perf_counter() - t0
+                    ttfts = [r["ttft_ms"] for r in results]
+                    e2es = [r["duration_ms"] for r in results]
+                    med_ttft = statistics.median(ttfts)
+                    tot_dec = sum(max(r["completion_tokens"] - 1, 0) for r in results)
+                    run_mean_tps.append(statistics.mean(r["decode_tps"] for r in results))
+                    run_agg_tps.append(tot_dec / max(wall_s - med_ttft / 1000.0, 1e-3))
+                    all_ttfts.extend(ttfts)
+                    all_e2es.extend(e2es)
+                    all_itl.extend(x for r in results for x in r["itl_ms"])
+                    total_tokens += sum(r["completion_tokens"] for r in results)
+
                 row = {
                     "thinking": thinking,
                     "prompt_type": ptype,
                     "concurrency": c,
-                    "mean_per_stream_tps": round(mean_tps, 2),
-                    "aggregate_tps": round(agg_tps, 2),
-                    "median_ttft_ms": round(med_ttft, 2),
-                    "ttft_p50_ms": round(percentile(ttfts, 0.50), 2),
-                    "ttft_p95_ms": round(percentile(ttfts, 0.95), 2),
+                    "repeats": reps,
+                    "mean_per_stream_tps": round(statistics.median(run_mean_tps), 2),
+                    "aggregate_tps": round(statistics.median(run_agg_tps), 2),
+                    "median_ttft_ms": round(statistics.median(all_ttfts), 2),
+                    "ttft_p50_ms": round(percentile(all_ttfts, 0.50), 2),
+                    "ttft_p95_ms": round(percentile(all_ttfts, 0.95), 2),
                     "itl_p50_ms": round(percentile(all_itl, 0.50), 2),
                     "itl_p95_ms": round(percentile(all_itl, 0.95), 2),
-                    "e2e_p50_ms": round(percentile(e2es, 0.50), 2),
-                    "e2e_p95_ms": round(percentile(e2es, 0.95), 2),
-                    "total_tokens": sum(r["completion_tokens"] for r in results),
+                    "e2e_p50_ms": round(percentile(all_e2es, 0.50), 2),
+                    "e2e_p95_ms": round(percentile(all_e2es, 0.95), 2),
+                    "total_tokens": total_tokens,
                 }
                 out_rows.append(row)
                 print(
-                    f"  {ptype:10s} C={c} | per-stream={row['mean_per_stream_tps']:6.1f} tok/s | "
+                    f"  {ptype:10s} C={c} (n={reps}) | per-stream={row['mean_per_stream_tps']:6.1f} tok/s | "
                     f"agg={row['aggregate_tps']:6.1f} tok/s | "
                     f"ttft(p50/p95)={row['ttft_p50_ms']:5.1f}/{row['ttft_p95_ms']:5.1f} ms | "
                     f"itl(p50/p95)={row['itl_p50_ms']:5.1f}/{row['itl_p95_ms']:5.1f} ms"
@@ -306,6 +323,12 @@ def main() -> None:
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument(
+        "--decode-repeats",
+        type=int,
+        default=0,
+        help="Repeats per decode concurrency (0 = auto: 3 for C=1, 1 for C>1)",
+    )
+    ap.add_argument(
         "--sizes",
         default="4096,8192,16384,32768,65536,131072",
         help="Comma-separated prefill context sizes",
@@ -317,7 +340,13 @@ def main() -> None:
     if args.mode in ("all", "decode"):
         modes = [False, True] if args.thinking == "both" else [args.thinking == "true"]
         summary["decode"] = run_decode_bench(
-            args.url, args.model, modes, args.max_tokens, args.temperature, args.top_p
+            args.url,
+            args.model,
+            modes,
+            args.max_tokens,
+            args.temperature,
+            args.top_p,
+            args.decode_repeats,
         )
     if args.mode in ("all", "prefill"):
         sizes = [int(x.strip()) for x in args.sizes.split(",") if x.strip()]
