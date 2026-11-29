@@ -80,6 +80,14 @@ Measured on `90cfef373` (`overlay/VLLM_REV=90cfef373`, `2026-11-30`, clocks unlo
     # Expected with 0.5 GB carveout: ~129,168,xxx kB (~123.2 GiB)
     ```
   - If you cannot change the UEFI carveout (stock `~119.5 GiB` `MemTotal`), lower `GPU_MEM_UTIL` to `0.82`–`0.83` when launching `scripts/tp2.sh`.
+- **Headless UMA host tuning (recommended via [`scripts/host-prep.sh`](scripts/host-prep.sh))**:
+  - Disables OS GUI (`multi-user.target` / stops `display-manager`, reclaiming `~0.6 GiB`), disables desktop background daemons (`dgx-dashboard`, `snapd`, `cups`, `fwupd-refresh.timer`; avoids `~850 MiB` `dgx-dashboard` update spikes), and sets `vm.watermark_boost_factor=0` (prevents up to `0.87 GiB` `MemAvailable` under-reporting that causes false-positive `memguard` kills).
+  - Audit or apply on both nodes (reversible via `revert`):
+    ```bash
+    ssh spark-head 'bash -s check' < scripts/host-prep.sh
+    ssh spark-head 'sudo bash -s apply' < scripts/host-prep.sh
+    ssh spark-worker 'sudo bash -s apply' < scripts/host-prep.sh
+    ```
 - **Direct ConnectX-7 RoCE link** configured between the two nodes (and `kho=off` kernel boot parameter on DGX OS kernel `7.0+` via `nvidia-spark-grub-kho`).
 
 #### Verified Host Environment (Both Nodes Identical)
@@ -87,7 +95,8 @@ Measured on `90cfef373` (`overlay/VLLM_REV=90cfef373`, `2026-11-30`, clocks unlo
 | Component | Verified Version / Setting |
 | --- | --- |
 | **OS / DGX OS** | Ubuntu `24.04.5 LTS` / DGX OS `7.6.0` |
-| **Linux Kernel** | `7.0.0-1025-nvidia` (`kho=off`, `CmaTotal=0 kB`) |
+| **Linux Kernel** | `7.0.0-1025-nvidia` (`kho=off`, `CmaTotal=0 kB`, `vm.watermark_boost_factor=0`) |
+| **Host Services** | `multi-user.target` (GUI disabled), `dgx-dashboard` / `snapd` / `cups` disabled (`scripts/host-prep.sh`) |
 | **UEFI / BIOS** | AMI `5.36_0ACUM028` (`2026-09-04`), Display Reserved Memory = `0.5 GB` (`MemTotal 123.18 GiB`) |
 | **System Firmware (`fwupdmgr`)** | UEFI `0x02009e0f` / `0x00000519`, Embedded Controller `0x03000d07` |
 | **NVIDIA Host Driver** | `580.178.04` (Driver CUDA `13.0`; container toolchain CUDA `13.5.37` SBSA) |
@@ -159,7 +168,7 @@ spark-ernie55/
 ├── requirements/           # Hash-locked CUDA 13.5 SBSA debs & CuTe DSL 4.7.1 wheels
 ├── patches/                # Minimal patch series for nccl, tilelang, tile_kernels, sparknet
 ├── overlay/                # vLLM Python overlay (345 files; see docs/overlay.md for upstream diff breakdown)
-├── scripts/                # build.sh, tp2.sh, dev-sync.sh, sync-overlay.sh, sync-plugin.sh
+├── scripts/                # host-prep.sh, build.sh, tp2.sh, dev-sync.sh, sync-overlay.sh, sync-plugin.sh
 └── tools/                  # Benchmarks, quality gate, refdump, op/trace profilers, kernel checks
 ```
 
