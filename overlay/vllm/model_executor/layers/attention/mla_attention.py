@@ -202,6 +202,7 @@ return curr_o @ W_O
 import functools
 import itertools
 import math
+import os
 from abc import abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -266,6 +267,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.b12x import (
     B12xPreparationUnit,
     B12xWorkload,
@@ -430,6 +432,69 @@ def _detect_output_quant_key(
     return kFp8StaticTensorSym
 
 
+_BATCH_INVARIANT_VERIFY = (
+    os.environ.get("SPARK_ERNIE_BATCH_INVARIANT_VERIFY", "1") != "0"
+)
+
+
+@triton.jit
+def _bmm_small_m_invariant_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    M,
+    N,
+    K,
+    stride_ab,
+    stride_am,
+    stride_ak,
+    stride_bb,
+    stride_bk,
+    stride_bn,
+    stride_cb,
+    stride_cm,
+    stride_cn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Fixed K-reduction small-M BF16 BMM kernel invariant across decode M."""
+    pid_b = tl.program_id(0)
+    pid_mn = tl.program_id(1)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    pid_m = pid_mn // num_pid_n
+    pid_n = pid_mn % num_pid_n
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    a_base = a_ptr + pid_b * stride_ab
+    b_base = b_ptr + pid_b * stride_bb
+    c_base = c_ptr + pid_b * stride_cb
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    offs_k_base = tl.arange(0, BLOCK_K)
+    k_tiles = tl.cdiv(K, BLOCK_K)
+
+    for ki in range(k_tiles):
+        offs_k = ki * BLOCK_K + offs_k_base
+        k_valid = offs_k < K
+        a_ptrs = a_base + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+        b_ptrs = b_base + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+        a = tl.load(a_ptrs, mask=mask_m[:, None] & k_valid[None, :], other=0.0)
+        b = tl.load(b_ptrs, mask=k_valid[:, None] & mask_n[None, :], other=0.0)
+        acc = tl.dot(a, b, acc)
+
+    c_ptrs = c_base + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+    tl.store(
+        c_ptrs,
+        acc.to(c_ptr.dtype.element_ty),
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
 def _bmm_with_disjoint_batches(
     lhs: torch.Tensor, rhs: torch.Tensor, *, out: torch.Tensor
 ) -> None:
@@ -444,6 +509,39 @@ def _bmm_with_disjoint_batches(
     # matrices can read past their allocation. Disjoint matrices avoid that
     # access without changing logical values. Contiguous inputs remain aliases.
     if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
+        if (
+            _BATCH_INVARIANT_VERIFY
+            and lhs.shape[1] <= 64
+            and lhs.dtype == torch.bfloat16
+            and rhs.dtype == torch.bfloat16
+            and out.dtype == torch.bfloat16
+        ):
+            B, M, K = lhs.shape
+            N = rhs.shape[2]
+            grid = (B, triton.cdiv(M, 16) * triton.cdiv(N, 64))
+            _bmm_small_m_invariant_kernel[grid](
+                lhs,
+                rhs,
+                out,
+                M,
+                N,
+                K,
+                lhs.stride(0),
+                lhs.stride(1),
+                lhs.stride(2),
+                rhs.stride(0),
+                rhs.stride(1),
+                rhs.stride(2),
+                out.stride(0),
+                out.stride(1),
+                out.stride(2),
+                BLOCK_M=16,
+                BLOCK_N=64,
+                BLOCK_K=64,
+                num_warps=4,
+                num_stages=3,
+            )
+            return
         lhs = lhs.contiguous()
         rhs = rhs.contiguous()
     torch.bmm(lhs, rhs, out=out)

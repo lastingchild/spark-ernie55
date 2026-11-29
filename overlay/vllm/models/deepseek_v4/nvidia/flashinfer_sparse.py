@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek V4 FlashInfer sparse MLA backend."""
 
+import os
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
@@ -23,6 +24,7 @@ from vllm.models.deepseek_v4.sparse_mla import (
     DeepseekV4SparseMLABackend,
     DeepseekV4SparseMLAMetadataBuilder,
 )
+from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
 from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
@@ -39,6 +41,52 @@ if TYPE_CHECKING:
 
 _FLASHINFER_DSV4_WORKSPACE_BUFFER_SIZE = 128 * 1024 * 1024
 _flashinfer_dsv4_workspace_by_device: dict[torch.device, torch.Tensor] = {}
+
+_BATCH_INVARIANT_VERIFY = (
+    os.environ.get("SPARK_ERNIE_BATCH_INVARIANT_VERIFY", "1") != "0"
+)
+_PINNED_SM120_DSV4_SHAPES: set[tuple[int, int, int, bool, bool, bool]] = set()
+
+
+def _pin_sm120_dsv4_decode_cpb(
+    num_heads: int,
+    topk: int,
+    extra_topk: int,
+    has_topk_len: bool,
+    has_sink: bool,
+    has_extra_topk_len: bool,
+) -> None:
+    """Pin FlashInfer SM120 DSv4 decode chunks_per_block across all M buckets."""
+    if not _BATCH_INVARIANT_VERIFY:
+        return
+    key = (
+        num_heads,
+        topk,
+        extra_topk,
+        has_topk_len,
+        has_sink,
+        has_extra_topk_len,
+    )
+    if key in _PINNED_SM120_DSV4_SHAPES:
+        return
+    if not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+    ):
+        _PINNED_SM120_DSV4_SHAPES.add(key)
+        return
+    from flashinfer.mla import _sparse_mla_sm120 as sm120
+
+    num_splits = (topk + 63) // 64 + (extra_topk + 63) // 64
+    # Fixed cpb eliminates M-dependent split-K reduction boundaries on SM120:
+    # 13 matches the heuristic at M=2/4 for C128 HCA (num_splits=66) and 1
+    # matches the heuristic at M=1..4 for SWA-only draft (num_splits=3).
+    cpb = min(13, num_splits) if extra_topk > 0 else 1
+    extras = (has_topk_len, has_sink, int(extra_topk), has_extra_topk_len)
+    for t_bucket in sm120._decode_dsv4_num_token_buckets():
+        hot_key = (t_bucket, num_heads, topk, extra_topk, num_splits, extras)
+        sm120._decode_dsv4_hot_cache[hot_key] = cpb
+    _PINNED_SM120_DSV4_SHAPES.add(key)
 
 
 def _get_flashinfer_dsv4_workspace(device: torch.device) -> torch.Tensor:
@@ -793,6 +841,18 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             raise RuntimeError(
                 "Compressed sparse MLA decode requires compressed sparse indices."
             )
+        _pin_sm120_dsv4_decode_cpb(
+            num_heads=int(q.shape[1]),
+            topk=int(swa_indices.shape[-1]),
+            extra_topk=(
+                int(extra_sparse_indices.shape[-1])
+                if extra_sparse_indices is not None
+                else 0
+            ),
+            has_topk_len=swa_lens is not None,
+            has_sink=self.attn_sink is not None,
+            has_extra_topk_len=extra_sparse_lengths is not None,
+        )
         flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
             query=q,
             swa_kv_cache=swa_cache,
@@ -912,6 +972,18 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 raise RuntimeError(
                     "Compressed sparse MLA prefill requires compressed sparse indices."
                 )
+            _pin_sm120_dsv4_decode_cpb(
+                num_heads=int(q_chunk.shape[1]),
+                topk=int(swa_indices_chunk.shape[-1]),
+                extra_topk=(
+                    int(extra_sparse_indices_chunk.shape[-1])
+                    if extra_sparse_indices_chunk is not None
+                    else 0
+                ),
+                has_topk_len=swa_lens_chunk is not None,
+                has_sink=self.attn_sink is not None,
+                has_extra_topk_len=extra_sparse_lengths_chunk is not None,
+            )
             flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
                 query=q_chunk,
                 swa_kv_cache=swa_kv_paged,

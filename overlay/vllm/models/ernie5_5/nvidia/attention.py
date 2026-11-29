@@ -5,6 +5,7 @@
 import copy
 import dataclasses
 import math
+import os
 from typing import Any, cast
 
 import torch
@@ -121,6 +122,10 @@ VHA_RANK = 16
 # FlashMLA sparse and the paged MQA logits kernels both use 64-token pages.
 DSA_BLOCK_SIZE = 64
 INDEXER_QUANT_BLOCK = 128
+
+_BATCH_INVARIANT_VERIFY = (
+    os.environ.get("SPARK_ERNIE_BATCH_INVARIANT_VERIFY", "1") != "0"
+)
 
 
 def hadamard_rows(x: torch.Tensor, *, inplace: bool = False) -> torch.Tensor:
@@ -1542,9 +1547,10 @@ class Ernie5_5Compressor(DeepseekCompressor):
 
     def project_kv_score(self, hidden_states: torch.Tensor) -> torch.Tensor:
         ker = getattr(self, "_packed_wkv_wgate_kernel", None)
+        max_packed_rows = 64 if _BATCH_INVARIANT_VERIFY else 16
         if (
             ker is not None
-            and hidden_states.shape[0] <= 16
+            and hidden_states.shape[0] <= max_packed_rows
             and hidden_states.dtype == torch.bfloat16
         ):
             pw = self._packed_wkv_wgate
@@ -3613,6 +3619,14 @@ def merge_swa_topk(
     num_tokens = positions.shape[0]
     if num_tokens == 0:
         return
+    if _BATCH_INVARIANT_VERIFY and num_tokens <= 64 and topk_indices.is_cuda:
+        # Canonicalize persistent_topk output order across decode/verify batch
+        # sizes so FP32 reduction order in dsa_sm120_forward is M-invariant.
+        # Map -1 padding to INT32_MAX so valid indices sort to the front;
+        # _merge_swa_topk_kernel reads only cols < indexer_len.
+        topk_indices = torch.sort(
+            topk_indices.masked_fill(topk_indices < 0, 0x7FFFFFFF), dim=-1
+        ).values
     topk, width = topk_indices.shape[1], out.shape[1]
     assert width >= topk + window
     _merge_swa_topk_kernel[(num_tokens,)](
@@ -4116,6 +4130,153 @@ def _store_indexer_fp4(
     )
 
 
+_WK_SPLITK_PARTIALS: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+@triton.jit
+def _linear_splitk_stage1_kernel(
+    a_ptr,
+    b_ptr,
+    p_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bn,
+    stride_bk,
+    stride_ps,
+    stride_pm,
+    stride_pn,
+    SPLIT_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Fixed K-slice stage1 of 2-stage batch-invariant BF16 split-K linear."""
+    pid_mn = tl.program_id(0)
+    pid_s = tl.program_id(1)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    pid_m = pid_mn // num_pid_n
+    pid_n = pid_mn % num_pid_n
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    k_per_split = tl.cdiv(K, SPLIT_K)
+    k_start = pid_s * k_per_split
+    k_end = tl.minimum(k_start + k_per_split, K)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    offs_k_base = tl.arange(0, BLOCK_K)
+    for k0 in range(k_start, k_end, BLOCK_K):
+        offs_k = k0 + offs_k_base
+        k_valid = offs_k < k_end
+        a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+        b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+        a = tl.load(a_ptrs, mask=mask_m[:, None] & k_valid[None, :], other=0.0)
+        b = tl.load(b_ptrs, mask=k_valid[:, None] & mask_n[None, :], other=0.0)
+        acc = tl.dot(a, b, acc)
+
+    p_ptrs = (
+        p_ptr
+        + pid_s * stride_ps
+        + offs_m[:, None] * stride_pm
+        + offs_n[None, :] * stride_pn
+    )
+    tl.store(p_ptrs, acc, mask=mask_m[:, None] & mask_n[None, :])
+
+
+@triton.jit
+def _linear_splitk_reduce_kernel(
+    p_ptr,
+    out_ptr,
+    M,
+    N,
+    stride_ps,
+    stride_pm,
+    stride_pn,
+    stride_om,
+    stride_on,
+    SPLIT_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Fixed-order FP32 split-K reduction writing BF16 output."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for ks in tl.static_range(SPLIT_K):
+        ptrs = (
+            p_ptr
+            + ks * stride_ps
+            + offs_m[:, None] * stride_pm
+            + offs_n[None, :] * stride_pn
+        )
+        acc += tl.load(ptrs, mask=mask, other=0.0)
+
+    out_ptrs = out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on
+    tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _wk_proj_batch_invariant(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Batch-invariant fixed split-K BF16 linear for M <= 64."""
+    M, K = x.shape
+    N = weight.shape[0]
+    split_k = 8
+    partials_buf = _WK_SPLITK_PARTIALS.get((x.device, N))
+    if partials_buf is None:
+        partials_buf = torch.empty((split_k, 64, N), dtype=torch.float32, device=x.device)
+        _WK_SPLITK_PARTIALS[(x.device, N)] = partials_buf
+    p = partials_buf[:, :M, :]
+    out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+    grid1 = (triton.cdiv(M, 16) * triton.cdiv(N, 32), split_k)
+    _linear_splitk_stage1_kernel[grid1](
+        x,
+        weight,
+        p,
+        M,
+        N,
+        K,
+        x.stride(0),
+        x.stride(1),
+        weight.stride(0),
+        weight.stride(1),
+        p.stride(0),
+        p.stride(1),
+        p.stride(2),
+        SPLIT_K=split_k,
+        BLOCK_M=16,
+        BLOCK_N=32,
+        BLOCK_K=64,
+        num_warps=4,
+        num_stages=2,
+    )
+    grid2 = (triton.cdiv(M, 16), triton.cdiv(N, 64))
+    _linear_splitk_reduce_kernel[grid2](
+        p,
+        out,
+        M,
+        N,
+        p.stride(0),
+        p.stride(1),
+        p.stride(2),
+        out.stride(0),
+        out.stride(1),
+        SPLIT_K=split_k,
+        BLOCK_M=16,
+        BLOCK_N=64,
+        num_warps=4,
+    )
+    return out
+
+
 class Ernie5_5Indexer(nn.Module):
     """Lightning indexer scoring the tokens older than the sliding window."""
 
@@ -4239,11 +4400,21 @@ class Ernie5_5Indexer(nn.Module):
     ) -> torch.Tensor:
         q, _ = self.wq_b(qr)
         q = q.view(-1, self.n_head, self.head_dim)
-        kw = (
-            precomputed_kw
-            if precomputed_kw is not None
-            else self.wk_weights_proj(hidden_states)[0]
-        )
+        if precomputed_kw is not None:
+            kw = precomputed_kw
+        elif (
+            _BATCH_INVARIANT_VERIFY
+            and _is_sm12()
+            and hidden_states.is_cuda
+            and hidden_states.shape[0] <= 64
+            and hidden_states.shape[1] % 64 == 0
+            and self.wk_weights_proj.weight.shape[0] % 32 == 0
+            and hidden_states.dtype == torch.bfloat16
+            and self.wk_weights_proj.weight.dtype == torch.bfloat16
+        ):
+            kw = _wk_proj_batch_invariant(hidden_states, self.wk_weights_proj.weight)
+        else:
+            kw = self.wk_weights_proj(hidden_states)[0]
         k, weights = kw.split([self.head_dim, self.n_head], dim=-1)
         k = self.k_norm(k)
 

@@ -33,5 +33,6 @@ All development records for this engine (images, vLLM overlay, and kernels) live
 | 11-28 | `42f5b8157` Wave 1 | 3,008 | — | SP prefill DBO · HCA A2+RS |
 | 2026-11-28 | `9eb4356d4` | 1-chunk 8K 3,617~3,655 (4K 3,509~3,526) | 55.8 (code 60.2) | b12x fully removed (TileLang MoE), HCA+VHA single-pass (`hca_sm120.py`), `vha_zc`, `hca_rs_sym`, `rs_direct_send` |
 | 2026-11-29 | `fdad4389c` | 8K 3,397 (16K 3,355 · async) | 52.3 (T=0.6 54.0 · code 67.9) | Direct Load (`21.4s`), 2-stage `memguard` (5G/3G), 1126 `--prefill-yield short`, KV `2.18M` (`4.15x`), IEEE `tanhf`/`expf` decode SiTU + D4-1/2/3 (`dPPL=+0.10%`) |
+| 2026-11-29 | `5aa73fa55` | 8K 3,377.5 (capped GPU 2000 MHz / CPU 3.0 GHz) | 59.0 (T=0.6 55.8 · code 65.7 · C=4 prose 117.4, capped) | Batch-invariant verify (`M <= 64`, `T1`–`T6`: `0.000000` diff across `C=1..4` and `tau=0/0.15/0.25`, `10/10 exact` `quality_gate`) + `DEAD_ROWS_TAU=0.15` default |
 
 Detailed numbers and conditions = `sessions/`. Next target = [plans/2026-11-28-5k-prefill-decode-update-plan.md](plans/2026-11-28-5k-prefill-decode-update-plan.md) (8K 4,700~5,150 · 16K 5,050~5,550 tok/s, decode +5~10 tok/s, KV 1.9~2.7M tok · M1~M7 memory reclamation, 1126 freeze prevention · memguard).

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Dense FFN and latent MoE blocks for ERNIE 5 (NVIDIA)."""
 
+import os
 from functools import partial
 
 import torch
@@ -24,6 +25,10 @@ from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 
 from vllm.models.ernie5_5.config import Ernie5_5Config
+
+_BATCH_INVARIANT_VERIFY = (
+    os.environ.get("SPARK_ERNIE_BATCH_INVARIANT_VERIFY", "1") != "0"
+)
 
 
 @triton.jit
@@ -1042,9 +1047,10 @@ class Ernie5_5MoE(nn.Module):
             hidden_states = sp.gather(hidden_states)
 
         def route() -> torch.Tensor:
+            max_packed_rows = 64 if _BATCH_INVARIANT_VERIFY else 16
             if (
                 self._packed_gate_kernel is not None
-                and hidden_states.shape[0] <= 16
+                and hidden_states.shape[0] <= max_packed_rows
                 and hidden_states.dtype == torch.bfloat16
             ):
                 pw = self._packed_gate

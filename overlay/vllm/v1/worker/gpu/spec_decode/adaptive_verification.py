@@ -29,8 +29,9 @@ logger = init_logger(__name__)
 # product of this step's confidences) falls below this threshold are marked
 # as padding, so routed MoE skips them, and the request commits at most one
 # token past its last live row. Decided on device, inside the draft combine,
-# from the current drafts' confidences; the batch shape is unchanged. 0 = off.
-_DEAD_ROWS_TAU = float(os.environ.get("SPARK_DS41F_DSPARK_DEAD_ROWS_TAU", "0"))
+# from the current drafts' confidences; the batch shape is unchanged. 0 = off;
+# 0.15 is default with batch-invariant M <= 64 verify (10/10 exact, dPPL=+0.00%).
+_DEAD_ROWS_TAU = float(os.environ.get("SPARK_DS41F_DSPARK_DEAD_ROWS_TAU", "0.15"))
 
 
 def dead_rows_enabled() -> bool:
