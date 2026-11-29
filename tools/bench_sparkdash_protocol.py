@@ -222,7 +222,7 @@ def run_decode_bench(
     max_tokens: int,
     temperature: float,
     top_p: float = 0.95,
-    decode_repeats: int = 0,
+    decode_repeats: int = 3,
 ) -> list[dict[str, Any]]:
     print("\n=== DecodeBench (sparkDash protocol) ===")
     # Warmup
@@ -247,7 +247,7 @@ def run_decode_bench(
         for ptype, conc_list in plan:
             base_prompt = DECODE_PROMPTS[ptype]
             for c in conc_list:
-                reps = decode_repeats if decode_repeats > 0 else (3 if c == 1 else 1)
+                reps = max(1, decode_repeats)
                 run_mean_tps: list[float] = []
                 run_agg_tps: list[float] = []
                 all_ttfts: list[float] = []
@@ -325,8 +325,8 @@ def main() -> None:
     ap.add_argument(
         "--decode-repeats",
         type=int,
-        default=0,
-        help="Repeats per decode concurrency (0 = auto: 3 for C=1, 1 for C>1)",
+        default=3,
+        help="Repeats per decode concurrency (median reported; default 3)",
     )
     ap.add_argument(
         "--sizes",
