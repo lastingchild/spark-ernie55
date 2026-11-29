@@ -10,18 +10,18 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
   - Patched NCCL 2.30.7 for `sm_121` (IB send-path fence + switchless ring)
   - Patched TileLang 0.1.15 (SM120/SM121 MXFP8/MXFP4) + DeepSeek TileKernels 2.0.0
   - `dgx-spark-networking` (sparknet) 0.5.0 one-shot RoCE collectives
-  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `fe07a200c`)
+  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `90cfef373`)
 - **ERNIE 5.5 GB10 optimizations**:
   - TileLang MXFP4 W4A8 MoE (`prefill_block_M=96`, `num_stages=3`, `swizzle_panel=6`, cold-DRAM decode tiles) + HCA 37-layer 12-bit `packed_bf16` + L2 prefetch schedule
-  - Fused SM120 TileLang HCA+QNorm/RoPE+VHA prefill (`hca_sm120.py`), zero-copy VHA recv, symmetric HCA RS overlap, direct `send_slot` DeepGEMM writes, and DSA indexer SP half-split
-  - 72 MiB 0-SM async RoCE channel + single-batch overlap & SP Own-Half/Peer-Half 0-SM DBO
-  - Prefill 1-CTA VHA + MoE 3-way inplace + DSA SP DBO + Decode MXFP8 cast fusion + certified unimodal multimax greedy verify + batch-invariant `M <= 64` verify (`T1`–`T6`)
-  - CopyDrafter (`max_drafts=16`) + SM120 adaptive verification (`DEAD_ROWS_TAU=0.15` default, ERNIE 7-step IRLS warm prior `slope=0.60`, `refit=50`) + `TileLangConfidenceHead` + hybrid KV byte packing
-  - Per-worker `O_DIRECT` NVMe KV cache offloading (`nvme_offload.py`, `128 GiB`/node, `1 GiB` pinned staging, `ARC`, `store_threshold=4`, `min_offload_tokens=16K`) for multi-node TP without page-cache bloat
+  - Fused SM120 TileLang HCA+QNorm/RoPE+VHA prefill (`hca_sm120.py`), zero-copy VHA recv, symmetric HCA RS overlap, direct `send_slot` DeepGEMM writes, and DSA indexer SP half-split + multi-prefill HCA A2 DBO
+  - 72 MiB 0-SM async RoCE channel + single-batch overlap & SP Own-Half/Peer-Half 0-SM DBO + mixed-step prefill/decode isolation & interleave (`2048` chunk, `stall=0.5 s`, `steps=3`)
+  - Prefill 1-CTA VHA + MoE 3-way inplace + DSA SP DBO + Decode MXFP8 cast fusion + certified unimodal multimax greedy verify + batch-invariant `M <= 64` verify (`T1`–`T6`) + opt-in `STRICT=1` `M=9..2048` full prefill invariance
+  - CopyDrafter (`max_drafts=24`, `min_match=16`, `64K` dense + `64`-stride sparse middle scan) + SM120 adaptive verification (concurrency-tiered `tau` + temperature bonus, ERNIE 7-step IRLS warm prior) + `TileLangConfidenceHead` + hybrid KV byte packing
+  - Per-worker `O_DIRECT` NVMe KV cache offloading (`nvme_offload.py`, `128 GiB`/node, `1 GiB` pinned staging, `wave_cap=64` streaming, `flock` orphan cleanup, `ARC`, `store_threshold=2`, `min_offload_tokens=8K`) for multi-node TP without page-cache bloat
 
 ## Verified TP2 Benchmarks (2× DGX Spark GB10)
 
-Measured on `ERNIE-5.5-Flash-Preview` (`vllm-ernie` `fe07a200c`, `overlay/VLLM_REV=fe07a200c` over `spark-ernie55:d34b4d570` runtime, `2026-11-29`, clocks unlocked: GPU `3,003 MHz`, CPU big cores `3.9 GHz`, `performance` governor) using `tools/bench_sparkdash_protocol.py --mode all` (**sparkDash** `PrefillBench` & `DecodeBench` protocols) with `--load-format direct --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 524288 --max-num-batched-tokens 8448 --max-num-seqs 8 --gpu-memory-utilization 0.85 --compilation-config '{"max_cudagraph_capture_size": 64}' -e VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS=sparse_mla_sm120_decode_dsv4 -e PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.85 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true}'` and `--kv-transfer-config` (`NVMeOffloadingSpec`, `128 GiB`/node):
+The **sparkDash** full-suite baseline below was measured on `fe07a200c` (`2026-11-29`, clocks unlocked: GPU `3,003 MHz`, CPU big cores `3.9 GHz`, `performance` governor) using `tools/bench_sparkdash_protocol.py --mode all`; **Serving, CopyDrafter & NVMe Offload Upgrades (`90cfef373`)** below captures the subsequent `2026-11-30` upgrades on the same unlocked TP2 rig with `--load-format direct --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 524288 --max-num-batched-tokens 8448 --max-num-seqs 8 --gpu-memory-utilization 0.85 --compilation-config '{"max_cudagraph_capture_size": 64}' -e VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS=sparse_mla_sm120_decode_dsv4 -e PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.85 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true}'` and `--kv-transfer-config` (`NVMeOffloadingSpec`, `128 GiB`/node):
 
 ### Prefill Throughput (`sparkDash PrefillBench`, uncalibrated `prompt_tokens / TTFT`)
 
@@ -55,6 +55,18 @@ Measured on `ERNIE-5.5-Flash-Preview` (`vllm-ernie` `fe07a200c`, `overlay/VLLM_R
 | Upstream OpenRouter `T=0` Parity (`baidu/ernie-5.5-flash-preview`, `bc9b3c35b` baseline) | **7/10 prompts** match upstream character-for-character from token 0 (`30–669` consecutive chars: `code_3` `669`, `en_short_2` `236`, `code_1` `167`, `ko_short_2` `70`, `en_short_1` `56`, `ko_long_2` `55`, `ko_long_1` `30`); the other 3 (`ko_short_1`, `en_long_1`, `code_2`) are bimodal token-0 splits between `'The'`/`'We'` (`98.8–99.9%` combined mass) where OpenRouter itself flips between `'The'` and `'We'` across identical `T=0` calls |
 | Long-Context Needles & `sanity.py` (`bc9b3c35b` baseline) | `16K / 64K / 128K` needles `3/3 PASS`; `bond` (`77.3 tok/s`), `vat_rate`, `depreciation`, `korean`, `arith` PASS (all outputs accurate) |
 
+### Serving, CopyDrafter & NVMe Offload Upgrades (`90cfef373`)
+
+Measured on `90cfef373` (`overlay/VLLM_REV=90cfef373`, `2026-11-30`, clocks unlocked `3,003 MHz` / `performance` governor, thermal-gated):
+
+| Workload | Result (`90cfef373`) | Notes |
+| --- | --- | --- |
+| Multi-Prefill (`bench_multiprefill.py`) | `1x4K` **`3,784.9`** · `1x8K` **`3,956.2`** · `2x4K` **`3,901.8`** · `4x2K` **`3,634.6`** (`+6.5%`) · `2x8K` **`3,945.2 tok/s`** | Multi-prefill HCA A2 DBO (`num_prefills >= 1`), `2x4K` parity `exact=True` |
+| CopyDrafter (`bench_copy_drafter.py`, `T=0`) | `rag_quote_48k` **`118.0 tok/s` (`acc=9.31`, `+12.3%` vs `105.1`)**, `rag_quote_96k` **`117.3 tok/s` (`acc=9.02`)**, `code_edit_16k` `146.5`, `json_echo_4k` `154.5` | `max_drafts=24`, `min_match=16`, `64K` dense + `64`-stride sparse middle scan |
+| Mixed Decode + Long Prefill (`bench_mixed_itl.py`) | `C2+64K` ITL `p95`/`p99`/`max`: **`704.0` / `746.9` / `773.2 ms`** (vs `1,258` / `1,367` / `1,403 ms`); `C4+64K`: **`724.9` / `774.1` / `782.9 ms`** (`-41.9%` to `-48.8%`) | `MAX_NUM_SCHEDULED_TOKENS=2048`, `stall=0.5 s`, `steps=3` interleave |
+| NVMe Offload Reload & 4-Session Interleave | `STRICT=1` reload `8K / 16K / 32K`: **`0.121 / 0.129 / 0.170 s` (`12.5x–45.3x` speedup, `0.000000 max_dlp`)**; 4-session wall **`41.51 s` (`-42.6%`)**, **`99.17%` Turn-3 ext hit** | `store_threshold=2`, `min_offload_tokens=8192`, `wave_cap=64` (`8.76 GB/s` @ `64K`), `flock` orphan cleanup |
+| Concurrency Sweep (`C=1..8`, 3-run mean) & `STRICT=1` Invariance | `C=1 / 2 / 4 / 8`: **`58.9 / 90.8 / 141.1 / 210.1 tok/s`**; `STRICT=1` `Sweep A1 (24/24 M=9..2048)` / `B-prose (4/4)` / `C-prose (6/6)`: **`0.000000 max_dlp`** | `C=1..4` verify exactness (`verify_c4_m64`: `0.000000 max_dlp`), `quality_gate pt<=64` `7/7` exact (`dPPL=-0.15%`) |
+
 ## Quickstart
 
 ### 1. Download the model checkpoint (both nodes)
@@ -71,7 +83,7 @@ huggingface-cli download baidu/ERNIE-5.5-Flash-Preview \
 Directly on a DGX Spark node:
 
 ```bash
-DOCKER_BUILDKIT=1 docker build -t spark-ernie55:fe07a200c --build-arg VLLM_REV=fe07a200c .
+DOCKER_BUILDKIT=1 docker build -t spark-ernie55:90cfef373 --build-arg VLLM_REV=90cfef373 .
 ```
 
 Or from an orchestrator host (builds on `HEAD` and streams to `WORKER`):
@@ -86,7 +98,7 @@ cp .env.local.example .env.local   # fill in your SSH hosts, CX7 IP, and model p
 ### 3. Serve ERNIE 5.5 at TP2
 
 ```bash
-./scripts/tp2.sh up spark-ernie55:fe07a200c
+./scripts/tp2.sh up spark-ernie55:90cfef373
 ./scripts/tp2.sh status
 ./scripts/tp2.sh logs head
 ```
@@ -95,10 +107,10 @@ cp .env.local.example .env.local   # fill in your SSH hosts, CX7 IP, and model p
 
 ```bash
 # Create local NVMe directory on both nodes first: mkdir -p /var/tmp/ernie-kv-offload
-KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:fe07a200c
+KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:90cfef373
 ```
 
-Defaults when `KV_OFFLOAD_DIR` is set: `128 GiB` NVMe pool per node (`KV_OFFLOAD_NVME_BYTES`), `1 GiB` CUDA-pinned 4 KiB-aligned staging buffer (`KV_OFFLOAD_STAGING_BYTES`), `O_DIRECT` I/O (zero page-cache bloat), `ARC` eviction (`KV_OFFLOAD_POLICY=arc`), `store_threshold=4` (`KV_OFFLOAD_STORE_THRESHOLD`), and `min_offload_tokens=16384` (`KV_OFFLOAD_MIN_TOKENS`). Startup memguard defaults to `4 GiB` (`MEMGUARD_STARTUP_GIB=4`) and steady memguard to `3 GiB`.
+Defaults when `KV_OFFLOAD_DIR` is set: `128 GiB` NVMe pool per node (`KV_OFFLOAD_NVME_BYTES`), `1 GiB` CUDA-pinned 4 KiB-aligned staging buffer (`KV_OFFLOAD_STAGING_BYTES`), `wave_cap=64` async streaming, `O_DIRECT` I/O (zero page-cache bloat), `flock`-guarded stale pool cleanup on startup, `ARC` eviction (`KV_OFFLOAD_POLICY=arc`), `store_threshold=2` (`KV_OFFLOAD_STORE_THRESHOLD`), and `min_offload_tokens=8192` (`KV_OFFLOAD_MIN_TOKENS`). Startup memguard defaults to `4 GiB` (`MEMGUARD_STARTUP_GIB=4`) and steady memguard to `3 GiB`.
 
 To disable speculative decoding, run `NO_SPEC=1 ./scripts/tp2.sh up`.
 

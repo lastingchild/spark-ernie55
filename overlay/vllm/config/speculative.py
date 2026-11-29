@@ -402,7 +402,7 @@ class CopyDraftsConfig:
     min_match: int = Field(default=16, ge=1)
     """The shortest suffix that proposes a copy."""
 
-    max_drafts: int = Field(default=16, ge=1)
+    max_drafts: int = Field(default=24, ge=1)
     """The most copy drafts a step verifies for one request: the verification
     lookahead, which every buffer a verified row touches is sized for."""
 

@@ -15,6 +15,8 @@ hybrid KV cache layouts (ERNIE 5.5 HCA + SWA + C128 + DSA + DSpark).
 from __future__ import annotations
 
 import concurrent.futures
+import fcntl
+import glob
 import mmap
 import os
 import queue
@@ -84,6 +86,31 @@ def _open_nvme_file(path: str, total_bytes: int) -> tuple[int, bool]:
     return fd, use_o_direct
 
 
+def _cleanup_stale_nvme_files(nvme_dir: str, tp_rank: int, keep_path: str) -> int:
+    """Remove orphaned backing files from earlier crashed workers on this rank."""
+    removed = 0
+    pattern = os.path.join(nvme_dir, f"kv_tp{tp_rank}_*.bin")
+    keep_abs = os.path.abspath(keep_path)
+    for path in glob.glob(pattern):
+        if os.path.abspath(path) == keep_abs:
+            continue
+        fd = -1
+        try:
+            fd = os.open(path, os.O_RDWR)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.unlink(path)
+            removed += 1
+        except OSError:
+            pass
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return removed
+
+
 class _StagingSlotPool:
     """Thread-safe pool of staging chunk indices."""
 
@@ -142,6 +169,7 @@ class NVMeOffloadingWorker(OffloadingWorker):
         engine_id: str,
         staging_bytes: int,
         n_io_threads: int,
+        wave_cap: int | None = None,
     ) -> None:
         self._blocks_per_chunk = blocks_per_chunk
         self._num_nvme_chunks = num_nvme_chunks
@@ -229,8 +257,26 @@ class NVMeOffloadingWorker(OffloadingWorker):
         self._file_path = os.path.join(
             nvme_dir, f"kv_tp{self._tp_rank}_{safe_eid}.bin"
         )
+        stale_removed = _cleanup_stale_nvme_files(
+            nvme_dir, self._tp_rank, self._file_path
+        )
+        if stale_removed:
+            logger.info(
+                "NVMeOffloadingWorker (rank=%d) removed %d orphaned backing file(s)",
+                self._tp_rank,
+                stale_removed,
+            )
         nvme_total_bytes = self._num_nvme_chunks * self._chunk_stride
         self._fd, self._o_direct = _open_nvme_file(self._file_path, nvme_total_bytes)
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            logger.warning(
+                "NVMeOffloadingWorker (rank=%d): flock failed on %s: %s",
+                self._tp_rank,
+                self._file_path,
+                exc,
+            )
 
         self._slots = _StagingSlotPool(self._num_staging)
         self._io_pool = concurrent.futures.ThreadPoolExecutor(
@@ -244,7 +290,18 @@ class NVMeOffloadingWorker(OffloadingWorker):
 
         # In-flight tracking (main-thread dicts + thread-safe queues)
         # Wave-based streaming: each logical job_id splits into waves <= wave_cap
-        self._wave_cap = max(8, self._num_staging // 2)
+        # so NVMe O_DIRECT reads/writes overlap with GPU DMA across waves.
+        max_wave_cap = max(8, self._num_staging // 2)
+        wave_env = os.environ.get("SPARK_NVME_WAVE_CAP")
+        req_wave_cap = (
+            int(wave_env)
+            if wave_env not in (None, "")
+            else (int(wave_cap) if wave_cap is not None else 64)
+        )
+        if req_wave_cap > 0:
+            self._wave_cap = max(8, min(req_wave_cap, max_wave_cap))
+        else:
+            self._wave_cap = max_wave_cap
         self._next_sub_id = 1
         self._job_rem: dict[int, int] = {}
         self._job_ok: dict[int, bool] = {}
@@ -673,7 +730,11 @@ class NVMeOffloadingSpec(OffloadingSpec):
             self.extra_config.get("eviction_policy", "arc")
         )
         self.min_offload_tokens: int = int(
-            self.extra_config.get("min_offload_tokens", 16384)
+            self.extra_config.get("min_offload_tokens", 8192)
+        )
+        raw_wave_cap = self.extra_config.get("wave_cap")
+        self.wave_cap: int = (
+            int(raw_wave_cap) if raw_wave_cap is not None else 64
         )
         self.cache_policy_module_path: str | None = self.extra_config.get(
             "cache_policy_module_path"
@@ -695,7 +756,7 @@ class NVMeOffloadingSpec(OffloadingSpec):
     @override
     def get_manager(self) -> OffloadingManager:
         if self._manager is None:
-            store_threshold = int(self.extra_config.get("store_threshold", 4))
+            store_threshold = int(self.extra_config.get("store_threshold", 2))
             max_tracker_size = int(self.extra_config.get("max_tracker_size", 256_000))
             self._manager = NVMeOffloadingManager(
                 num_chunks=self.num_chunks,
@@ -728,5 +789,6 @@ class NVMeOffloadingSpec(OffloadingSpec):
                 engine_id=self._engine_id,
                 staging_bytes=self.staging_bytes,
                 n_io_threads=self.n_io_threads,
+                wave_cap=self.wave_cap,
             )
         return self._worker

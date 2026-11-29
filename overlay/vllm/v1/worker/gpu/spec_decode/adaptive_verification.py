@@ -72,6 +72,27 @@ CALIBRATED_STEP_TAU_CAP = 0.25
 CALIBRATED_STALE_FIRST_DRAFT_SHRINK = 0.25
 CALIBRATED_STALE_FIRST_DRAFT_PRIOR = 0.60
 _CALIBRATED_INIT_PROBS: tuple[float, ...] = (0.68, 0.55, 0.50, 0.48, 0.46)
+# Tiered survival floors by request concurrency so small/medium batches (C=2..8)
+# do not over-admit dead routed-MoE rows under tight row_cost clamping, plus a
+# light dead-row bonus for stochastic decoding (T > 0).
+DEFAULT_TAU_C2_4 = 0.11
+DEFAULT_TAU_C5_8 = 0.14
+DEFAULT_TEMP_TAU_BONUS = 0.03
+
+
+def _env_opt_float(name: str, default: float | None = None) -> float | None:
+    val = os.environ.get(name)
+    return float(val) if val not in (None, "") else default
+
+
+def _env_float(name: str, default: float) -> float:
+    val = os.environ.get(name)
+    return float(val) if val not in (None, "") else default
+
+
+def _env_int(name: str, default: int) -> int:
+    val = os.environ.get(name)
+    return int(val) if val not in (None, "") else default
 
 
 def _wave_padded_rows(rows: np.ndarray, num_reqs: int) -> np.ndarray:
@@ -130,6 +151,7 @@ class AdaptiveVerificationManager:
         wide_row_cost_knee: int = WIDE_ROW_COST_KNEE,
         calibrated_wide_row_cost_scale: float = CALIBRATED_WIDE_ROW_COST_SCALE,
         max_cudagraph_tokens: int = 0,
+        temperatures_np: np.ndarray | None = None,
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
@@ -160,7 +182,17 @@ class AdaptiveVerificationManager:
         self.wide_row_cost_knee = int(wide_row_cost_knee)
         self.calibrated_wide_row_cost_scale = float(calibrated_wide_row_cost_scale)
         self.max_cudagraph_tokens = int(max_cudagraph_tokens)
+        self._temperatures_np = temperatures_np
         self.dead_rows_tau = _DEAD_ROWS_TAU
+        self._tau_c1 = _env_opt_float("SPARK_AV_TAU_C1")
+        self._tau_c2_4 = _env_opt_float("SPARK_AV_TAU_C2_4", DEFAULT_TAU_C2_4)
+        self._tau_c5_8 = _env_opt_float("SPARK_AV_TAU_C5_8", DEFAULT_TAU_C5_8)
+        self._smooth_batch_coalesce = (
+            _env_int("SPARK_AV_SMOOTH_COALESCE", 1) != 0
+        )
+        self._temp_tau_bonus = _env_float(
+            "SPARK_AV_TEMP_TAU_BONUS", DEFAULT_TEMP_TAU_BONUS
+        )
         self._has_admitted_drafts = False
         self._step_dead_rows_tau: float | None = None
         self._dead_row_cut = torch.empty(
@@ -373,11 +405,14 @@ class AdaptiveVerificationManager:
                 SMALL_BATCH_L2_ROW_COST_BONUS,
             )
         )
-        req_scale = (
-            1.0 + l2_bonus / float(num_reqs)
-            if num_reqs < SMALL_BATCH_COALESCE_REQS
-            else 1.0
-        )
+        if getattr(self, "_smooth_batch_coalesce", False):
+            req_scale = 1.0 + l2_bonus / float(num_reqs)
+        else:
+            req_scale = (
+                1.0 + l2_bonus / float(num_reqs)
+                if num_reqs < SMALL_BATCH_COALESCE_REQS
+                else 1.0
+            )
         return self.row_cost * req_scale
 
     def _c1_calibrated_row_cost(self, *, num_reqs: int = 1, max_rows: int = 0) -> float:
@@ -485,6 +520,12 @@ class AdaptiveVerificationManager:
         tau = float(getattr(self, "dead_rows_tau", 0.0))
         if tau <= 0.0:
             return 0.0
+        if num_reqs <= 1 and getattr(self, "_tau_c1", None) is not None:
+            return min(tau, float(self._tau_c1))
+        if 2 <= num_reqs <= 4 and getattr(self, "_tau_c2_4", None) is not None:
+            return min(tau, float(self._tau_c2_4))
+        if num_reqs >= 5 and getattr(self, "_tau_c5_8", None) is not None:
+            return min(tau, float(self._tau_c5_8))
         if self._is_calibrated() and self.row_cost > 0.0:
             eff_row_cost = self._calibrated_row_cost(num_reqs=num_reqs)
             return min(tau, 2.0 * eff_row_cost / (1.0 + 3.0 * eff_row_cost))
@@ -562,6 +603,20 @@ class AdaptiveVerificationManager:
         num_verification_reqs = int(np.count_nonzero(verifying_mask))
         eff_reqs = num_verification_reqs if num_verification_reqs > 0 else num_reqs
         tau = self.effective_dead_rows_tau(num_reqs=eff_reqs)
+        temps_np = getattr(self, "_temperatures_np", None)
+        temps = (
+            temps_np[slots]
+            if temps_np is not None and num_reqs > 0
+            else np.zeros(num_reqs, dtype=np.float32)
+        )
+        stoch_mask = (temps > 0.0) & verifying_mask
+        temp_tau_bonus = float(getattr(self, "_temp_tau_bonus", 0.0))
+        if tau > 0.0 and temp_tau_bonus > 0.0 and np.any(stoch_mask):
+            mean_temp = float(np.mean(np.clip(temps[stoch_mask], 0.0, 1.0)))
+            step_cap = float(
+                getattr(self, "calibrated_step_tau_cap", CALIBRATED_STEP_TAU_CAP)
+            )
+            tau = min(max(step_cap, tau), tau + temp_tau_bonus * mean_temp)
         if (
             num_reqs == 1
             and self._is_calibrated()
@@ -840,6 +895,7 @@ def maybe_create_adaptive_verification_manager(
     planned_confidences: bool = False,
     tp_invariant_confidence: bool = False,
     calibrated_confidence: bool | Callable[[], bool] = False,
+    temperatures_np: np.ndarray | None = None,
 ) -> AdaptiveVerificationManager | None:
     if not enable_adaptive_verification:
         return None
@@ -934,6 +990,7 @@ def maybe_create_adaptive_verification_manager(
             )
             or 0
         ),
+        temperatures_np=temperatures_np,
     )
 
 

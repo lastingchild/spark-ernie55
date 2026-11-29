@@ -1047,7 +1047,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         if (
             swa_metadata is None
             or swa_metadata.num_decodes != 0
-            or swa_metadata.num_prefills != 1
+            or swa_metadata.num_prefills < 1
             or swa_metadata.num_prefill_tokens != q.shape[0]
             or swa_metadata.prefill_swa_indices is None
             or swa_metadata.prefill_swa_lens is None

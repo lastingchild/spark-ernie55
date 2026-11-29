@@ -880,6 +880,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             tp_invariant_confidence=getattr(
                 self.speculator, "tp_invariant_confidence", False
             ),
+            temperatures_np=getattr(
+                getattr(
+                    getattr(self.sampler, "sampling_states", None),
+                    "temperature",
+                    None,
+                ),
+                "np",
+                None,
+            ),
             calibrated_confidence=lambda: (
                 (
                     getattr(

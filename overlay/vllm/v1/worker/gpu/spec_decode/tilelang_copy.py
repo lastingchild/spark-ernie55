@@ -20,10 +20,11 @@ warp, a warp reduces its matched levels across all 32 lanes whenever any lane
 matches a new level and raises its required match length ``need_len`` to the
 next unmatched level, probing a four-point anchor filter (``key[0]``, ``key[1]``,
 ``key[need_len // 2]``, and ``key[need_len - 1]``) before walking a candidate
-suffix in 8-token parallel steps. Short contexts (``<= 32K``) are scanned in full;
-longer contexts use a bounded two-tier scan over the most recent ``16K`` tokens,
-a sparse ``256``-stride phase-aligned anchor scan across the first quarter for
-256-token matches, and a dense scan of the initial ``16K`` prefix.
+suffix in 8-token parallel steps. Contexts up to ``64K`` are scanned in full;
+longer contexts use a bounded three-tier scan over the most recent ``32K``
+tokens, a sparse ``64``-stride phase-aligned anchor scan across the full middle
+``[16K, length - 32K]`` for matches of at least ``64`` tokens, and a dense scan
+of the initial ``16K`` prefix.
 
 - ``copy_alloc``: a warp a request, before the drafter's proposal is needed.
   First the copy state of the request's last proposal is updated from this
@@ -94,10 +95,11 @@ def num_levels(min_match: int) -> int:
 
 
 # Contexts up to _DENSE_SCAN_LIMIT are scanned in full; longer contexts scan
-# the newest _RECENT_WINDOW tokens densely, probe the first quarter at 256-token
-# stride for 256-token matches, and scan the initial _PREFIX_WINDOW tokens densely.
-_DENSE_SCAN_LIMIT = 32768
-_RECENT_WINDOW = 16384
+# the newest _RECENT_WINDOW tokens densely, probe the full middle region
+# [_PREFIX_WINDOW, recent_floor] at 64-token stride for >=64-token matches, and
+# scan the initial _PREFIX_WINDOW tokens densely.
+_DENSE_SCAN_LIMIT = 65536
+_RECENT_WINDOW = 32768
 _PREFIX_WINDOW = 16384
 
 
@@ -114,7 +116,7 @@ def copy_match_kernel(min_match: int, lookahead: int, idx_dtype: str):
     )
     total_rows = T.dynamic("total_rows")
     span = CHUNKS * _MATCH_THREADS  # window ends a pass of the grid covers
-    sparse_span = span * 8  # window ends a sparse 256-match pass covers
+    sparse_span = CHUNKS * _MATCH_WARPS * 64  # window ends a sparse 64-stride pass covers
 
     @T.macro
     def count_run(slot, history, key, e, run, stepping, ok):
@@ -260,7 +262,8 @@ def copy_match_kernel(min_match: int, lookahead: int, idx_dtype: str):
                 T.sync_threads()
                 k0 = T.alloc_var(T.int32, init=key[0])
                 k1 = T.alloc_var(T.int32, init=key[second_offset - 1])
-                k_last = T.alloc_var(T.int32, init=key[MAX_LEVEL - 1])
+                k31 = T.alloc_var(T.int32, init=key[31])
+                k63 = T.alloc_var(T.int32, init=key[63])
                 need_len[0] = min_match
                 half_idx[0] = T.min(T.max(min_match // 2, 1), MAX_LEVEL - 1)
                 k_half[0] = key[half_idx[0]]
@@ -362,49 +365,48 @@ def copy_match_kernel(min_match: int, lookahead: int, idx_dtype: str):
                             )
                         warp_tile -= span
 
-                    quarter_top = T.alloc_var(
+                    mid_top = T.alloc_var(
                         T.int32,
-                        init=T.min(
-                            recent_floor,
-                            ((length // 4 + 1024 + 255) // 256) * 256,
-                        ),
+                        init=(recent_floor // 64) * 64,
                     )
                     sparse_base = T.alloc_var(
                         T.int32,
-                        init=(quarter_top // 256) * 256
-                        - (c + 1) * _MATCH_WARPS * 256
-                        + (tx // 32) * 256,
+                        init=mid_top
+                        - (c + 1) * _MATCH_WARPS * 64
+                        + (tx // 32) * 64,
                     )
                     tok = T.alloc_var(T.int32, init=-1)
                     while (
-                        sparse_base + 256 >= _PREFIX_WINDOW and searching[0] != 0
+                        sparse_base + 64 >= _PREFIX_WINDOW and searching[0] != 0
                     ):
                         hit[0] = 0
                         e_cand[0] = 0
                         if sparse_base >= 0 and sparse_base + (tx % 32) < full_last:
                             tok = history[slot, sparse_base + (tx % 32)]
-                            for m in tuple(range(8)):
+                            for m in tuple(range(2)):
                                 if tok == key[32 * m]:
                                     e_try = sparse_base + 32 * m + (tx % 32) + 1
                                     if (
-                                        MAX_LEVEL <= e_try
+                                        64 <= e_try
+                                        and e_try >= need_len[0]
                                         and e_try <= recent_floor
                                         and history[slot, e_try - 1] == k0
                                         and history[slot, e_try - second_offset] == k1
-                                        and history[slot, e_try - MAX_LEVEL]
-                                        == k_last
+                                        and history[slot, e_try - 32] == k31
+                                        and history[slot, e_try - 64] == k63
                                     ):
                                         e_cand[0] = e_try
                         if e_cand[0] > 0:
                             count_run(
                                 slot, history, key, e_cand[0], run, stepping, ok
                             )
-                            if run[0] >= MAX_LEVEL:
+                            if run[0] >= 64 and run[0] >= need_len[0]:
                                 hit[0] = 1
                                 for i in tuple(range(count)):
-                                    best[i] = T.max(
-                                        best[i], e_cand[0] + lookahead
-                                    )
+                                    if run[0] >= levels[i]:
+                                        best[i] = T.max(
+                                            best[i], e_cand[0] + lookahead
+                                        )
                         if (
                             T.call_extern(
                                 "int32",

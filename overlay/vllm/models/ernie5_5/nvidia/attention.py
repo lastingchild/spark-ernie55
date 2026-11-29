@@ -2852,7 +2852,7 @@ class Ernie5_5HCAAttentionMixin:
                         and self.compressor is not None
                         and swa_meta_tl is not None
                         and swa_meta_tl.num_decodes == 0
-                        and swa_meta_tl.num_prefills == 1
+                        and swa_meta_tl.num_prefills >= 1
                         and swa_meta_tl.num_prefill_tokens == num_tokens
                         and swa_meta_tl.prefill_swa_indices is not None
                         and swa_meta_tl.prefill_swa_lens is not None

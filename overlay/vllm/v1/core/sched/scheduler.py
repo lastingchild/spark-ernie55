@@ -174,8 +174,8 @@ class Scheduler(SchedulerInterface):
     _DEEP_CONTEXT_CHUNK_GRID: int = 2048
     _DEEP_CONTEXT_CHUNK_TIER: int = 4096
     _ULTRA_DEEP_CONTEXT_CHUNK_TIER: int = 2048
-    _PREFILL_DECODE_INTERLEAVE_STEPS: int = 2
-    _PREFILL_DECODE_STALL_THRESHOLD_S: float = 1.0
+    _PREFILL_DECODE_INTERLEAVE_STEPS: int = 3
+    _PREFILL_DECODE_STALL_THRESHOLD_S: float = 0.5
     _PREFILL_STEP_FIXED_S: float = 0.1517
     _PREFILL_STEP_MARGINAL_S_PER_TOK: float = 1.969e-4
     _PREFILL_STEP_ATTN_S_PER_TOK2: float = 2.044e-9
@@ -231,6 +231,12 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.max_num_scheduled_tokens is not None
             else self.scheduler_config.max_num_batched_tokens
         )
+        interleave_steps_env = os.environ.get("SPARK_PREFILL_DECODE_INTERLEAVE_STEPS")
+        if interleave_steps_env not in (None, ""):
+            self._PREFILL_DECODE_INTERLEAVE_STEPS = int(interleave_steps_env)
+        stall_thresh_env = os.environ.get("SPARK_PREFILL_DECODE_STALL_THRESHOLD_S")
+        if stall_thresh_env not in (None, ""):
+            self._PREFILL_DECODE_STALL_THRESHOLD_S = float(stall_thresh_env)
         self.max_model_len = vllm_config.model_config.max_model_len
         self.enable_kv_cache_events = (
             self.kv_events_config is not None
