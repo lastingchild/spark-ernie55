@@ -8,6 +8,7 @@ Usage:
 import argparse
 import json
 import math
+import re
 import urllib.request
 from pathlib import Path
 
@@ -26,12 +27,20 @@ PROMPTS = [
 
 
 def has_repetition_loop(text: str) -> bool:
-    if not text or len(text) < 80:
+    if not text:
         return False
-    for n in (12, 20, 32):
-        for i in range(0, len(text) - 3 * n, 4):
-            sub = text[i : i + n]
-            if sub.strip() and text[i:].count(sub) >= 4:
+    norm = re.sub(r"\s+", " ", text).strip()
+    if len(norm) < 64:
+        return False
+    # 1) Consecutive repetition of an 8..120 char span >= 4 times
+    m = re.search(r"(.{8,120}?)(?:\s*\1){3,}", norm)
+    if m and len(m.group(1).strip()) >= 6:
+        return True
+    # 2) Longer phrase (>= 28 chars) repeating >= 4 times anywhere
+    for n in (28, 48):
+        for i in range(0, len(norm) - 3 * n, 4):
+            sub = norm[i : i + n]
+            if len(sub.strip()) >= 20 and norm[i:].count(sub) >= 4:
                 return True
     return False
 

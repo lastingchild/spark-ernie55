@@ -58,7 +58,7 @@ Measured on `ERNIE-5.5-Flash-Preview` (`spark-ernie55:bc9b3c35b`, `2026-11-29`, 
 | --- | --- |
 | KV Cache Pool (`--gpu-memory-utilization 0.85`) | `2,187,434` tokens (`17.62 GiB`, `4.17×` @ `524,288` tok; `free_memory=8.07 GiB`, `memguard=active`) |
 | NVMe KV Offload (`O_DIRECT`, `128 GiB`/node, `ARC`, `16K` min) | 4K (`<16K`): `0 B` written; 64K (`65,462` tok) after GPU cache reset: **`0.497 s` TTFT (`131,671 tok/s`, `48.5×` vs cold)**, 7-digit needle **`ok=True`** |
-| `quality_gate` (`256` tok, vs `qg_tl_256`) | `mean_ppl 1.2315–1.2535` vs `1.2690` (**`dPPL -2.95%` to `-1.22%`**), back-to-back local `T=0` `loops=1/10`, shared-prefix `KL 0.00000–0.02574` (`code_1` `256/256` exact) |
+| `quality_gate` (`256` tok, vs `qg_tl_256`) | `mean_ppl 1.2315–1.2535` vs `1.2690` (**`dPPL -2.95%` to `-1.22%`**), back-to-back local `T=0` **`loops=0/10`**, shared-prefix `KL 0.00000–0.02574` (`code_1` `256/256` exact) |
 | Upstream OpenRouter `T=0` Parity (`baidu/ernie-5.5-flash-preview`) | **7/10 prompts** match upstream character-for-character from token 0 (`30–669` consecutive chars: `code_3` `669`, `en_short_2` `236`, `code_1` `167`, `ko_short_2` `70`, `en_short_1` `56`, `ko_long_2` `55`, `ko_long_1` `30`); the other 3 (`ko_short_1`, `en_long_1`, `code_2`) are bimodal token-0 splits between `'The'`/`'We'` (`98.8–99.9%` combined mass) where OpenRouter itself flips between `'The'` and `'We'` across identical `T=0` calls |
 | Long-Context Needles & `sanity.py` | `16K / 64K / 128K` needles `3/3 PASS`; `bond` (`77.3 tok/s`), `vat_rate`, `depreciation`, `korean`, `arith` PASS (all outputs accurate) |
 
