@@ -36,13 +36,13 @@ Measured on `ERNIE-5.5-Flash-Preview` (`spark-ernie55:bc9b3c35b`, `2026-11-29`, 
 
 ### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, DSpark `k=7`)
 
-| Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT / ITL (`p50`/`p95`) |
+| Prompt Type | `C=1` (`n=3` med) | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT (`p50`/`p95`) · ITL (`p50`/`p95`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **`structured`** (`count 1→200`) | **`134.9 tok/s`** | `119.7` / **`239.3 tok/s`** | `92.7` / **`370.6 tok/s`** | `76.0` / **`607.4 tok/s`** (`8/8`) | `176.8 ms` / `58.0 / 65.0 ms` |
-| **`code`** | **`88.5 tok/s`** | `65.1` / **`126.9 tok/s`** | `48.1` / **`169.0 tok/s`** | `35.2` / **`251.9 tok/s`** (`8/8`) | `242.1 ms` / `62.7 / 70.8 ms` |
-| **`prose`** | **`44.6 tok/s`** | `37.8` / **`70.9 tok/s`** | `29.7` / **`105.2 tok/s`** | `23.0` / **`155.8 tok/s`** (`8/8`) | `219.1 ms` / `49.0 / 56.6 ms` |
+| **`structured`** (`count 1→200`) | **`135.3 tok/s`** | `119.1` / **`238.2 tok/s`** | `96.3` / **`384.9 tok/s`** | `75.3` / **`598.7 tok/s`** (`8/8`) | `185.5 / 188.9 ms` · `57.2 / 63.1 ms` |
+| **`code`** | **`84.8 tok/s`** | `67.4` / **`132.6 tok/s`** | `49.5` / **`184.8 tok/s`** | `33.8` / **`250.0 tok/s`** (`8/8`) | `230.4 / 274.1 ms` · `61.5 / 74.6 ms` |
+| **`prose`** | **`43.6 tok/s`** | `34.2` / **`64.5 tok/s`** | `29.0` / **`102.2 tok/s`** | `22.7` / **`160.4 tok/s`** (`8/8`) | `228.5 / 230.7 ms` · `49.4 / 61.6 ms` |
 
-> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). At `C=8`, ITL `p50`/`p95` is `95.1–147.2 ms` / `110.5–195.4 ms`.*
+> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). At `C=8`, ITL `p50`/`p95` is `95.6–151.0 ms` / `117.6–174.4 ms`.*
 
 ### Memory & Integrity Verification
 
@@ -101,6 +101,8 @@ Defaults when `KV_OFFLOAD_DIR` is set: `128 GiB` NVMe pool per node (`KV_OFFLOAD
 
 To disable speculative decoding, run `NO_SPEC=1 ./scripts/tp2.sh up`.
 
+> **Container privileges**: `scripts/tp2.sh` runs containers with `--network=host`, `--ipc=host`, `--cap-add=IPC_LOCK`, `--ulimit=memlock=-1:-1`, and `/dev/infiniband` passthrough — required for direct ConnectX-7 RoCE/RDMA (`ibverbs` pinned memory registration), NCCL/sparknet collectives, and shared-memory IPC on GB10.
+
 ### 4. Verify & Benchmark
 
 ```bash
@@ -118,7 +120,7 @@ spark-ernie55/
 ├── NOTICE                  # Upstream attributions
 ├── requirements/           # Hash-locked CUDA 13.5 SBSA debs & CuTe DSL 4.7.1 wheels
 ├── patches/                # Minimal patch series for nccl, tilelang, tile_kernels, sparknet
-├── overlay/                # vLLM Python overlay (vllm/, requirements/cuda.txt, deleted.txt, VLLM_REV)
+├── overlay/                # vLLM Python overlay (343 files; see docs/overlay.md for upstream diff breakdown)
 ├── scripts/                # build.sh, tp2.sh, dev-sync.sh, sync-overlay.sh, sync-plugin.sh
 └── tools/                  # Benchmarks, quality gate, refdump, op/trace profilers, kernel checks
 ```
