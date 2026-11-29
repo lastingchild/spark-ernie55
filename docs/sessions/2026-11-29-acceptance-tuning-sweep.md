@@ -58,3 +58,29 @@ Non-adaptive (`K5`/`K6`/`K7`) loses heavily on `C=4` (`108.6-120.3` vs `129.60 t
   - 2-run `C=1` mean = **`59.01 tok/s`** vs `BASE-5aa73fa55-UNL` 2-run mean = `56.20 tok/s` (**`+2.81 tok/s` / `+5.0%`**; Korean `T=0` `+1.45 tok/s` (`59.50 vs 58.05`), Korean `T=0.6` `+7.60 tok/s` (`58.00 vs 50.40`), `C=4 code` `174.55 vs 169.85`).
   - Tradeoff: `C=4 prose` averaged `114.15 / 112.90 tok/s` vs `BASE-5aa73fa55-UNL`'s `117.65 / 115.50 tok/s` (`-2.5%` / `~0.6–0.9 tok/s` per stream).
 - Temporary Phase 2 instrumentation in `vllm-ernie` was reverted so `vllm-ernie` remains clean at `5aa73fa55` and live `ernie-tp2` is running `5aa73fa55` cleanly with unlocked clocks pending user preference on whether to promote ERNIE 7-step IRLS priors (`D1-ERNIE-FIT`) as default.
+
+## 6. 3-Repeat Concurrency Scaling (`C = 1, 2, 4, 8`, `max_tokens=512`, Unlocked `GPU 3,003 MHz / CPU 3.9 GHz`)
+
+Using `bench_concurrency_sweep.py` (`3` full runs per config across `C=1, 2, 4, 8`, `code_T0` / `prose_T0` / `prose_T1.0`, `enable_thinking=false`):
+
+| Concurrency | Workload | `BASE-5aa73fa55` (`agg mean ± std`) | `D1-ERNIE-FIT` (`agg mean ± std`) | Delta | `BASE` per-stream / `acc` / `step` | `D1-ERNIE-FIT` per-stream / `acc` / `step` |
+|---|---|---:|---:|---:|---|---|
+| `C=1` | `code_T0` | `83.2 ± 4.8` | **`87.1 ± 3.8`** | `+3.9` (`+4.7%`) | `83.2` / `5.00` / `59.8 ms` | `87.1` / `5.14` / `58.8 ms` |
+| `C=1` | `prose_T0` | `45.9 ± 3.0` | `44.9 ± 2.3` | `-1.0` (`-2.2%`) | `45.9` / `2.26` / `49.3 ms` | `45.0` / `2.22` / `49.5 ms` |
+| `C=1` | `prose_T1.0` | `42.0 ± 1.9` | **`43.4 ± 2.7`** | `+1.4` (`+3.3%`) | `42.0` / `2.13` / `50.8 ms` | `43.4` / `2.25` / `51.8 ms` |
+| **`C=1`** | **3-case avg** | `57.0 ± 3.0` | **`58.5 ± 0.8`** | **`+1.5` (`+2.6%`)** | `57.0 ± 3.0 / stream` | **`58.5 ± 0.8 / stream`** |
+| `C=2` | `code_T0` | `125.4 ± 10.8` | **`127.9 ± 1.4`** | `+2.5` (`+2.0%`) | `64.4` / `4.86` / `38.6 ms` | `65.4` / `4.93` / `38.4 ms` |
+| `C=2` | `prose_T0` | `71.2 ± 4.3` | **`76.8 ± 2.9`** | **`+5.6` (`+7.9%`)** | `36.2` / `2.19` / `31.0 ms` | `38.9` / `2.26` / `29.5 ms` |
+| `C=2` | `prose_T1.0` | `72.4 ± 1.7` | `71.6 ± 1.3` | `-0.8` (`-1.1%`) | `36.4` / `2.20` / `30.6 ms` | `36.8` / `2.21` / `31.0 ms` |
+| **`C=2`** | **3-case avg** | `89.7 ± 2.9` | **`92.1 ± 1.2`** | **`+2.4` (`+2.7%`)** | `45.7 ± 0.9 / stream` | **`47.0 ± 0.9 / stream`** |
+| `C=4` | `code_T0` | `173.9 ± 7.5` | **`191.3 ± 13.6`** | **`+17.4` (`+10.0%`)** | `48.0` / `4.77` / `27.4 ms` | `49.5` / `4.99` / `26.1 ms` |
+| `C=4` | `prose_T0` | **`117.0 ± 0.5`** | `114.1 ± 2.9` | `-2.9` (`-2.5%`) | `29.9` / `2.20` / `19.1 ms` | `29.5` / `2.18` / `19.4 ms` |
+| `C=4` | `prose_T1.0` | `114.2 ± 0.9` | `113.6 ± 1.5` | `-0.6` (`-0.5%`) | `29.2` / `2.21` / `19.6 ms` | `29.1` / `2.21` / `19.7 ms` |
+| **`C=4`** | **3-case avg** | `135.0 ± 2.4` | **`139.6 ± 5.2`** | **`+4.6` (`+3.4%`)** | `35.7 ± 0.8 / stream` | **`36.1 ± 0.9 / stream`** |
+| `C=8` | `code_T0` | **`292.4 ± 2.0`** | `282.4 ± 12.9` | `-10.0` (`-3.4%`) | `38.3` / `5.04` / `17.2 ms` | `38.1` / `4.92` / `17.4 ms` |
+| `C=8` | `prose_T0` | `180.0 ± 2.4` | **`181.3 ± 0.7`** | `+1.3` (`+0.7%`) | `23.2` / `2.21` / `12.5 ms` | `23.4` / `2.24` / `12.5 ms` |
+| `C=8` | `prose_T1.0` | **`174.6 ± 3.1`** | `171.7 ± 3.5` | `-2.9` (`-1.7%`) | `22.8` / `2.26` / `13.1 ms` | `22.3` / `2.21` / `13.1 ms` |
+| **`C=8`** | **3-case avg** | **`215.6 ± 2.4`** | `211.8 ± 4.9` | `-3.8` (`-1.8%`) | **`28.1 ± 0.3 / stream`** | `27.9 ± 0.5 / stream` |
+
+- `D1-ERNIE-FIT` outperformed `BASE-5aa73fa55` across `C=1 (+2.6%)`, `C=2 (+2.7%)`, and `C=4 (+3.4%)`, while `BASE-5aa73fa55` edged `C=8` (`215.6` vs `211.8 tok/s`, `-1.8%`, driven by `D1-ERNIE-FIT` Run 1 `C=8 code_T0` at `267.9` vs Runs 2/3 at `286.6/292.6`). Temporary env instrumentation was reverted back to `5aa73fa55` and `ernie-tp2` restored on `5aa73fa55` with unlocked clocks (`3,003 MHz / 3.9 GHz`).
+
