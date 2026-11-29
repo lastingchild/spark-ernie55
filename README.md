@@ -34,15 +34,15 @@ Measured on `ERNIE-5.5-Flash-Preview` (`spark-ernie55:bc9b3c35b`, `2026-11-29`, 
 | **64K** | `65,571` | `18.618 s` | **`3,564.0 tok/s`** | 2 |
 | **128K** | `131,104` | `41.319 s` | **`3,190.0 tok/s`** | 2 |
 
-### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, DSpark `k=7`)
+### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, `n=3` median, DSpark `k=7`)
 
-| Prompt Type | `C=1` (`n=3` med) | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT (`p50`/`p95`) · ITL (`p50`/`p95`) |
+| Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT (`p50`/`p95`) · ITL (`p50`/`p95`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **`structured`** (`count 1→200`) | **`135.3 tok/s`** | `119.1` / **`238.2 tok/s`** | `96.3` / **`384.9 tok/s`** | `75.3` / **`598.7 tok/s`** (`8/8`) | `185.5 / 188.9 ms` · `57.2 / 63.1 ms` |
-| **`code`** | **`84.8 tok/s`** | `67.4` / **`132.6 tok/s`** | `49.5` / **`184.8 tok/s`** | `33.8` / **`250.0 tok/s`** (`8/8`) | `230.4 / 274.1 ms` · `61.5 / 74.6 ms` |
-| **`prose`** | **`43.6 tok/s`** | `34.2` / **`64.5 tok/s`** | `29.0` / **`102.2 tok/s`** | `22.7` / **`160.4 tok/s`** (`8/8`) | `228.5 / 230.7 ms` · `49.4 / 61.6 ms` |
+| **`structured`** (`count 1→200`) | **`135.6 tok/s`** | `119.1` / **`238.2 tok/s`** | `95.1` / **`380.3 tok/s`** | `75.8` / **`604.5 tok/s`** (`8/8`) | `184.1 / 188.1 ms` · `58.0 / 63.0 ms` |
+| **`code`** | **`83.3 tok/s`** | `63.4` / **`122.5 tok/s`** | `47.1` / **`181.8 tok/s`** | `34.7` / **`263.9 tok/s`** (`8/8`) | `229.4 / 268.4 ms` · `61.8 / 69.3 ms` |
+| **`prose`** | **`42.0 tok/s`** | `37.3` / **`73.8 tok/s`** | `29.5` / **`108.2 tok/s`** | `22.8` / **`164.3 tok/s`** (`8/8`) | `226.3 / 233.6 ms` · `48.9 / 60.4 ms` |
 
-> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). At `C=8`, ITL `p50`/`p95` is `95.6–151.0 ms` / `117.6–174.4 ms`.*
+> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). At `C=8`, ITL `p50`/`p95` is `95.7–151.4 ms` / `109.5–172.7 ms`.*
 
 ### Memory & Integrity Verification
 
