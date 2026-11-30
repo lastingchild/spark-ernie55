@@ -479,6 +479,50 @@ def _chunk_hidden(
 
 _inputs: _FlashIndexerInputs | None = None
 _orig_mqa_logits = None
+_warmed_flashindexer_keys: set[tuple[int, int, int, bool, int]] = set()
+
+
+def warmup_flashindexer_kernels(
+    hidden_size: int,
+    n_head: int,
+    head_dim: int,
+    use_fp4_kv: bool,
+    device: torch.device,
+) -> None:
+    """Pre-compile the FlashIndexer Triton kernels once at startup so the first
+    >= FLASHINDEXER_MIN_KV_LEN prefill chunk incurs zero runtime JIT spike."""
+    if not current_platform.is_cuda() or device.type != "cuda":
+        return
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (hidden_size, n_head, head_dim, use_fp4_kv, dev_idx)
+    if key in _warmed_flashindexer_keys:
+        return
+    _warmed_flashindexer_keys.add(key)
+    weight = torch.zeros((n_head, hidden_size), dtype=torch.bfloat16, device=device)
+    bias = torch.zeros((n_head,), dtype=torch.float32, device=device)
+    # Warm both 16-aligned and unaligned token counts so Triton compiles both
+    # `B` divisibility specializations at startup.
+    for tokens in (_BLOCK_M, _BLOCK_M + 1):
+        hidden = torch.zeros((tokens, hidden_size), dtype=torch.bfloat16, device=device)
+        weights = torch.ones((tokens, n_head), dtype=torch.float32, device=device)
+        if use_fp4_kv:
+            q = torch.zeros(
+                (tokens, n_head, head_dim // 2), dtype=torch.uint8, device=device
+            )
+            q_sf: torch.Tensor | None = torch.zeros(
+                (tokens, n_head), dtype=torch.int32, device=device
+            )
+        else:
+            q = torch.zeros(
+                (tokens, n_head, head_dim),
+                dtype=current_platform.fp8_dtype(),
+                device=device,
+            )
+            q_sf = None
+        gates = flashindexer_precompute_gates(hidden, weight)
+        flashindexer_select_heads_precomputed(q, weights, gates, bias, q_sf)
+        flashindexer_select_heads_fused(q, weights, weight, bias, hidden, q_sf)
+    torch.cuda.synchronize(device)
 
 
 @contextlib.contextmanager

@@ -108,6 +108,7 @@ from .flashindexer import (
     FLASHINDEXER_MIN_KV_LEN,
     FLASHINDEXER_TOPK_HEADS,
     flashindexer_context,
+    warmup_flashindexer_kernels,
 )
 from .indexer_fused_topk import (
     FusedTopkConfig,
@@ -4687,6 +4688,14 @@ class Ernie5_5Indexer(nn.Module):
         self.k_cache.fused_topk_config = config
         if config is not None:
             warmup_fused_topk(config)
+        if self.linear_gate is not None:
+            warmup_flashindexer_kernels(
+                self.hidden_size,
+                self.n_head,
+                self.head_dim,
+                self.use_fp4_kv,
+                self.linear_gate.weight.device,
+            )
 
     def forward(
         self,
@@ -5005,12 +5014,39 @@ class Ernie5_5Indexer(nn.Module):
         return topk_out
 
 
+_warmed_c128_compress_devices: set[int] = set()
+
+
+def _warmup_c128_compress_blocks_kernel() -> None:
+    if not current_platform.is_cuda():
+        return
+    dev_idx = torch.cuda.current_device()
+    if dev_idx in _warmed_c128_compress_devices:
+        return
+    _warmed_c128_compress_devices.add(dev_idx)
+    dev = torch.device("cuda", dev_idx)
+    kvs = torch.zeros((128, 1024), dtype=torch.float32, device=dev)
+    ape = torch.zeros((128, 512), dtype=torch.float32, device=dev)
+    out = torch.empty((1, 512), dtype=torch.float32, device=dev)
+    _c128_compress_blocks_kernel[(1, 16)](
+        kvs,
+        ape,
+        out,
+        kvs.stride(0),
+        COL_BLOCK=32,
+        RCP_LN2=1.4426950408889634,
+        num_warps=4,
+    )
+    torch.cuda.synchronize(dev)
+
+
 def setup_fused_topk(model: nn.Module) -> None:
     """Set up every indexer's fused top-k; call once its weights are loaded."""
     vllm_config = get_current_vllm_config()
     for module in model.modules():
         if isinstance(module, Ernie5_5Indexer):
             module.setup_fused_topk(vllm_config)
+    _warmup_c128_compress_blocks_kernel()
 
 
 class Ernie5_5MLAAttention(MLAAttention):

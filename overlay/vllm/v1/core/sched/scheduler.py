@@ -1112,7 +1112,17 @@ class Scheduler(SchedulerInterface):
             self, num_computed_tokens, num_runnable_decodes
         )
         if threshold <= 0:
-            return True
+            if not self.scheduler_config.enable_chunked_prefill:
+                return True
+            step_cap = self.max_num_scheduled_tokens
+            input_budget = self.scheduler_config.max_num_batched_tokens
+            if (
+                envs.VLLM_SCHEDULER_UNCAP_PREFILL_ONLY_STEPS
+                and num_runnable_decodes == 0
+                and step_cap < input_budget
+            ):
+                step_cap = input_budget
+            return remaining <= step_cap
         if self.scheduler_config.align_prefill_chunks:
             return (
                 Scheduler._aligned_prefill_chunk(

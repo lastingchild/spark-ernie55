@@ -137,4 +137,17 @@ All tests ran on frozen TileLang cache (`DEV_UNFREEZE=0`, 0 JIT errors), unlocke
     - `verify_c4_m64`: **`OVERALL_M64_C4_PASS=True`** (`0.000000 max_dlp`).
     - 8-seq mixed chaos (`59K + 30K + 7.5K + 3.7K` needles + short QA + 2 streaming decodes): 0 FlashIndexer activations, decode TTFT `0.16 / 0.98 s`, ITL max `798.6 ms`, head `MemAvailable` min `5.82 GiB` / worker `7.17 GiB`.
     - `292K` (`292,551` tok `>= 262,144`) + concurrent active decode + mid-flight `2K`: both TP0 & TP1 activated FlashIndexer cleanly, `292K` needle **`103.75 s` (`2,819.7 tok/s`, PASS)**, active decode `ITL p50/p95/max = 56.0 / 681.5 / 696.4 ms`, `2K` needle PASS; UMA `MemAvailable` min **head `4.39 GiB` / worker `5.76 GiB`** (`+1.39 GiB` above `3 GiB` steady memguard).
-- **Note on mid-flight scheduling:** While active decodes interleave smoothly during a `260K-292K` prefill (`ITL max 696.4 ms`), a newly arriving waiting short request injected after a `260K+` prefill has already started waits until the long prefill finishes before admission.
+- **Note on mid-flight scheduling (fixed in `beb0eac70` / `v0.3.1`):** On `9234ac711`, because `--long-prefill-token-threshold` defaults to `0`, `_prefill_finishes_in_chunk()` returned `True` for all lengths and prevented `--prefill-yield short` from yielding a running `260K+` prefill to newly arriving waiting short requests (`MIDDEC-0` `ttft=80.40 s`, `MID-2K` `wall=88.81 s`).
+
+### 6.3 `v0.3.1` Scheduler Mid-Flight Short Preemption & Startup JIT Warmup (`beb0eac70`)
+- **Fix 1 (`vllm/v1/core/sched/scheduler.py`):** In `_prefill_finishes_in_chunk()`, when `long_prefill_token_threshold <= 0` and `enable_chunked_prefill` is active, fall back to the effective per-step token budget (`max_num_batched_tokens` when `VLLM_SCHEDULER_UNCAP_PREFILL_ONLY_STEPS=1` and `num_runnable_decodes == 0`, else `max_num_scheduled_tokens`). Preserves full `8,448`-token prefill-only chunks while letting newly arriving short prompts preempt running multi-chunk long prefills.
+- **Fix 2 (Startup Triton JIT warmup):** Added startup pre-compilation for `_flashindexer_gate_gemm_only_kernel` / `_flashindexer_precomputed_select_kernel` / `_flashindexer_fused_gemm_kernel` (both `B=32` 16-aligned and `B=33` unaligned specializations in `flashindexer.py`), `_c128_compress_blocks_kernel` (`attention.py`), and `_refit_kernel` (`acceptance_estimator.py` via `model_runner.py`).
+- **Live Verification (`524K + 262K FlashIndexer + GPU_MEM_UTIL=0.87`):**
+  - KV cache pool: **`18.38 GiB`/GPU · `2,355,704` tokens (`4.49x` @ `524,288`)**.
+  - `quality_gate`: **`10/10 exact`** (`KL=0.00000`, `dPPL=+0.00%`, `n=2,408 tok`).
+  - Mid-flight short injection during a running `292,551`-token prefill:
+    - `MID-DEC` (`@5s`, 35 tok chat): **`ttft = 4.31 s`** (down from **`80.40 s`**, **`18.7x` faster**!).
+    - `MID-1.5K` (`@12s`, 1,483 tok needle): **`wall = 4.95 s`** (down from **`88.81 s`**, **`17.9x` faster**, `ok=True`!).
+    - `MID-4K` (`@35s`, 3,886 tok needle): **`wall = 20.35 s`** (`ok=True`, finished 54 s ahead of `292K`!).
+    - `292K` (`292,551` tok): **`109.12 s` (`2,681.1 tok/s`, `ok=True`)** with FlashIndexer activated on both TP0 & TP1.
+  - Runtime JIT warnings: `_refit_kernel` and `_c128_compress_blocks_kernel` eliminated (`0` warnings); added unaligned `B=33` warmup for `_flashindexer_*` in `beb0eac70`.

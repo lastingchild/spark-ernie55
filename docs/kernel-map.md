@@ -1,6 +1,6 @@
 # Kernel Map — Which Kernel Runs Each Block
 
-Baseline = image `spark-ernie55:9234ac711` + `vllm-ernie` `9234ac711` (`overlay/VLLM_REV=9234ac711`, 2026-11-30 KST, lossless prefill suite `7a5943f66` + SM120 threshold-gated FlashIndexer `8->16` zero-pad at `SPARK_ERNIE_FLASHINDEXER_MIN_KV_LEN=262144` + 1M indexer `2x` buffer cap). Paths are relative to the `vllm-ernie` tree.
+Baseline = image `spark-ernie55:beb0eac70` + `vllm-ernie` `beb0eac70` (`overlay/VLLM_REV=beb0eac70`, 2026-11-30 KST, lossless prefill suite `7a5943f66` + SM120 262K-gated FlashIndexer `9234ac711` + `prefill-yield short` fallback & startup Triton JIT warmup `beb0eac70`). Paths are relative to the `vllm-ernie` tree.
 Legacy 8K 1-chunk prefill per-block timings = Wave 4b rank0 trace (`2,431 ms` baseline, 2026-11-28 · [plans/2026-11-28-post-3500-phase-plan.md](plans/2026-11-28-post-3500-phase-plan.md)).
 
 2026-11-28: **Full b12x removal & HCA+VHA TileLang single-pass integration** — Completely stripped `b12x` from the image (`Dockerfile`, `scripts/build.sh`, deleted `scripts/b12x_situ.py`) and `ernie5_5/` paths; `tp2.sh` launches with `--moe-backend tilelang`. Pure production (`DEV_TREE=0 DEV_UNFREEZE=0`) 1-chunk 8K prefill reaches `3,617~3,655 tok/s` (4K `3,509~3,526 tok/s`).

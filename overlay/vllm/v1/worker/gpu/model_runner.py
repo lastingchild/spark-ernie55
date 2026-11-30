@@ -2174,6 +2174,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.cudagraph_manager.captured_token_counts(),
                 )
                 self.adaptive_verification.load_draft_budget_kernels()
+                if self.speculator is not None:
+                    est = getattr(self.speculator, "acceptance_estimator", None)
+                    if est is not None and hasattr(est, "warmup_refit"):
+                        est.warmup_refit()
             gc.collect()
 
         torch.accelerator.empty_cache()

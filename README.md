@@ -10,7 +10,7 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
   - Patched NCCL 2.30.7 for `sm_121` (IB send-path fence + switchless ring)
   - Patched TileLang 0.1.15 (SM120/SM121 MXFP8/MXFP4) + DeepSeek TileKernels 2.0.0
   - `dgx-spark-networking` (sparknet) 0.5.0 one-shot RoCE collectives
-  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `9234ac711`)
+  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `beb0eac70`)
 - **ERNIE 5.5 GB10 optimizations**:
   - TileLang MXFP4 W4A8 MoE (`prefill_block_M=96`, `num_stages=3`, `swizzle_panel=6`, prefill-only SFU `tanh.approx.f32` SiTU gated to `BLOCK_M >= 64` while keeping decode IEEE exact, cold-DRAM decode tiles, router `block_M=128/th=256`) + HCA 37-layer 12-bit `packed_bf16` + L2 prefetch schedule
   - Fused SM120 TileLang HCA+QNorm/RoPE+VHA prefill (`hca_sm120.py`: contiguous BF16 expand + 2-stage `BI=32` 1-sync with SMEM-coalesced 16B RDMA stores), Layer 42 intermediate-chunk skip & final-chunk 128-row tail trim (`SPARK_ERNIE_L42_TRIM=1`) with request-private DSpark SWA (`prefill_replay_window=128`), DSA `both_full` copy elision, zero-copy VHA recv, symmetric HCA RS overlap, direct `send_slot` DeepGEMM writes, and DSA indexer SP half-split + multi-prefill HCA A2 DBO
@@ -49,10 +49,10 @@ The **sparkDash** full-suite baseline below was measured on `fe07a200c` (`2026-1
 
 | Metric | Result |
 | --- | --- |
-| KV Cache Pool (`--gpu-memory-utilization 0.87` default, `9234ac711`, `524,288` context) | `2,322,800` tokens (`18.18 GiB`/GPU, `4.43×` @ `524,288` tok; head idle `MemAvailable=5.91 GiB`, 8-seq mixed chaos min `5.82 GiB`, `292K` + active decode + `2K` min `4.39 GiB`, worker idle `7.46 GiB` / min `5.76 GiB`, `memguard=active`) |
+| KV Cache Pool (`--gpu-memory-utilization 0.87` default, `beb0eac70`, `524,288` context) | `2,355,704` tokens (`18.38 GiB`/GPU, `4.49×` @ `524,288` tok; head idle `MemAvailable=5.98 GiB`, 8-seq mixed chaos min `5.82 GiB`, `292K` + active decode + `2K` min `4.39 GiB`, worker idle `7.40 GiB` / min `5.76 GiB`, `memguard=active`) |
 | Batch Invariance (`M <= 64`) | `verify_c4_m64` (`T1`–`T6`): `0.000000` `max_dlp` across `C=1..4` and `tau=0/0.15/0.25` (`100% exact`) |
-| `quality_gate` (`256` tok, `9234ac711` vs `qg_default_v2_tau015`) | `exact=10/10`, `mean_ppl=1.2860` (`dPPL=+0.00%`), `KL(p50/p95/max)=0.00000/0.00000/0.00000` (`n=2408 tok`, `loops=0/10`) |
-| Threshold-Gated FlashIndexer (`>= 262,144` KV tok, `9234ac711`) | `< 262,144` (`<= 260,052` tok): `0` activations, 100% lossless (`10/10 exact`); `>= 262,144` (`292,551` tok + active decode + mid-flight `2K`): both TP ranks activate cleanly, `292K` needle **`103.75 s` (`2,819.7 tok/s`, PASS)**, concurrent active decode `ITL p50/p95/max = 56.0 / 681.5 / 696.4 ms` |
+| `quality_gate` (`256` tok, `beb0eac70` vs `qg_default_v2_tau015`) | `exact=10/10`, `mean_ppl=1.2860` (`dPPL=+0.00%`), `KL(p50/p95/max)=0.00000/0.00000/0.00000` (`n=2408 tok`, `loops=0/10`) |
+| Threshold-Gated FlashIndexer & Mid-Flight Short Yield (`beb0eac70`) | `< 262,144` (`<= 260,052` tok): `0` activations, 100% lossless (`10/10 exact`); `>= 262,144` (`292,551` tok): both TP ranks activate cleanly (`PASS`). Mid-flight short requests injected during a running `292K` prefill preempt cleanly: 35-tok chat TTFT **`80.40 s -> 4.31 s` (`18.7x`)**, 1.5K needle **`88.81 s -> 4.95 s` (`17.9x`)** |
 | NVMe KV Offload (`O_DIRECT`, `128 GiB`/node, `ARC`, `16K` min, `bc9b3c35b` baseline) | 4K (`<16K`): `0 B` written; 64K (`65,462` tok) after GPU cache reset: **`0.497 s` TTFT (`131,671 tok/s`, `48.5×` vs cold)**, 7-digit needle **`ok=True`** |
 | Upstream OpenRouter `T=0` Parity (`baidu/ernie-5.5-flash-preview`, `bc9b3c35b` baseline) | **7/10 prompts** match upstream character-for-character from token 0 (`30–669` consecutive chars: `code_3` `669`, `en_short_2` `236`, `code_1` `167`, `ko_short_2` `70`, `en_short_1` `56`, `ko_long_2` `55`, `ko_long_1` `30`); the other 3 (`ko_short_1`, `en_long_1`, `code_2`) are bimodal token-0 splits between `'The'`/`'We'` (`98.8–99.9%` combined mass) where OpenRouter itself flips between `'The'` and `'We'` across identical `T=0` calls |
 | Long-Context Needles & `sanity.py` (`bc9b3c35b` baseline) | `16K / 64K / 128K` needles `3/3 PASS`; `bond` (`77.3 tok/s`), `vat_rate`, `depreciation`, `korean`, `arith` PASS (all outputs accurate) |
@@ -120,7 +120,7 @@ huggingface-cli download baidu/ERNIE-5.5-Flash-Preview \
 Directly on a DGX Spark node:
 
 ```bash
-DOCKER_BUILDKIT=1 docker build -t spark-ernie55:9234ac711 --build-arg VLLM_REV=9234ac711 .
+DOCKER_BUILDKIT=1 docker build -t spark-ernie55:beb0eac70 --build-arg VLLM_REV=beb0eac70 .
 ```
 
 Or from an orchestrator host (builds on `HEAD` and streams to `WORKER`):
@@ -143,7 +143,7 @@ ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboo
 ### 4. Serve ERNIE 5.5 at TP2
 
 ```bash
-./scripts/tp2.sh up spark-ernie55:9234ac711
+./scripts/tp2.sh up spark-ernie55:beb0eac70
 ./scripts/tp2.sh status
 ./scripts/tp2.sh logs head
 ```
@@ -152,7 +152,7 @@ ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboo
 
 ```bash
 # Create local NVMe directory on both nodes first: mkdir -p /var/tmp/ernie-kv-offload
-KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:9234ac711
+KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:beb0eac70
 ```
 
 Default serving knobs in `scripts/tp2.sh`: `MAX_MODEL_LEN=524288`, `GPU_MEM_UTIL=0.87`, `ENABLE_FLASHINDEXER=1` with `FLASHINDEXER_MIN_KV_LEN=262144` (lossless exact 64-head indexing below `262,144` KV tokens; SM120 8->16 zero-padded FlashIndexer at `>= 262,144` tokens). Set `ENABLE_FLASHINDEXER=0` to disable FlashIndexer entirely.

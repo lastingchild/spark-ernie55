@@ -722,6 +722,37 @@ class OnlineAcceptanceEstimator:
         )
         self._refits += 1
 
+    def warmup_refit(self) -> None:
+        """Compile ``_refit_kernel`` at startup on zero scratch tensors so the
+        first live refit at step ``_refit_interval`` incurs no JIT spike."""
+        dev = self.slope.device
+        if dev.type != "cuda":
+            return
+        n = self.num_speculative_steps
+        slope = torch.ones((1,), dtype=torch.float32, device=dev)
+        intercepts = torch.zeros((n,), dtype=torch.float32, device=dev)
+        info = torch.zeros((n, 3), dtype=torch.float32, device=dev)
+        grad = torch.zeros((n, 2), dtype=torch.float32, device=dev)
+        counts = torch.zeros((n,), dtype=torch.float32, device=dev)
+        _refit_kernel[(1,)](
+            slope,
+            intercepts,
+            info,
+            info.stride(0),
+            grad,
+            grad.stride(0),
+            counts,
+            NUM_SPECULATIVE_STEPS=n,
+            L2=self.L2,
+            DAMPING=self.DAMPING_OBSERVATIONS,
+            MAX_STEP=self.MAX_STEP,
+            MAX_SLOPE=self.MAX_SLOPE,
+            MAX_ABS_INTERCEPT=self.MAX_ABS_INTERCEPT,
+            INFO_RETENTION=self.INFO_RETENTION,
+            BLOCK=triton.next_power_of_2(n),
+        )
+        torch.cuda.synchronize(dev)
+
     def _scratch_stats(
         self, num_tokens: int, num_blocks: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
