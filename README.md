@@ -23,11 +23,11 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
 
 ## Verified TP2 Benchmarks (2× DGX Spark GB10)
 
-The **sparkDash** full-suite baseline below was measured on `fe07a200c` (`2026-11-29`, clocks unlocked: GPU `3,003 MHz`, CPU big cores `3.9 GHz`, `performance` governor) using `tools/bench_sparkdash_protocol.py --mode all`; **Serving, CopyDrafter & NVMe Offload Upgrades (`90cfef373`)** below captures the subsequent `2026-11-30` upgrades on the same unlocked TP2 rig with `--load-format direct --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 524288 --max-num-batched-tokens 8448 --max-num-seqs 8 --gpu-memory-utilization 0.85 --compilation-config '{"max_cudagraph_capture_size": 64}' -e VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS=sparse_mla_sm120_decode_dsv4 -e PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.85 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true}'` and `--kv-transfer-config` (`NVMeOffloadingSpec`, `128 GiB`/node):
+The **sparkDash** full-suite numbers below were measured on `7d591647e` (`2026-11-30`, default `1M` context, clocks unlocked: GPU `3,003 MHz`, CPU big cores `3.9 GHz`, `performance` governor, thermally gated `GPU <= 60°C, CPU <= 70°C`) using `tools/bench_sparkdash_protocol.py --mode all` with `scripts/tp2.sh` defaults (`--load-format direct --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 1048576 --max-num-batched-tokens 8448 --max-num-seqs 8 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true}'`).
 
-### Prefill Throughput (`sparkDash PrefillBench`, uncalibrated `prompt_tokens / TTFT`, `7d591647e`, `1M` default, `GPU_MEM_UTIL=0.90`)
+### Prefill Throughput (`sparkDash PrefillBench`, uncalibrated `prompt_tokens / TTFT`, `7d591647e`, `1M` context)
 
-| Context | Prompt Tokens | Median TTFT | Prefill Throughput (Raw / Calibrated) | `524K (0.90)` Reference | Repeats |
+| Context | Prompt Tokens | Median TTFT | Prefill Throughput (Raw / Calibrated) | `524K` Reference | Repeats |
 | --- | ---: | ---: | ---: | ---: | :---: |
 | **4K** | `3,956` | `1.076 s` | **`3,675.6`** / `4,194.9 tok/s` | `3,708.2` / `4,449.9 tok/s` | 3 |
 | **8K** | `7,889` | `1.985 s` | **`3,974.7`** / `4,260.8 tok/s` | `3,976.1` / `4,367.5 tok/s` | 3 |
@@ -36,7 +36,7 @@ The **sparkDash** full-suite baseline below was measured on `fe07a200c` (`2026-1
 | **64K** | `62,836` | `16.090 s` | **`3,905.2`** / `3,937.8 tok/s` | `3,915.7` / `3,959.6 tok/s` | 2 |
 | **128K** | `125,649` | `34.660 s` | **`3,625.2`** / `3,639.2 tok/s` | `3,633.8` / `3,652.6 tok/s` | 2 |
 
-### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, `n=3` median, DSpark `k=7`, `7d591647e`, `1M` default)
+### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, `n=3` median, DSpark `k=7`, `7d591647e`, `1M` context)
 
 | Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT (`p50`/`p95`) · ITL (`p50`/`p95`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -44,13 +44,13 @@ The **sparkDash** full-suite baseline below was measured on `fe07a200c` (`2026-1
 | **`code`** | **`87.4 tok/s`** | `63.9` / **`123.7 tok/s`** | `47.9` / **`183.5 tok/s`** | `34.5` / **`256.0 tok/s`** (`8/8`) | `187.3 / 188.5 ms` · `61.7 / 69.6 ms` |
 | **`prose`** | **`43.9 tok/s`** | `36.5` / **`69.8 tok/s`** | `28.7` / **`104.5 tok/s`** | `22.5` / **`164.4 tok/s`** (`8/8`) | `185.7 / 188.3 ms` · `49.1 / 57.0 ms` |
 
-> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). At `C=8`, ITL `p50`/`p95` is `94.4-153.2 ms` / `105.7-175.3 ms`. Full `524K (0.90)` vs `1M (0.90)` tables are recorded in [docs/sessions/2026-11-30-kv-pool-memory-reclamation.md](docs/sessions/2026-11-30-kv-pool-memory-reclamation.md).*
+> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). At `C=8`, ITL `p50`/`p95` is `94.4-153.2 ms` / `105.7-175.3 ms`. Full `524K` vs `1M` tables are recorded in [docs/sessions/2026-11-30-kv-pool-memory-reclamation.md](docs/sessions/2026-11-30-kv-pool-memory-reclamation.md).*
 
 ### Memory & Integrity Verification
 
 | Metric | Result |
 | --- | --- |
-| KV Cache Pool (`--gpu-memory-utilization 0.90`, `MAX_MODEL_LEN=1048576` default, `7d591647e`) | **`3,430,585-3,445,400` tokens** (`24.92-25.01 GiB`/GPU, **`3.27-3.29x` @ `1,048,576`** / **`6.56x` @ `524,288`**; `+46%` over `v0.3.1`; `head` startup min `4.34 GiB`, `280K+303K+8-seq` stress min `4.01 GiB`, idle `6.04 GiB`; `worker` startup min `5.52 GiB`, stress min `5.53 GiB`, idle `7.63 GiB`, `memguard=active`) |
+| KV Cache Pool (`1M` default, `7d591647e`) | **`3,429,312-3,445,400` tokens** (`24.91-25.01 GiB`/GPU, **`3.27-3.29x` @ `1,048,576`** / **`6.54-6.57x` @ `524,288`**; `+46%` over `v0.3.1`; clean-reboot `head` startup min `4.56 GiB`, `280K+303K+8-seq` stress min `4.01 GiB`, idle `6.04-6.09 GiB`; `worker` startup min `5.69 GiB`, stress min `5.53 GiB`, idle `7.42-7.63 GiB`, `memguard=active`) |
 | Batch Invariance (`M <= 64`) | `verify_c4_m64` (`T1`-`T6`, `7d591647e` @ `1M` & `524K`): `0.000000` `max_dlp` across `C=1..4` and `seq > 128` (`100% exact`) |
 | `quality_gate` (`256` tok, `7d591647e` @ `1M` & `524K` vs `v0.3.1` baseline) | `exact=10/10`, `mean_ppl=1.2860` (`dPPL=+0.00%`), `KL(p50/p95/max)=0.00000/0.00000/0.00000` (`n=2408 tok`, `loops=0/10`, `0` post-startup JIT warnings) |
 | Threshold-Gated FlashIndexer & Mid-Flight Short Yield (`7d591647e`, `1M`) | `< 262,144` (`<= 260,052` tok): `0` activations, 100% lossless (`10/10 exact`); `>= 262,144` (`303,801` tok): both TP ranks activate cleanly (`2,928.5 tok/s`, `PASS`). Mid-flight short requests injected during a running `303K` prefill preempt cleanly (chat `6.76 s`, 1.5K needle `3.36 s`, `PASS`) |
