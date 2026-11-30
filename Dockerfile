@@ -7,6 +7,7 @@
 #   - NCCL 2.30.7 rebuilt for SM121 with IB send-path fence and switchless ring patches
 #   - TileLang 0.1.15 (patched for SM120/SM121 MXFP8/MXFP4) + DeepSeek TileKernels 2.0.0
 #   - dgx-spark-networking (sparknet) 0.5.0 one-shot RoCE collectives
+#   - Patched FlashInfer SM120 sparse MLA decode (num_splits_eff grid launch)
 #   - ERNIE 5.5 Flash Preview vLLM Python overlay (overlay/vllm/)
 
 ARG BASE_IMAGE=docker.io/vllm/vllm-openai@sha256:3cf14c52765a0f0c2f09035e05fa79e1e4b2f9788b64afa90fa41c1ff12d29cf
@@ -354,6 +355,39 @@ RUN --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/spa
     python3 -m pip install --no-cache-dir --no-deps \
       /tmp/sparknet-wheels/dgx_spark_networking-*.whl
 
+# Patch FlashInfer SM120 sparse MLA decode launchers (launch num_splits_eff instead of full num_splits,
+# and pin online-softmax global_sum FMA order for bit-exact parity with stock CUDA 13.0 cubins)
+# and rebuild the prebuilt SM121 JIT-cache .so offline.
+COPY patches/flashinfer/ /tmp/patches/flashinfer/
+RUN <<'EOF'
+set -eux
+fi_dir=/usr/local/lib/python3.12/dist-packages/flashinfer
+for p in /tmp/patches/flashinfer/*.patch; do
+  (cd "$fi_dir" && git apply "$p")
+done
+mkdir -p /tmp/fi-build /opt/spark-ernie55/flashinfer
+CUDA_VISIBLE_DEVICES="" \
+FLASHINFER_WORKSPACE_BASE=/tmp/fi-build \
+FLASHINFER_CUDA_ARCH_LIST="12.1a" \
+TORCH_CUDA_ARCH_LIST="12.1a" \
+LIBRARY_PATH=/usr/local/cuda/lib64/stubs \
+python3 - <<'PY'
+import shutil
+from flashinfer.jit.mla import gen_sparse_mla_sm120_module
+
+spec = gen_sparse_mla_sm120_module()
+spec.build(verbose=False)
+assert spec.jit_library_path.is_file(), f"missing {spec.jit_library_path}"
+assert spec.aot_path.parent.is_dir(), f"missing {spec.aot_path.parent}"
+shutil.copy2(spec.jit_library_path, spec.aot_path)
+print("Installed patched FlashInfer SM120 sparse MLA:", spec.aot_path)
+PY
+so_path=/usr/local/lib/python3.12/dist-packages/flashinfer_jit_cache/jit_cache/sparse_mla_sm120/sparse_mla_sm120.so
+chmod 0755 "$so_path"
+sha256sum "$so_path" | cut -d" " -f1 > /opt/spark-ernie55/flashinfer/sparse_mla_sm120.so.sha256
+rm -rf /tmp/fi-build /tmp/patches/flashinfer
+EOF
+
 # Apply ERNIE 5.5 vLLM Python overlay (placed last for fast incremental rebuilds)
 COPY overlay/vllm/ /opt/spark-ernie55/vllm/vllm/
 COPY overlay/requirements/cuda.txt /opt/spark-ernie55/vllm/requirements/cuda.txt
@@ -400,9 +434,12 @@ assert ver.value == int(os.environ["NCCL_VERSION_CODE"]), ver.value
 built_sha = Path("/opt/spark-ernie55/nccl/libnccl.so.2.sha256").read_text().strip()
 assert hashlib.sha256(Path(nccl).read_bytes()).hexdigest() == built_sha
 
-# Verify rebuilt SM121 vLLM extensions
+# Verify rebuilt SM121 vLLM extensions and patched FlashInfer SM120 sparse MLA .so
 for name in ("_C_stable_libtorch", "_moe_C_stable_libtorch"):
     assert Path(f"/opt/spark-ernie55/vllm/vllm/{name}.abi3.so").read_bytes()[:4] == b"\x7fELF"
+fi_so = Path("/usr/local/lib/python3.12/dist-packages/flashinfer_jit_cache/jit_cache/sparse_mla_sm120/sparse_mla_sm120.so")
+fi_sha = Path("/opt/spark-ernie55/flashinfer/sparse_mla_sm120.so.sha256").read_text().strip()
+assert hashlib.sha256(fi_so.read_bytes()).hexdigest() == fi_sha
 
 # Prebuild direct_io io_uring helper and sparknet RoCE proxy
 from vllm.model_executor.model_loader.direct_io import _native as direct_native

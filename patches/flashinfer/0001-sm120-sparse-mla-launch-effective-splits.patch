@@ -1,0 +1,73 @@
+diff -ruN a/data/csrc/sparse_mla_sm120_decode_dsv3_2.cu b/data/csrc/sparse_mla_sm120_decode_dsv3_2.cu
+--- a/data/csrc/sparse_mla_sm120_decode_dsv3_2.cu	2026-11-30 10:43:59.476739204 +0000
++++ b/data/csrc/sparse_mla_sm120_decode_dsv3_2.cu	2026-11-30 10:43:59.487745520 +0000
+@@ -100,13 +100,14 @@
+     }
+   }
+ 
+-  // Launch the full Python-allocated num_splits grid. Inactive splits return
+-  // early after marking LSE = -inf — keeps mid_out/mid_lse stride aligned with
+-  // wrapper allocation.
+-  dim3 grid1(num_tokens, H_BLOCKS, num_splits);
++  const int num_splits_eff = (num_splits + chunks_per_block - 1) / chunks_per_block;
++
++  // Launch only the num_splits_eff active split blocks and compact the internal
++  // mid_out/mid_lse stride to num_splits_eff (<= Python-allocated num_splits).
++  dim3 grid1(num_tokens, H_BLOCKS, num_splits_eff);
+   dim3 block1(DSV3_2_BLOCK_THREADS);
+   kernel<<<grid1, block1, DYN_SMEM_BYTES, stream>>>(Q, KV_cache, indices, mid_out, mid_lse,
+-                                                    topk_length, num_tokens, num_splits,
++                                                    topk_length, num_tokens, num_splits_eff,
+                                                     chunks_per_block, sm_scale, stride_kv_block);
+   DSV3_2_CUDA_CHECK(cudaGetLastError());
+ 
+@@ -117,9 +118,9 @@
+                                                           MERGE_DIMS_PER_THREAD>;
+   dim3 grid2(num_tokens, NUM_HEADS);
+   dim3 block2(MERGE_BLOCK_THREADS);
+-  const size_t merge_smem_bytes = (size_t)num_splits * sizeof(float);
++  const size_t merge_smem_bytes = (size_t)num_splits_eff * sizeof(float);
+   merge_kernel<<<grid2, block2, merge_smem_bytes, stream>>>(mid_out, mid_lse, output, out_lse,
+-                                                            attn_sink, num_tokens, num_splits);
++                                                            attn_sink, num_tokens, num_splits_eff);
+   DSV3_2_CUDA_CHECK(cudaGetLastError());
+   return true;
+ }
+diff -ruN a/data/csrc/sparse_mla_sm120_decode_dsv4.cu b/data/csrc/sparse_mla_sm120_decode_dsv4.cu
+--- a/data/csrc/sparse_mla_sm120_decode_dsv4.cu	2026-11-30 10:43:59.475793748 +0000
++++ b/data/csrc/sparse_mla_sm120_decode_dsv4.cu	2026-11-30 10:43:59.487615840 +0000
+@@ -101,16 +101,15 @@
+   }
+   int num_splits_eff = (num_splits + chunks_per_block - 1) / chunks_per_block;
+ 
+-  // Launch the FULL Python-allocated num_splits grid blocks; inactive splits
+-  // (chunk_lo >= num_chunks_total) return early after marking LSE = -inf,
+-  // which is cheap. This keeps the mid_out/mid_lse stride matching Python's
+-  // allocation without extra coordination.
+-  (void)num_splits_eff;
+-  dim3 grid1(num_tokens, H_BLOCKS, num_splits);
++  // Launch only the num_splits_eff active split blocks and compact the internal
++  // mid_out/mid_lse stride to num_splits_eff (<= Python-allocated num_splits).
++  // Every split_idx >= num_splits_eff has chunk_lo >= num_splits >= num_chunks_total
++  // and previously launched hundreds of waves of 89 KB-smem early-exit blocks on GB10.
++  dim3 grid1(num_tokens, H_BLOCKS, num_splits_eff);
+   dim3 block1(DSV4_BLOCK_THREADS);
+   kernel<<<grid1, block1, DYN_SMEM_BYTES, stream>>>(
+       Q, KV_cache, indices, mid_out, mid_lse, topk_length, extra_KV_cache, extra_indices,
+-      extra_topk_length, extra_topk, pbs_extra, stride_extra_kv_block, num_tokens, num_splits,
++      extra_topk_length, extra_topk, pbs_extra, stride_extra_kv_block, num_tokens, num_splits_eff,
+       chunks_per_block, sm_scale, stride_kv_block);
+   CUDA_CHECK_BOOL(cudaGetLastError());
+ 
+@@ -124,9 +123,9 @@
+                                                           MERGE_DIMS_PER_THREAD>;
+   dim3 grid2(num_tokens, NUM_HEADS);
+   dim3 block2(MERGE_BLOCK_THREADS);
+-  const size_t merge_smem_bytes = (size_t)num_splits * sizeof(float);
++  const size_t merge_smem_bytes = (size_t)num_splits_eff * sizeof(float);
+   merge_kernel<<<grid2, block2, merge_smem_bytes, stream>>>(mid_out, mid_lse, output, out_lse,
+-                                                            attn_sink, num_tokens, num_splits);
++                                                            attn_sink, num_tokens, num_splits_eff);
+   CUDA_CHECK_BOOL(cudaGetLastError());
+   return true;
+ }

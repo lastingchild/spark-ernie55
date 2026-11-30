@@ -29,3 +29,5 @@ the following upstream open-source projects:
 
 - NVIDIA/nccl (https://github.com/NVIDIA/nccl) and NVIDIA/cutlass
   (https://github.com/NVIDIA/cutlass), BSD-3-Clause.
+
+- flashinfer-ai/flashinfer (https://github.com/flashinfer-ai/flashinfer), Apache-2.0.

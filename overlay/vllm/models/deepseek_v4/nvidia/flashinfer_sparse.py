@@ -51,6 +51,15 @@ _STRICT_PREFILL_INVARIANCE = (
 _PINNED_SM120_DSV4_SHAPES: set[tuple[int, int, int, bool, bool, bool]] = set()
 
 
+def sm120_dsv4_decode_cpb_is_pinned() -> bool:
+    """Return True when SM120/SM121 DSv4 decode chunks_per_block is pinned in code."""
+    return bool(
+        _BATCH_INVARIANT_VERIFY
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+    )
+
+
 def _pin_sm120_dsv4_decode_cpb(
     num_heads: int,
     topk: int,
@@ -60,7 +69,7 @@ def _pin_sm120_dsv4_decode_cpb(
     has_extra_topk_len: bool,
 ) -> None:
     """Pin FlashInfer SM120 DSv4 decode chunks_per_block across all M buckets."""
-    if not _BATCH_INVARIANT_VERIFY:
+    if not sm120_dsv4_decode_cpb_is_pinned():
         return
     key = (
         num_heads,
@@ -72,19 +81,13 @@ def _pin_sm120_dsv4_decode_cpb(
     )
     if key in _PINNED_SM120_DSV4_SHAPES:
         return
-    if not (
-        current_platform.is_cuda()
-        and current_platform.is_device_capability_family(120)
-    ):
-        _PINNED_SM120_DSV4_SHAPES.add(key)
-        return
     from flashinfer.mla import _sparse_mla_sm120 as sm120
 
     num_splits = (topk + 63) // 64 + (extra_topk + 63) // 64
-    # Fixed cpb eliminates M-dependent split-K reduction boundaries on SM120:
-    # 13 matches the heuristic at M=2/4 for C128 HCA (num_splits=66) and 1
-    # matches the heuristic at M=1..4 for SWA-only draft (num_splits=3).
-    cpb = min(13, num_splits) if extra_topk > 0 else 1
+    # Fixed cpb eliminates M-dependent split-K reduction boundaries on SM120/SM121
+    # while keeping num_splits_eff <= 6 (exact GB10 48-SM wave alignment:
+    # 524K num_splits=66 -> cpb=13, 1M num_splits=130 -> cpb=22, SWA-only -> cpb=1).
+    cpb = min(num_splits, max(13, (num_splits + 5) // 6)) if extra_topk > 0 else 1
     extras = (has_topk_len, has_sink, int(extra_topk), has_extra_topk_len)
     for t_bucket in sm120._decode_dsv4_num_token_buckets():
         hot_key = (t_bucket, num_heads, topk, extra_topk, num_splits, extras)

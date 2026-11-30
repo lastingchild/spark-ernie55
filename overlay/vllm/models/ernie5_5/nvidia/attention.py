@@ -4187,6 +4187,17 @@ class Ernie5_5FlashInferSM120Impl(FlashInferMLASparseSM120Impl):
         self.sinks: torch.Tensor = kwargs.pop("sinks")
         super().__init__(*args, **kwargs)
 
+    def uses_flashinfer_dsv32_decode(self) -> bool:
+        """Return False when capacity > 2048 routes decode to TileLang dsa_sm120."""
+        buf = getattr(self, "topk_indices_buffer", None)
+        if buf is None:
+            buf = getattr(getattr(self, "indexer", None), "topk_indices_buffer", None)
+        return not (
+            buf is not None
+            and buf.ndim >= 2
+            and buf.shape[-1] > _SM120_DSV32_MAX_TOPK
+        )
+
     def _padded_sinks(self, kernel_heads: int) -> torch.Tensor:
         num_heads = self.sinks.shape[0]
         if kernel_heads == num_heads:

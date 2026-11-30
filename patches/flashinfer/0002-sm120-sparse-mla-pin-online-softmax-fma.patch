@@ -1,0 +1,32 @@
+diff -ruN a/data/include/flashinfer/attention/sparse_mla_sm120/decode_dsv3_2_kernel.cuh b/data/include/flashinfer/attention/sparse_mla_sm120/decode_dsv3_2_kernel.cuh
+--- a/data/include/flashinfer/attention/sparse_mla_sm120/decode_dsv3_2_kernel.cuh	2026-11-30 11:30:33.848481058 +0000
++++ b/data/include/flashinfer/attention/sparse_mla_sm120/decode_dsv3_2_kernel.cuh	2026-11-30 11:30:33.848639909 +0000
+@@ -485,8 +485,10 @@
+           acc_nope[vc][nt][3] *= alpha1;
+         }
+       }
+-      global_sum[0] = global_sum[0] * alpha0 + block_local_sum0 * block_rescale0;
+-      global_sum[1] = global_sum[1] * alpha1 + block_local_sum1 * block_rescale1;
++      // Pin FMA contraction order to match the stock CUDA 13.0 prebuilt cubin so
++      // CUDA 13.5 rebuilds remain bit-identical across multi-chunk online softmax.
++      global_sum[0] = fmaf(global_sum[0], alpha0, __fmul_rn(block_local_sum0, block_rescale0));
++      global_sum[1] = fmaf(global_sum[1], alpha1, __fmul_rn(block_local_sum1, block_rescale1));
+     } else {
+       global_sum[0] = block_local_sum0 * block_rescale0;
+       global_sum[1] = block_local_sum1 * block_rescale1;
+diff -ruN a/data/include/flashinfer/attention/sparse_mla_sm120/decode_dsv4_kernel.cuh b/data/include/flashinfer/attention/sparse_mla_sm120/decode_dsv4_kernel.cuh
+--- a/data/include/flashinfer/attention/sparse_mla_sm120/decode_dsv4_kernel.cuh	2026-11-30 11:30:33.848969020 +0000
++++ b/data/include/flashinfer/attention/sparse_mla_sm120/decode_dsv4_kernel.cuh	2026-11-30 11:30:33.849157983 +0000
+@@ -559,8 +559,10 @@
+         acc_rope[nt][2] *= alpha1;
+         acc_rope[nt][3] *= alpha1;
+       }
+-      global_sum[0] = global_sum[0] * alpha0 + block_local_sum0 * block_rescale0;
+-      global_sum[1] = global_sum[1] * alpha1 + block_local_sum1 * block_rescale1;
++      // Pin FMA contraction order to match the stock CUDA 13.0 prebuilt cubin so
++      // CUDA 13.5 rebuilds remain bit-identical across multi-chunk online softmax.
++      global_sum[0] = fmaf(global_sum[0], alpha0, __fmul_rn(block_local_sum0, block_rescale0));
++      global_sum[1] = fmaf(global_sum[1], alpha1, __fmul_rn(block_local_sum1, block_rescale1));
+     } else {
+       global_sum[0] = block_local_sum0 * block_rescale0;
+       global_sum[1] = block_local_sum1 * block_rescale1;
