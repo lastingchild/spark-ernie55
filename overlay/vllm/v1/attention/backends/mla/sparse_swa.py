@@ -485,13 +485,19 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             self._layer_types.add(_layer_type_for(int(ratio)))
 
         max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
+        max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
+        cg_max = self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
+        self._max_decode_tokens = min(
+            max_tokens,
+            max(256, max_num_seqs * self.decode_threshold, cg_max),
+        )
         self.token_to_req_indices = torch.zeros(
             max_tokens,
             dtype=torch.int32,
             device=self.device,
         )
         self.decode_swa_indices = torch.zeros(
-            max_tokens,
+            self._max_decode_tokens,
             1,
             self.window_size,
             dtype=torch.int32,
@@ -608,9 +614,13 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                     "Non-causal DeepseekV4 SWA is only supported for the DSpark "
                     "speculation mode, but causal=False was set without DSpark."
                 )
-                if self.decode_swa_indices_noncausal is None:
+                if (
+                    self.decode_swa_indices_noncausal is None
+                    or num_decode_tokens > self.decode_swa_indices_noncausal.shape[0]
+                ):
+                    alloc_rows = max(self._max_decode_tokens, num_decode_tokens)
                     self.decode_swa_indices_noncausal = torch.zeros(
-                        self._max_tokens,
+                        alloc_rows,
                         1,
                         self.noncausal_index_width,
                         dtype=torch.int32,
@@ -632,6 +642,15 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                     token_offset=0,
                 )
             else:
+                if num_decode_tokens > self.decode_swa_indices.shape[0]:
+                    self.decode_swa_indices = torch.zeros(
+                        num_decode_tokens,
+                        1,
+                        self.window_size,
+                        dtype=torch.int32,
+                        device=self.device,
+                    )
+                    decode_swa_indices = self.decode_swa_indices
                 _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
                     decode_swa_indices,
                     self.decode_swa_lens,

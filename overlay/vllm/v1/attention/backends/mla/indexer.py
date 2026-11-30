@@ -730,7 +730,7 @@ def get_max_prefill_buffer_size(vllm_config: VllmConfig):
     # For DeepSeek-V3.2, the max_model_len is 163840.
     #   40 * 163840 * 132 = 865075200 bytes = 825 MB
     max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-    if max_model_len >= 1048576:
+    if max_model_len >= 524288:
         mult = 2
     elif max_model_len > 65536:
         mult = min(40, max(2, min(max_num_seqs, 4)))
@@ -899,8 +899,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.dcp_rank_tensor = torch.tensor(
             self.dcp_rank, dtype=torch.int32, device=self.device
         )
+        cg_max = self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
+        self._max_decode_tokens = min(
+            scheduler_config.max_num_batched_tokens,
+            max(256, scheduler_config.max_num_seqs * next_n, cg_max),
+        )
+        self._block_table_width = block_table_width
         self.expanded_block_table_buffer = torch.zeros(
-            (scheduler_config.max_num_batched_tokens, block_table_width),
+            (self._max_decode_tokens, block_table_width),
             dtype=torch.int32,
             device=self.device,
         )
@@ -982,6 +988,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         min_decode_len = int(decode_lens_cpu.min().item())
         if not use_native:
             assert self.decode_seq_lens_buffer.dim() == 1
+            if num_decode_tokens > self.expanded_block_table_buffer.shape[0]:
+                self.expanded_block_table_buffer = torch.zeros(
+                    (num_decode_tokens, self._block_table_width),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
             if (
                 not self.supports_varlen
                 and (num_decodes == 1 or not adaptive)
@@ -1423,6 +1435,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     _indexer_decode_metadata_kernel,
                 )
 
+                if num_decode_tokens > self.expanded_block_table_buffer.shape[0]:
+                    self.expanded_block_table_buffer = torch.zeros(
+                        (num_decode_tokens, self._block_table_width),
+                        dtype=torch.int32,
+                        device=self.device,
+                    )
                 capacity = self.decode_seq_lens_buffer.numel()
                 grid = max(
                     num_decodes,

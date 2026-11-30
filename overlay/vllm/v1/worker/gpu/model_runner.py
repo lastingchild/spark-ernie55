@@ -1940,6 +1940,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for lane in sorted(model_lanes.get(id(module), {0}))
         ]
         candidates.extend(lane_modules)
+        draft_reserve_tokens = self.max_num_tokens
+        if (
+            self._draft_workspace_lane != 0
+            and self.speculative_config is not None
+            and self.speculative_config.use_dspark()
+        ):
+            num_spec = int(self.speculative_config.num_speculative_tokens or 1)
+            draft_reserve_tokens = min(
+                self.max_num_tokens, max(64, self.max_num_reqs * num_spec)
+            )
         for module, lane in candidates:
             key = (id(module), lane)
             if key in seen:
@@ -1947,9 +1957,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             seen.add(key)
             reserve = getattr(module, "reserve_profile_scratch", None)
             if reserve is not None:
+                reserve_tokens = (
+                    draft_reserve_tokens
+                    if (lane == self._draft_workspace_lane and lane != 0)
+                    else self.max_num_tokens
+                )
                 with use_workspace_lane(lane):
                     if inspect.signature(reserve).parameters:
-                        reserve(self.max_num_tokens)
+                        reserve(reserve_tokens)
                     else:
                         reserve()
         current_workspace_manager().reserve_by_lane()

@@ -2218,9 +2218,6 @@ def _sp_c128_finish_and_store(
         )
 
 
-_HCA_Q_PAD_SCRATCH: dict[tuple[int, torch.dtype], torch.Tensor] = {}
-
-
 def _get_hca_q_pad_scratch(
     num_tokens: int,
     padded_heads: int,
@@ -2228,22 +2225,11 @@ def _get_hca_q_pad_scratch(
     dtype: torch.dtype,
     device: torch.device,
 ) -> torch.Tensor:
-    """Return a pre-zeroed ``[cap, padded_heads, head_dim]`` buffer whose pad heads stay 0."""
-    dev_idx = device.index or 0
-    key = (dev_idx, dtype)
-    buf = _HCA_Q_PAD_SCRATCH.get(key)
-    if (
-        buf is None
-        or buf.shape[0] < num_tokens
-        or buf.shape[1] != padded_heads
-        or buf.shape[2] != head_dim
-    ):
-        cap = max(8448, num_tokens)
-        buf = torch.zeros(
-            (cap, padded_heads, head_dim), dtype=dtype, device=device
-        )
-        _HCA_Q_PAD_SCRATCH[key] = buf
-    return buf[:num_tokens]
+    """Return a ``[num_tokens, padded_heads, head_dim]`` buffer whose pad heads (>=16) are 0."""
+    buf = torch.empty((num_tokens, padded_heads, head_dim), dtype=dtype, device=device)
+    if padded_heads > 16:
+        buf[:, 16:, :].zero_()
+    return buf
 
 
 @triton.jit

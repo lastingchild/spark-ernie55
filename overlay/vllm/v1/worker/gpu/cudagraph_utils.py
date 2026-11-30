@@ -155,6 +155,49 @@ def _maybe_instantiate_priority_cudagraph(graph, device: torch.device):
 
 _DENSE_VARLEN_DECODE_MAX_REQS = 2
 _FULL_DEPTH_VARLEN_DECODE_MAX_REQS = 16
+_COMPACT_DECODE_GRAPHS = os.getenv("SPARK_ERNIE_COMPACT_DECODE_GRAPHS", "1") != "0"
+
+
+def _compact_low_concurrency_shapes(
+    dense_reqs: int,
+    decode_query_len: int,
+    max_capture_tokens: int,
+    uniform_query_len: int | None,
+) -> list[tuple[int, int]]:
+    """Compact low-concurrency FULL varlen decode shapes for UMA/GB10.
+
+    Keeps exact 1-step resolution for normal C=1 speculative decode
+    (1..uniform_query_len), a stepped ladder for CopyDrafter widths above it,
+    and 2-step resolution for normal C=2 decode (2..2*uniform_query_len);
+    higher C=2 CopyDrafter totals reuse the existing max_num_reqs padded ladder.
+    """
+    base_width = (
+        uniform_query_len
+        if (uniform_query_len is not None and 1 < uniform_query_len < decode_query_len)
+        else decode_query_len
+    )
+    out: list[tuple[int, int]] = []
+    if dense_reqs >= 1:
+        # C=1: exact 1..base_width, then stepped CopyDrafter ladder up to decode_query_len.
+        c1_tokens: list[int] = list(range(1, min(base_width, max_capture_tokens) + 1))
+        if decode_query_len > base_width:
+            t = base_width + 2
+            while t <= decode_query_len - 3 and t <= max_capture_tokens:
+                c1_tokens.append(t)
+                step = 2 if t < base_width + 4 else 4
+                t += step
+            if decode_query_len <= max_capture_tokens:
+                c1_tokens.append(decode_query_len)
+        for t in dict.fromkeys(c1_tokens):
+            out.append((1, t))
+    if dense_reqs >= 2:
+        # C=2: 2-token ladder across normal speculative decode (<= 2*base_width).
+        c2_max = min(2 * base_width, max_capture_tokens)
+        for t in range(2, c2_max + 1, 2):
+            out.append((2, t))
+        if c2_max >= 2 and c2_max % 2 == 1:
+            out.append((2, c2_max))
+    return out
 
 
 def dense_varlen_decode_shapes(
@@ -186,19 +229,27 @@ def dense_varlen_decode_shapes(
             else full_depth_reqs * decode_query_len
         ),
     )
-    dense = (
-        (num_reqs, num_tokens)
-        for num_reqs in range(1, dense_reqs + 1)
-        for num_tokens in range(num_reqs, num_reqs * decode_query_len + 1)
-        if num_tokens <= max_capture_tokens
-    )
-    widths = {decode_query_len}
-    uniform = (
-        (num_reqs, num_reqs * width)
-        for num_reqs in range(dense_reqs + 1, full_depth_reqs + 1)
-        for width in sorted(widths)
-        if width > 1 and num_reqs * width <= full_depth_tokens
-    )
+    if _COMPACT_DECODE_GRAPHS and has_copy_width:
+        dense: tuple[tuple[int, int], ...] = tuple(
+            _compact_low_concurrency_shapes(
+                dense_reqs, decode_query_len, max_capture_tokens, uniform_query_len
+            )
+        )
+        uniform: tuple[tuple[int, int], ...] = ()
+    else:
+        dense = tuple(
+            (num_reqs, num_tokens)
+            for num_reqs in range(1, dense_reqs + 1)
+            for num_tokens in range(num_reqs, num_reqs * decode_query_len + 1)
+            if num_tokens <= max_capture_tokens
+        )
+        widths = {decode_query_len}
+        uniform = tuple(
+            (num_reqs, num_reqs * width)
+            for num_reqs in range(dense_reqs + 1, full_depth_reqs + 1)
+            for width in sorted(widths)
+            if width > 1 and num_reqs * width <= full_depth_tokens
+        )
     native_rows = ()
     if has_copy_width:
         native_rows = (

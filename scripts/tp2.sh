@@ -42,6 +42,7 @@ env_args=(
   -e MALLOC_MMAP_THRESHOLD_=1048576
   -e VLLM_SCHEDULER_UNCAP_PREFILL_ONLY_STEPS=1
   -e PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.85
+  -e VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE=67108864
   -e VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS=sparse_mla_sm120_decode_dsv4
   -e TILELANG_CACHE_DIR=/root/.cache/tilelang
   -e TRITON_CACHE_DIR=/root/.cache/triton
@@ -53,6 +54,8 @@ env_args=(
   -e NCCL_SOCKET_IFNAME=enp1s0f0np0 -e GLOO_SOCKET_IFNAME=enp1s0f0np0 -e TP_SOCKET_IFNAME=enp1s0f0np0
   -e NCCL_P2P_DISABLE=1 -e NCCL_SHM_DISABLE=1 -e NCCL_NVLS_ENABLE=0 -e NCCL_MNNVL_ENABLE=0
   -e NCCL_CUMEM_ENABLE=1 -e NCCL_CUMEM_HOST_ENABLE=0 -e NCCL_IGNORE_CPU_AFFINITY=1
+  -e VLLM_SHARE_PYNCCL_COMMS=1
+  -e NCCL_PROTO=^LL128 -e NCCL_LL128_BUFFSIZE=262144 -e NCCL_BUFFSIZE=1048576 -e NCCL_MAX_NCHANNELS=8
   -e NCCL_DEBUG=WARN -e NCCL_DEBUG_SUBSYS=INIT
 )
 for kv in ${EXTRA_ENV:-}; do env_args+=(-e "$kv"); done
@@ -70,8 +73,8 @@ if [ -n "${KV_OFFLOAD_DIR:-}" ]; then
 fi
 for m in ${EXTRA_MOUNTS:-}; do run_args+=(-v "$m"); done
 
-GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.87}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-524288}"
+GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.90}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
 MAX_NUM_SCHEDULED_TOKENS="${MAX_NUM_SCHEDULED_TOKENS:-2048}"
 ENABLE_FLASHINDEXER="${ENABLE_FLASHINDEXER:-1}"
 FLASHINDEXER_MIN_KV_LEN="${FLASHINDEXER_MIN_KV_LEN:-262144}"
@@ -175,12 +178,13 @@ case "${1:-}" in
       mem_total_kb="$(ssh "$node" "awk '/^MemTotal:/ {print \$2}' /proc/meminfo")"
       if [ -n "$mem_total_kb" ] && [ "$mem_total_kb" -lt 128000000 ]; then
         mem_gib="$(awk -v kb="$mem_total_kb" 'BEGIN {printf "%.1f", kb / 1048576}')"
-        echo "WARNING: $node MemTotal is ${mem_gib} GiB (< 122 GiB). Set UEFI Display Reserved Memory to 0.5 GB (Advanced -> Advanced Menu -> Platform Configuration) for GPU_MEM_UTIL=${GPU_MEM_UTIL}, or lower GPU_MEM_UTIL to 0.82-0.83." >&2
+        echo "WARNING: $node MemTotal is ${mem_gib} GiB (< 122 GiB). Set UEFI Display Reserved Memory to 0.5 GB (Advanced -> Advanced Menu -> Platform Configuration) for GPU_MEM_UTIL=${GPU_MEM_UTIL}, or lower GPU_MEM_UTIL to 0.85-0.86." >&2
       fi
     done
     for node in "$WORKER" "$HEAD"; do
       stop_memguard "$node"
       ssh "$node" "docker rm -f $NAME >/dev/null 2>&1 || true"
+      ssh "$node" 'for f in /dev/shm/psm_* /dev/shm/sem.mp-*; do [ -e "$f" ] || continue; fuser "$f" >/dev/null 2>&1 || rm -f "$f" 2>/dev/null || true; done'
       if [ "$DEFRAG_BEFORE_START" = "1" ]; then
         ssh "$node" "sudo -n sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null && echo 1 | sudo -n tee /proc/sys/vm/compact_memory >/dev/null"
       fi

@@ -9,8 +9,12 @@ import argparse
 import json
 import math
 import re
+import sys
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bench_sparkdash_protocol import CooldownConfig, wait_cooldown
 
 PROMPTS = [
     ("ko_short_1", "한국 부가가치세 간이과세자와 일반과세자의 핵심 차이 3가지를 간단히 정리해줘."),
@@ -45,10 +49,20 @@ def has_repetition_loop(text: str) -> bool:
     return False
 
 
-def collect(url: str, model: str, out_path: str, max_tokens: int) -> None:
+def collect(
+    url: str,
+    model: str,
+    out_path: str,
+    max_tokens: int,
+    cool: CooldownConfig | None = None,
+) -> None:
     results = []
     loops = 0
+    if cool is not None:
+        wait_cooldown(cool, "quality_gate", is_phase=True)
     for pid, prompt in PROMPTS:
+        if cool is not None:
+            wait_cooldown(cool, f"qg:{pid}", is_phase=False)
         body = json.dumps({
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
@@ -162,11 +176,30 @@ if __name__ == "__main__":
     c.add_argument("--model", default="ernie")
     c.add_argument("--out", required=True)
     c.add_argument("--max-tokens", type=int, default=160)
+    c.add_argument("--cool-nodes", default="", help="Comma-separated SSH hosts to thermally gate (e.g. head,worker)")
+    c.add_argument("--max-gpu-temp", type=float, default=60.0)
+    c.add_argument("--max-cpu-temp", type=float, default=70.0)
+    c.add_argument("--cool-poll-s", type=float, default=3.0)
+    c.add_argument("--cool-timeout-s", type=float, default=180.0)
     d = sub.add_parser("compare")
     d.add_argument("base")
     d.add_argument("opt")
     args = ap.parse_args()
     if args.cmd == "collect":
-        collect(args.url, args.model, args.out, args.max_tokens)
+        cool_nodes = [n.strip() for n in args.cool_nodes.split(",") if n.strip()]
+        cool = (
+            CooldownConfig(
+                cooldown_s=0.0,
+                phase_cooldown_s=0.0,
+                cool_nodes=cool_nodes,
+                max_gpu_temp=args.max_gpu_temp,
+                max_cpu_temp=args.max_cpu_temp,
+                cool_poll_s=args.cool_poll_s,
+                cool_timeout_s=args.cool_timeout_s,
+            )
+            if cool_nodes
+            else None
+        )
+        collect(args.url, args.model, args.out, args.max_tokens, cool=cool)
     else:
         compare(args.base, args.opt)

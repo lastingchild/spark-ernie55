@@ -176,16 +176,10 @@ def ptr_as_cuda_tensor(
 def get_vha_gpu_scratch(
     scratch_idx: int, min_bytes: int, device: torch.device
 ) -> torch.Tensor:
-    """Return a 16B-aligned reusable GPU uint8 scratch buffer (up to 3 slots)."""
-    dev_idx = device.index or 0
-    key = (dev_idx, scratch_idx)
+    """Return a 16B-aligned transient GPU uint8 scratch buffer for eager SP prefill."""
+    del scratch_idx
     alloc_bytes = ((min_bytes + 15) // 16) * 16
-    buf = _VHA_GPU_SCRATCH.get(key)
-    if buf is None or buf.numel() < alloc_bytes:
-        alloc_cap = max(alloc_bytes, 36 * 1024 * 1024)
-        buf = torch.empty((alloc_cap,), dtype=torch.uint8, device=device)
-        _VHA_GPU_SCRATCH[key] = buf
-    return buf[:alloc_bytes]
+    return torch.empty((alloc_bytes,), dtype=torch.uint8, device=device)
 
 
 def stage_gpu_to_send_slot(src: torch.Tensor, send_addr: int, nbytes: int) -> None:
@@ -1593,12 +1587,26 @@ def init_sp_async_roce() -> SpAsyncRoceChannel | None:
     if roce_comm is None or getattr(roce_comm, "disabled", True):
         return None
     from sparknet.oneshot.runtime import RoceOneshotAllReduce
+    from vllm.config import get_current_vllm_config
+
+    slot_bytes = SP_ASYNC_ROCE_SLOT_BYTES
+    try:
+        max_batched = int(
+            get_current_vllm_config().scheduler_config.max_num_batched_tokens
+        )
+        # 40 MiB/slot covers T <= 8448 (max payload: 34.03 MiB HCA VHA FP8 SendRecv,
+        # 33.00 MiB MoE BF16 RS) and keeps the 6-slot pinned region within 256 MiB
+        # instead of rounding up to 512 MiB in PyTorch's host allocator.
+        if max_batched <= 8448:
+            slot_bytes = 40 * 1024 * 1024
+    except Exception:
+        pass
 
     rt = RoceOneshotAllReduce(
         exchange_group=tp_group.cpu_group,
         device=torch.cuda.current_device(),
         max_size=2 * 1024 * 1024,
-        max_gather_bytes=SP_ASYNC_ROCE_SLOT_BYTES,
+        max_gather_bytes=slot_bytes,
     )
     _ASYNC_ROCE = SpAsyncRoceChannel(rt)
     atexit.register(_ASYNC_ROCE.close)
@@ -2994,21 +3002,9 @@ def _add3_gpu_v4_bf16_inplace_kernel(
     )
 
 
-_PACK_SCRATCH: dict[tuple[int, int, int], torch.Tensor] = {}
-
-
 def _get_pack_scratch(rows: int, cols: int, device: torch.device) -> torch.Tensor:
-    """Reuse a single scratch buffer for SP gather_fp8 packing (eliminates 79 allocs/prefill)."""
-    dev_idx = device.index or 0
-    key = (dev_idx, rows, cols)
-    buf = _PACK_SCRATCH.get(key)
-    if buf is None:
-        # Keep cache bounded so arbitrary prompt lengths never pin memory.
-        if len(_PACK_SCRATCH) >= 4:
-            _PACK_SCRATCH.clear()
-        buf = torch.empty((rows, cols), dtype=torch.int32, device=device)
-        _PACK_SCRATCH[key] = buf
-    return buf
+    """Allocate a transient scratch buffer for eager SP gather_fp8 packing."""
+    return torch.empty((rows, cols), dtype=torch.int32, device=device)
 
 
 _CURRENT_SP: ContextVar[ErnieSPRows | None] = ContextVar("ernie55_sp_rows", default=None)

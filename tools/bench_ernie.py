@@ -8,8 +8,13 @@ prefill-8k, DSpark mean acceptance length, ms/step, and quality sample.
 import argparse
 import json
 import re
+import sys
 import time
 import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bench_sparkdash_protocol import CooldownConfig, wait_cooldown
 
 
 def get_metrics(base: str) -> dict[str, float]:
@@ -114,12 +119,32 @@ def show(name: str, r: dict) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8100")
+    ap.add_argument("--cool-nodes", default="", help="Comma-separated SSH hosts to thermally gate (e.g. head,worker)")
+    ap.add_argument("--max-gpu-temp", type=float, default=60.0)
+    ap.add_argument("--max-cpu-temp", type=float, default=70.0)
+    ap.add_argument("--cool-poll-s", type=float, default=3.0)
+    ap.add_argument("--cool-timeout-s", type=float, default=180.0)
     args = ap.parse_args()
     base = args.url.rstrip("/")
+    cool_nodes = [n.strip() for n in args.cool_nodes.split(",") if n.strip()]
+    cool = (
+        CooldownConfig(
+            cooldown_s=0.0,
+            phase_cooldown_s=0.0,
+            cool_nodes=cool_nodes,
+            max_gpu_temp=args.max_gpu_temp,
+            max_cpu_temp=args.max_cpu_temp,
+            cool_poll_s=args.cool_poll_s,
+            cool_timeout_s=args.cool_timeout_s,
+        )
+        if cool_nodes
+        else None
+    )
 
     # Warmup
     _ = run_req(base, [{"role": "user", "content": "Say ok"}], max_tokens=16, temperature=0.0)
 
+    wait_cooldown(cool, "decode-code", is_phase=True)
     r_code = run_req(
         base,
         [
@@ -140,12 +165,15 @@ def main() -> None:
         "한국의 부가가치세법상 간이과세자와 일반과세자의 차이점, 세금계산서 발급 의무, "
         "매입세액공제 방식, 전환 기준을 실무 사례 중심으로 자세히 설명해 주세요."
     )
+    wait_cooldown(cool, "decode-ko-T0", is_phase=False)
     r_prose0 = run_req(base, [{"role": "user", "content": ko_prompt}], max_tokens=256, temperature=0.0)
     show("decode-ko T=0", r_prose0)
 
+    wait_cooldown(cool, "decode-ko-T06", is_phase=False)
     r_prose6 = run_req(base, [{"role": "user", "content": ko_prompt}], max_tokens=256, temperature=0.6)
     show("decode-ko T=0.6", r_prose6)
 
+    wait_cooldown(cool, "decode-en-T0", is_phase=False)
     r_en = run_req(
         base,
         [
@@ -170,6 +198,7 @@ def main() -> None:
         + " ".join(f"[{i}] {block}" for i in range(110))
         + "\nSummarize the main technical theme in one short sentence."
     )
+    wait_cooldown(cool, "prefill-4k", is_phase=True)
     r_pf4 = run_req(base, [{"role": "user", "content": p4k}], max_tokens=8, temperature=0.0)
     show("prefill-4k", r_pf4)
 
@@ -178,6 +207,7 @@ def main() -> None:
         + " ".join(f"[{i}] {block}" for i in range(220))
         + "\nSummarize the main technical theme in one short sentence."
     )
+    wait_cooldown(cool, "prefill-8k", is_phase=False)
     r_pf8 = run_req(base, [{"role": "user", "content": p8k}], max_tokens=8, temperature=0.0)
     show("prefill-8k", r_pf8)
 

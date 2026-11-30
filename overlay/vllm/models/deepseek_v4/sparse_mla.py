@@ -178,8 +178,15 @@ class DeepseekV4SparseMLAMetadataBuilder(
             # into adjacent rows (present in both decode and prefill branches of
             # _build_c128a_topk_metadata_kernel).
             self.c128a_max_compressed = c128a_max_compressed
+            max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+            cg_max = vllm_config.compilation_config.max_cudagraph_capture_size or 0
+            decode_threshold = self.reorder_batch_threshold or 1
+            max_decode_tokens = min(
+                max_num_batched_tokens,
+                max(256, max_num_seqs * decode_threshold, cg_max),
+            )
             self.c128a_global_decode_buffer = torch.empty(
-                (max_num_batched_tokens, c128a_max_compressed),
+                (max_decode_tokens, c128a_max_compressed),
                 dtype=torch.int32,
                 device=device,
             )
@@ -268,6 +275,12 @@ class DeepseekV4SparseMLAMetadataBuilder(
         )
         assert active_topk_width >= cm.max_seq_len // self.compress_ratio
         assert active_topk_width % _C128A_TOPK_ALIGNMENT == 0
+        if num_decode_tokens > self.c128a_global_decode_buffer.shape[0]:
+            self.c128a_global_decode_buffer = torch.empty(
+                (num_decode_tokens, self.c128a_max_compressed),
+                dtype=torch.int32,
+                device=self.c128a_global_decode_buffer.device,
+            )
         block_size = self.kv_cache_spec.block_size // self.compress_ratio
         global_decode, decode_lens, prefill_local = build_c128a_topk_metadata(
             cm.positions[:num_total],
