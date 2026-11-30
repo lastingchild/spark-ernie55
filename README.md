@@ -82,13 +82,11 @@ Measured on `90cfef373` (`overlay/VLLM_REV=90cfef373`, `2026-11-30`, clocks unlo
   - If you cannot change the UEFI carveout (stock `~119.5 GiB` `MemTotal`), lower `GPU_MEM_UTIL` to `0.82`–`0.83` when launching `scripts/tp2.sh`.
 - **Headless UMA host tuning (recommended via [`scripts/host-prep.sh`](scripts/host-prep.sh))**:
   - Disables OS GUI (`multi-user.target` / stops `display-manager`, reclaiming `~0.6 GiB`), disables desktop background daemons (`dgx-dashboard`, `snapd`, `cups`, `fwupd-refresh.timer`; avoids `~850 MiB` `dgx-dashboard` update spikes), and sets `vm.watermark_boost_factor=0` (prevents up to `0.87 GiB` `MemAvailable` under-reporting that causes false-positive `memguard` kills).
-  - Audit or apply on both nodes (reversible via `revert`), then **reboot both nodes** so they start cleanly in `multi-user.target` with unfragmented UMA memory (`0 B` swap) before first serving (also recommended after heavy Docker builds when using the default `GPU_MEM_UTIL=0.87`):
+  - Audit or apply on both nodes (reversible via `revert`):
     ```bash
     ssh spark-head 'bash -s check' < scripts/host-prep.sh
     ssh spark-head 'sudo bash -s apply' < scripts/host-prep.sh
     ssh spark-worker 'sudo bash -s apply' < scripts/host-prep.sh
-    # Reboot both nodes once after initial setup (and UEFI 0.5 GB change):
-    ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboot'
     ```
 - **Direct ConnectX-7 RoCE link** configured between the two nodes (and `kho=off` kernel boot parameter on DGX OS kernel `7.0+` via `nvidia-spark-grub-kho`).
 
@@ -131,7 +129,15 @@ cp .env.local.example .env.local   # fill in your SSH hosts, CX7 IP, and model p
 
 > **Tip**: Because `COPY overlay/vllm/` is placed near the end of the `runtime` stage, rebuilding after Python-only changes reuses all C++/CUDA builder layers and completes in seconds.
 
-### 3. Serve ERNIE 5.5 at TP2
+### 3. Reboot both nodes (recommended before serving)
+
+Building and streaming a ~27 GiB Docker image leaves fragmented UMA pages, BuildKit/Docker daemon RSS, and swap usage behind. Reboot both nodes once after `host-prep.sh apply` and `build.sh` so both nodes boot cleanly into `multi-user.target` with `0 B` swap and unfragmented physical memory before launching with the default `GPU_MEM_UTIL=0.87`:
+
+```bash
+ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboot'
+```
+
+### 4. Serve ERNIE 5.5 at TP2
 
 ```bash
 ./scripts/tp2.sh up spark-ernie55:2f5c96b0e
@@ -152,7 +158,7 @@ To disable speculative decoding, run `NO_SPEC=1 ./scripts/tp2.sh up`.
 
 > **Container privileges**: `scripts/tp2.sh` runs containers with `--network=host`, `--ipc=host`, `--cap-add=IPC_LOCK`, `--ulimit=memlock=-1:-1`, and `/dev/infiniband` passthrough — required for direct ConnectX-7 RoCE/RDMA (`ibverbs` pinned memory registration), NCCL/sparknet collectives, and shared-memory IPC on GB10.
 
-### 4. Verify & Benchmark
+### 5. Verify & Benchmark
 
 ```bash
 python3 tools/bench_sparkdash_protocol.py --url http://<api-host>:8100 --mode all
