@@ -48,7 +48,7 @@ The **sparkDash** full-suite baseline below was measured on `fe07a200c` (`2026-1
 
 | Metric | Result |
 | --- | --- |
-| KV Cache Pool (`--gpu-memory-utilization 0.85`, `2f5c96b0e` `DEV_TREE=0`) | `2,122,359` tokens (`16.85 GiB`, `4.05×` @ `524,288` tok with `256 MiB` pinned NVMe offload staging & UMA graph accounting; head `MemAvailable=7.31 GiB`, worker `8.57 GiB`, `memguard=active`) |
+| KV Cache Pool (`--gpu-memory-utilization 0.86` default, `2f5c96b0e` `DEV_TREE=0`) | `2,077,237` tokens (`16.63 GiB`, `3.96×` @ `524,288` tok with `256 MiB` pinned NVMe offload staging & UMA graph accounting; head idle `MemAvailable=7.75 GiB` / `58K` prefill min `5.44 GiB`, worker `9.09 GiB`, `memguard=active`) |
 | Batch Invariance (`M <= 64`) | `verify_c4_m64` (`T1`–`T6`): `0.000000` `max_dlp` across `C=1..4` and `tau=0/0.15/0.25` (`100% exact`) |
 | `quality_gate` (`256` tok, `fe07a200c` vs `tau=0` baseline) | `exact=10/10`, `mean_ppl=1.2913` (`dPPL=+0.00%`), `KL(p50/p95/max)=0.00000/0.00000/0.00000` (`n=2408 tok`, `loops=0/10`) |
 | NVMe KV Offload (`O_DIRECT`, `128 GiB`/node, `ARC`, `16K` min, `bc9b3c35b` baseline) | 4K (`<16K`): `0 B` written; 64K (`65,462` tok) after GPU cache reset: **`0.497 s` TTFT (`131,671 tok/s`, `48.5×` vs cold)**, 7-digit needle **`ok=True`** |
@@ -71,7 +71,7 @@ Measured on `90cfef373` (`overlay/VLLM_REV=90cfef373`, `2026-11-30`, clocks unlo
 
 ### Prerequisites (both DGX Spark nodes)
 
-- **UEFI Display Reserved Memory = `0.5 GB` (required for default `--gpu-memory-utilization 0.85`)**:
+- **UEFI Display Reserved Memory = `0.5 GB` (required for default `--gpu-memory-utilization 0.86`)**:
   - ERNIE 5.5 Flash TP2 loads `78.0 GiB` of weights per node alongside FP8 KV cache, `86` FULL CUDA graphs, and NVMe offload staging on GB10's shared UMA pool. The stock `4 GB` display carveout reduces OS-visible RAM by `3.5 GiB` and leaves insufficient headroom for `MEMGUARD_STARTUP_GIB=4`.
   - Enter UEFI setup (`sudo systemctl reboot --firmware-setup` with HDMI/KVM attached) and set **Advanced → Advanced Menu → Platform Configuration → Display Reserved Memory** to **`0.5 GB`** on both nodes.
   - Verify after reboot:

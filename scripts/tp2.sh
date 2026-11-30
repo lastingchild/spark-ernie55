@@ -70,7 +70,7 @@ if [ -n "${KV_OFFLOAD_DIR:-}" ]; then
 fi
 for m in ${EXTRA_MOUNTS:-}; do run_args+=(-v "$m"); done
 
-GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.85}"
+GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.86}"
 MAX_NUM_SCHEDULED_TOKENS="${MAX_NUM_SCHEDULED_TOKENS:-2048}"
 serve=(
   /models/ernie --served-model-name ernie --host "$API_HOST" --port "$API_PORT" --trust-remote-code
