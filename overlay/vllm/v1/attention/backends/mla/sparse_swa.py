@@ -81,6 +81,8 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
         block_size: int = 64,
         packed_bytes_per_token: int = 584,
         packed_page_alignment: int = 576,
+        prefix_cache_enabled: bool = True,
+        prefill_replay_window: int = 0,
     ):
         super().__init__()
         self.backend_cls = backend_cls or DeepseekSparseSWABackend
@@ -92,6 +94,8 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
         self.dtype = dtype
         self.packed_bytes_per_token = packed_bytes_per_token
         self.packed_page_alignment = packed_page_alignment
+        self.prefix_cache_enabled = prefix_cache_enabled
+        self.prefill_replay_window = prefill_replay_window
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -127,6 +131,8 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
             alignment=self.packed_page_alignment if uses_fp8_ds_mla_layout else 512,
             model_version="deepseek_v4",
             kv_quant_mode=get_kv_quant_mode(self.cache_config.cache_dtype),
+            prefix_cache_enabled=self.prefix_cache_enabled,
+            prefill_replay_window=self.prefill_replay_window,
         )
 
     def forward(self): ...

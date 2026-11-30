@@ -2892,12 +2892,11 @@ class Ernie5_5HCAAttentionMixin:
                     mqa_ready = False
 
                     if tl_hca_ready:
-                        from vllm.models.deepseek_v4.common.ops import (
-                            compute_global_topk_indices_and_lens,
-                        )
-
                         from .hca_sm120 import (
+                            build_hca_bf16_plan,
+                            expand_hca_layer_kv_bf16,
                             hca_fused_qnorm_vha_send,
+                            hca_fused_qnorm_vha_send_bf16,
                             hca_kv_only_insert,
                         )
 
@@ -2940,74 +2939,156 @@ class Ernie5_5HCAAttentionMixin:
                             self.ln_events[1],
                             aux_s,
                         )
-                        extra_idx, extra_lens = compute_global_topk_indices_and_lens(
-                            flashmla_meta_tl.c128a_prefill_topk_indices,
-                            swa_meta_tl.token_to_req_indices[:num_tokens],
-                            flashmla_meta_tl.block_table,
-                            comp_blk_sz,
-                            swa_meta_tl.is_valid_token[:num_tokens],
-                        )
                         q_3d_raw = q_raw.view(num_tokens, num_heads, self.head_dim)
-                        swa_idx_2d = swa_meta_tl.prefill_swa_indices[:num_tokens].view(
-                            num_tokens, -1
+                        use_hca_bf16 = (
+                            os.environ.get("SPARK_ERNIE_HCA_BF16", "1") != "0"
+                            and swa_meta_tl.prefill_left_visible is None
+                            and swa_meta_tl.prefill_seq_lens_cpu is not None
+                            and swa_meta_tl.prefill_query_lens_cpu is not None
+                            and swa_meta_tl.seq_lens is not None
+                            and swa_meta_tl.query_start_loc is not None
                         )
-                        if not swa_idx_2d.is_contiguous():
-                            swa_idx_2d = swa_idx_2d.contiguous()
-                        swa_lens_1d = swa_meta_tl.prefill_swa_lens[:num_tokens]
-                        comp_idx_2d = extra_idx[:num_tokens].view(num_tokens, -1)
-                        if not comp_idx_2d.is_contiguous():
-                            comp_idx_2d = comp_idx_2d.contiguous()
-                        comp_lens_1d = extra_lens[:num_tokens]
+                        if use_hca_bf16:
+                            (
+                                swa_slots_1d,
+                                swa_start_1d,
+                                swa_lens_1d,
+                                comp_slots_1d,
+                                comp_start_1d,
+                                comp_lens_1d,
+                            ) = build_hca_bf16_plan(
+                                swa_meta_tl,
+                                flashmla_meta_tl,
+                                positions,
+                                swa_blk_sz,
+                                comp_blk_sz,
+                                num_tokens,
+                            )
+                            swa_bf16, comp_bf16 = expand_hca_layer_kv_bf16(
+                                swa_kc_2d,
+                                swa_slots_1d,
+                                swa_blk_sz,
+                                comp_kc_2d,
+                                comp_slots_1d,
+                                comp_blk_sz,
+                            )
+                            # 1+2) Fused QNorm/RoPE + contiguous BF16 HCA[0:s0] + VHA U^T -> send_slot (seq0)
+                            vha_bytes0 = s0 * rank_vha * 528
+                            seq0, send_a0, recv_a0 = ch.begin_op(vha_bytes0)
+                            hca_fused_qnorm_vha_send_bf16(
+                                q_3d_raw[:s0],
+                                positions[:s0],
+                                self.rotary_emb.cos_sin_cache,
+                                swa_bf16,
+                                swa_start_1d[:s0],
+                                swa_lens_1d[:s0],
+                                comp_bf16,
+                                comp_start_1d[:s0],
+                                comp_lens_1d[:s0],
+                                self.attn_sink,
+                                self.vha._u_t_bf16,
+                                o_0,
+                                send_a0,
+                                float(self.scale),
+                                float(self.eps),
+                            )
+                            ch.ring_doorbell(seq0, vha_bytes0)
 
-                        # 1+2) Fused QNorm/RoPE + HCA[0:s0] + VHA U^T -> send_slot (seq0)
-                        vha_bytes0 = s0 * rank_vha * 528
-                        seq0, send_a0, recv_a0 = ch.begin_op(vha_bytes0)
-                        hca_fused_qnorm_vha_send(
-                            q_3d_raw[:s0],
-                            positions[:s0],
-                            self.rotary_emb.cos_sin_cache,
-                            swa_kc_2d,
-                            swa_idx_2d[:s0],
-                            swa_lens_1d[:s0],
-                            comp_kc_2d,
-                            comp_idx_2d[:s0],
-                            comp_lens_1d[:s0],
-                            self.attn_sink,
-                            self.vha._u_t_bf16,
-                            o_0,
-                            send_a0,
-                            swa_blk_sz,
-                            comp_blk_sz,
-                            float(self.scale),
-                            float(self.eps),
-                        )
-                        ch.ring_doorbell(seq0, vha_bytes0)
+                            # 3) Overlap contiguous BF16 HCA[s0:T] + Peer o_gate behind seq0 wire!
+                            vha_bytes1 = s1 * rank_vha * 528
+                            next_send_a1 = ch.send_slot_addr(seq0 + 1)
+                            hca_fused_qnorm_vha_send_bf16(
+                                q_3d_raw[s0:num_tokens],
+                                positions[s0:num_tokens],
+                                self.rotary_emb.cos_sin_cache,
+                                swa_bf16,
+                                swa_start_1d[s0:num_tokens],
+                                swa_lens_1d[s0:num_tokens],
+                                comp_bf16,
+                                comp_start_1d[s0:num_tokens],
+                                comp_lens_1d[s0:num_tokens],
+                                self.attn_sink,
+                                self.vha._u_t_bf16,
+                                o_1,
+                                next_send_a1,
+                                float(self.scale),
+                                float(self.eps),
+                            )
+                            apply_fp8_linear_into(
+                                self.o_gate, qr_q_peer, gate_out[peer_sl], scale=qr_s_peer
+                            )
+                        else:
+                            from vllm.models.deepseek_v4.common.ops import (
+                                compute_global_topk_indices_and_lens,
+                            )
 
-                        # 3) Overlap Fused QNorm/RoPE + HCA[s0:T] + VHA U^T + Peer o_gate behind seq0 wire!
-                        vha_bytes1 = s1 * rank_vha * 528
-                        next_send_a1 = ch.send_slot_addr(seq0 + 1)
-                        hca_fused_qnorm_vha_send(
-                            q_3d_raw[s0:num_tokens],
-                            positions[s0:num_tokens],
-                            self.rotary_emb.cos_sin_cache,
-                            swa_kc_2d,
-                            swa_idx_2d[s0:num_tokens],
-                            swa_lens_1d[s0:num_tokens],
-                            comp_kc_2d,
-                            comp_idx_2d[s0:num_tokens],
-                            comp_lens_1d[s0:num_tokens],
-                            self.attn_sink,
-                            self.vha._u_t_bf16,
-                            o_1,
-                            next_send_a1,
-                            swa_blk_sz,
-                            comp_blk_sz,
-                            float(self.scale),
-                            float(self.eps),
-                        )
-                        apply_fp8_linear_into(
-                            self.o_gate, qr_q_peer, gate_out[peer_sl], scale=qr_s_peer
-                        )
+                            extra_idx, extra_lens = compute_global_topk_indices_and_lens(
+                                flashmla_meta_tl.c128a_prefill_topk_indices,
+                                swa_meta_tl.token_to_req_indices[:num_tokens],
+                                flashmla_meta_tl.block_table,
+                                comp_blk_sz,
+                                swa_meta_tl.is_valid_token[:num_tokens],
+                            )
+                            swa_idx_2d = swa_meta_tl.prefill_swa_indices[:num_tokens].view(
+                                num_tokens, -1
+                            )
+                            if not swa_idx_2d.is_contiguous():
+                                swa_idx_2d = swa_idx_2d.contiguous()
+                            swa_lens_1d = swa_meta_tl.prefill_swa_lens[:num_tokens]
+                            comp_idx_2d = extra_idx[:num_tokens].view(num_tokens, -1)
+                            if not comp_idx_2d.is_contiguous():
+                                comp_idx_2d = comp_idx_2d.contiguous()
+                            comp_lens_1d = extra_lens[:num_tokens]
+
+                            # 1+2) Fused QNorm/RoPE + HCA[0:s0] + VHA U^T -> send_slot (seq0)
+                            vha_bytes0 = s0 * rank_vha * 528
+                            seq0, send_a0, recv_a0 = ch.begin_op(vha_bytes0)
+                            hca_fused_qnorm_vha_send(
+                                q_3d_raw[:s0],
+                                positions[:s0],
+                                self.rotary_emb.cos_sin_cache,
+                                swa_kc_2d,
+                                swa_idx_2d[:s0],
+                                swa_lens_1d[:s0],
+                                comp_kc_2d,
+                                comp_idx_2d[:s0],
+                                comp_lens_1d[:s0],
+                                self.attn_sink,
+                                self.vha._u_t_bf16,
+                                o_0,
+                                send_a0,
+                                swa_blk_sz,
+                                comp_blk_sz,
+                                float(self.scale),
+                                float(self.eps),
+                            )
+                            ch.ring_doorbell(seq0, vha_bytes0)
+
+                            # 3) Overlap Fused QNorm/RoPE + HCA[s0:T] + VHA U^T + Peer o_gate behind seq0 wire!
+                            vha_bytes1 = s1 * rank_vha * 528
+                            next_send_a1 = ch.send_slot_addr(seq0 + 1)
+                            hca_fused_qnorm_vha_send(
+                                q_3d_raw[s0:num_tokens],
+                                positions[s0:num_tokens],
+                                self.rotary_emb.cos_sin_cache,
+                                swa_kc_2d,
+                                swa_idx_2d[s0:num_tokens],
+                                swa_lens_1d[s0:num_tokens],
+                                comp_kc_2d,
+                                comp_idx_2d[s0:num_tokens],
+                                comp_lens_1d[s0:num_tokens],
+                                self.attn_sink,
+                                self.vha._u_t_bf16,
+                                o_1,
+                                next_send_a1,
+                                swa_blk_sz,
+                                comp_blk_sz,
+                                float(self.scale),
+                                float(self.eps),
+                            )
+                            apply_fp8_linear_into(
+                                self.o_gate, qr_q_peer, gate_out[peer_sl], scale=qr_s_peer
+                            )
 
                         # 4) Wait seq0 (0-copy view via .cv) and ring seq1 immediately
                         rq0_arg, rsc0_arg = _vha_wait_and_stage_recv(
@@ -4701,6 +4782,220 @@ class Ernie5_5Indexer(nn.Module):
             q_scales.view(torch.int32).view(-1, self.n_head),
         )
 
+    def insert_k_only(self, k: torch.Tensor, positions: torch.Tensor) -> None:
+        """Populate indexer K cache for all tokens without scoring queries."""
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, list) and metadata:
+            metadata = metadata[0]
+        if not isinstance(metadata, dict):
+            return
+        idx_meta = metadata.get(self.k_cache.prefix)
+        if idx_meta is None:
+            return
+        k = self.k_norm(k)
+        dummy_q = torch.empty(
+            (k.shape[0], 1, self.head_dim), dtype=k.dtype, device=k.device
+        )
+        _, k = self.rotary_emb(positions, dummy_q, k)
+        k = hadamard_rows(k, inplace=True)
+        slots = idx_meta.slot_mapping
+        num_tokens = min(k.shape[0], slots.numel())
+        if num_tokens <= 0:
+            return
+        if self.use_fp4_kv:
+            cache = self.k_cache.kv_cache
+            k_values, k_scales, _ = downcast_to_mxfp(
+                k[:num_tokens],
+                axis=-1,
+                BLOCK_OUT_DIM=min(triton.next_power_of_2(num_tokens), 32),
+                BLOCK_QUANT_DIM=self.head_dim,
+            )
+            _store_indexer_fp4[(num_tokens,)](
+                k_values,
+                k_scales,
+                cache,
+                slots,
+                k_values.stride(0),
+                k_scales.stride(0),
+                cache.stride(0),
+                PAGE_SIZE=cache.shape[1],
+                VALUE_BYTES=self.head_dim // 2,
+                SCALE_BYTES=self.head_dim // MXFP4_BLOCK_SIZE,
+                num_warps=1,
+            )
+        else:
+            from vllm import _custom_ops as ops
+
+            ops.indexer_k_quant_and_cache(
+                k[:num_tokens],
+                self.k_cache.kv_cache,
+                slots[:num_tokens],
+                INDEXER_QUANT_BLOCK,
+                "ue8m0",
+            )
+
+    def forward_tail_only(
+        self,
+        hidden_k: torch.Tensor,
+        qr_k: torch.Tensor,
+        pos_k: torch.Tensor,
+        weights_k: torch.Tensor,
+        kept_tuple: tuple[int, ...],
+        precomputed_gates_k: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Run indexer Q/MQA-logits/top-k on only the ``K`` kept tail rows."""
+        from vllm import _custom_ops as ops
+        from vllm.model_executor.layers import sparse_attn_indexer as sai
+        from vllm.v1.worker.workspace import current_workspace_manager
+
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, list) and metadata:
+            metadata = metadata[0]
+        if not isinstance(metadata, dict):
+            return None
+        idx_meta = metadata.get(self.k_cache.prefix)
+        if idx_meta is None or idx_meta.prefill is None or idx_meta.num_decodes > 0:
+            return None
+        if self.indexer_op.dcp_world_size > 1 or self.indexer_op.use_pcp:
+            return None
+
+        k_rows = len(kept_tuple)
+        dev = qr_k.device
+        topk_tokens = self.indexer_op.topk_tokens
+        topk_out = torch.full((k_rows, topk_tokens), -1, dtype=torch.int32, device=dev)
+        if k_rows == 0:
+            return topk_out
+
+        q, _ = self.wq_b(qr_k)
+        q = q.view(k_rows, self.n_head, self.head_dim)
+        dummy_k = torch.empty((k_rows, self.head_dim), dtype=q.dtype, device=dev)
+        q, _ = self.rotary_emb(pos_k, q, dummy_k)
+        q = hadamard_rows(q.view(-1, self.head_dim), inplace=True)
+
+        if self.use_fp4_kv:
+            q_values, q_scales, _ = downcast_to_mxfp(
+                q,
+                axis=-1,
+                BLOCK_OUT_DIM=4 if k_rows <= 1024 else 16,
+                BLOCK_QUANT_DIM=self.head_dim,
+            )
+            q_cast = q_values.view(k_rows, self.n_head, self.head_dim // 2).view(
+                torch.int8
+            )
+            q_scale_t: torch.Tensor | None = q_scales.view(torch.int32).view(
+                k_rows, self.n_head
+            )
+            weights_f = weights_k.float() * self.weights_scale
+        else:
+            q_fp8, q_sc = per_token_group_quant_fp8(
+                q, INDEXER_QUANT_BLOCK, column_major_scales=False, use_ue8m0=True
+            )
+            q_cast = q_fp8.view(k_rows, self.n_head, self.head_dim)
+            q_scale_t = None
+            weights_f = weights_k * q_sc.view(k_rows, self.n_head) * self.weights_scale
+
+        workspace_manager = current_workspace_manager()
+        fp8_dtype = current_platform.fp8_dtype()
+        values_spec, scales_spec = sai._gather_workspace_shapes(
+            self.indexer_op.max_total_seq_len,
+            self.head_dim,
+            fp8_dtype,
+            self.use_fp4_kv,
+        )
+        k_quant_full, k_scale_full = workspace_manager.get_simultaneous(
+            values_spec, scales_spec
+        )
+        kv_cache = self.k_cache.kv_cache
+
+        last_gathered_bt = None
+        for chunk in idx_meta.prefill.chunks:
+            t_start = int(chunk.token_start)
+            t_end = int(chunk.token_end)
+            sel_out: list[int] = []
+            sel_loc: list[int] = []
+            for out_i, orig_t in enumerate(kept_tuple):
+                if t_start <= orig_t < t_end:
+                    sel_out.append(out_i)
+                    sel_loc.append(orig_t - t_start)
+            if not sel_out:
+                continue
+            if chunk.local_total_seq_lens == 0:
+                continue
+            assert chunk.local_cu_seq_lens is not None
+            k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
+            k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
+            if not chunk.skip_kv_gather or last_gathered_bt is not chunk.block_table:
+                ops.cp_gather_indexer_k_quant_cache(
+                    kv_cache,
+                    k_quant,
+                    k_scale,
+                    chunk.block_table,
+                    chunk.local_cu_seq_lens,
+                )
+                last_gathered_bt = chunk.block_table
+            if self.use_fp4_kv:
+                k_quant_cast = k_quant.view(torch.int8)
+                k_scale_cast = k_scale.view(torch.int32).squeeze(-1)
+            else:
+                k_quant_cast = k_quant
+                k_scale_cast = k_scale.view(torch.float32).squeeze(-1)
+
+            out_idx_t = torch.tensor(sel_out, dtype=torch.int64, device=dev)
+            loc_idx_t = torch.tensor(sel_loc, dtype=torch.int64, device=dev)
+            q_sub = q_cast[out_idx_t].contiguous()
+            q_sc_sub = (
+                q_scale_t[out_idx_t].contiguous() if q_scale_t is not None else None
+            )
+            w_sub = weights_f[out_idx_t].contiguous()
+            ks_sub = chunk.cu_seqlen_ks[loc_idx_t].contiguous()
+            ke_sub = chunk.cu_seqlen_ke[loc_idx_t].contiguous()
+
+            if self.linear_gate is None:
+                logits = sai.fp8_fp4_mqa_logits(
+                    (q_sub, q_sc_sub),
+                    (k_quant_cast, k_scale_cast),
+                    w_sub,
+                    ks_sub,
+                    ke_sub,
+                    clean_logits=False,
+                )
+            else:
+                gates_sub = (
+                    precomputed_gates_k[out_idx_t].contiguous()
+                    if precomputed_gates_k is not None
+                    else None
+                )
+                with flashindexer_context(
+                    self,
+                    hidden_k[out_idx_t].contiguous(),
+                    w_sub,
+                    precomputed_gates=gates_sub,
+                ):
+                    logits = sai.fp8_fp4_mqa_logits(
+                        (q_sub, q_sc_sub),
+                        (k_quant_cast, k_scale_cast),
+                        w_sub,
+                        ks_sub,
+                        ke_sub,
+                        clean_logits=False,
+                    )
+
+            sub_topk = torch.full(
+                (len(sel_out), topk_tokens), -1, dtype=torch.int32, device=dev
+            )
+            ops.top_k_per_row_prefill(
+                logits,
+                ks_sub,
+                ke_sub,
+                sub_topk,
+                len(sel_out),
+                logits.stride(0),
+                logits.stride(1),
+                topk_tokens,
+            )
+            topk_out[out_idx_t] = sub_topk
+        return topk_out
+
 
 def setup_fused_topk(model: nn.Module) -> None:
     """Set up every indexer's fused top-k; call once its weights are loaded."""
@@ -4968,17 +5263,28 @@ class Ernie5_5DSAAttention(nn.Module):
                     dtype=torch.bfloat16,
                     device=dev,
                 )
-                gate = torch.empty(
-                    (num_tokens, self.o_gate.weight.shape[0]),
-                    dtype=torch.bfloat16,
-                    device=dev,
-                )
-                q_flat = torch.empty(
-                    (num_tokens, self.q_b_proj.weight.shape[0]),
-                    dtype=torch.bfloat16,
-                    device=dev,
-                )
                 hmerge = self._get_merged_qb_ogate(sp)
+                if hmerge is not None:
+                    w_cat, s_cat, qb_n, use_e8 = hmerge
+                    both_full = torch.empty(
+                        (num_tokens, w_cat.shape[0]),
+                        dtype=torch.bfloat16,
+                        device=dev,
+                    )
+                    q_flat = both_full[:, :qb_n]
+                    gate = both_full[:, qb_n:]
+                else:
+                    both_full = None
+                    gate = torch.empty(
+                        (num_tokens, self.o_gate.weight.shape[0]),
+                        dtype=torch.bfloat16,
+                        device=dev,
+                    )
+                    q_flat = torch.empty(
+                        (num_tokens, self.q_b_proj.weight.shape[0]),
+                        dtype=torch.bfloat16,
+                        device=dev,
+                    )
                 with prequant_fp8_context(q_mine, s_mine):
                     qkv_mine, _ = self.fused_qkv_a_proj(q_mine)
                 qc_in_m, kvl_m = qkv_mine.split(
@@ -4994,17 +5300,10 @@ class Ernie5_5DSAAttention(nn.Module):
                     self.q_a_layernorm.variance_epsilon,
                 )
                 if hmerge is not None:
-                    w_cat, s_cat, qb_n, use_e8 = hmerge
-                    both_m = torch.empty(
-                        (qc_q_m.shape[0], w_cat.shape[0]),
-                        dtype=torch.bfloat16,
-                        device=dev,
-                    )
+                    assert both_full is not None
                     torch.ops.vllm.fp8_gemm_nt_op(
-                        qc_q_m, qc_s_m, w_cat, s_cat, both_m, use_e8
+                        qc_q_m, qc_s_m, w_cat, s_cat, both_full[my_sl], use_e8
                     )
-                    q_flat[my_sl].copy_(both_m[:, :qb_n])
-                    gate[my_sl].copy_(both_m[:, qb_n:])
                 else:
                     apply_fp8_linear_into(
                         self.q_b_proj, qc_q_m, q_flat[my_sl], scale=qc_s_m
@@ -5026,17 +5325,10 @@ class Ernie5_5DSAAttention(nn.Module):
                     self.q_a_layernorm.variance_epsilon,
                 )
                 if hmerge is not None:
-                    w_cat, s_cat, qb_n, use_e8 = hmerge
-                    both_p = torch.empty(
-                        (qc_q_p.shape[0], w_cat.shape[0]),
-                        dtype=torch.bfloat16,
-                        device=dev,
-                    )
+                    assert both_full is not None
                     torch.ops.vllm.fp8_gemm_nt_op(
-                        qc_q_p, qc_s_p, w_cat, s_cat, both_p, use_e8
+                        qc_q_p, qc_s_p, w_cat, s_cat, both_full[peer_sl], use_e8
                     )
-                    q_flat[peer_sl].copy_(both_p[:, :qb_n])
-                    gate[peer_sl].copy_(both_p[:, qb_n:])
 
                     def _compute_dsa_gate() -> None:
                         pass
@@ -5059,7 +5351,7 @@ class Ernie5_5DSAAttention(nn.Module):
                     precomputed_gates = (
                         extra_full[:, kw_i32_w:].contiguous().view(torch.float32)
                     )
-                q = q_flat.view(num_tokens, self.num_local_heads, self.qk_head_dim)
+                q = q_flat.unflatten(-1, (self.num_local_heads, self.qk_head_dim))
                 indexer_hidden = q_c
                 dsa_dbo_done = True
         elif (
@@ -5106,16 +5398,6 @@ class Ernie5_5DSAAttention(nn.Module):
                     dtype=torch.bfloat16,
                     device=dev,
                 )
-                gate = torch.empty(
-                    (num_tokens, self.o_gate.weight.shape[0]),
-                    dtype=torch.bfloat16,
-                    device=dev,
-                )
-                q_flat = torch.empty(
-                    (num_tokens, self.q_b_proj.weight.shape[0]),
-                    dtype=torch.bfloat16,
-                    device=dev,
-                )
                 precomputed_kw = torch.empty(
                     (num_tokens, kw_w), dtype=torch.bfloat16, device=dev
                 )
@@ -5127,6 +5409,27 @@ class Ernie5_5DSAAttention(nn.Module):
                     )
 
                 hmerge_b = self._get_merged_qb_ogate(sp)
+                if hmerge_b is not None:
+                    w_cat, s_cat, qb_n, use_e8 = hmerge_b
+                    both_full_b = torch.empty(
+                        (num_tokens, w_cat.shape[0]),
+                        dtype=torch.bfloat16,
+                        device=dev,
+                    )
+                    q_flat = both_full_b[:, :qb_n]
+                    gate = both_full_b[:, qb_n:]
+                else:
+                    both_full_b = None
+                    gate = torch.empty(
+                        (num_tokens, self.o_gate.weight.shape[0]),
+                        dtype=torch.bfloat16,
+                        device=dev,
+                    )
+                    q_flat = torch.empty(
+                        (num_tokens, self.q_b_proj.weight.shape[0]),
+                        dtype=torch.bfloat16,
+                        device=dev,
+                    )
                 # Overlap Own-Half norm + q_b_proj (1.10 ms) with 0-SM RDMA gather (0.80 ms)
                 qkv_m = pack_mine[:, :qkv_w]
                 precomputed_kw[my_sl].copy_(pack_mine[:, qkv_w : qkv_w + kw_w])
@@ -5147,17 +5450,10 @@ class Ernie5_5DSAAttention(nn.Module):
                     self.q_a_layernorm.variance_epsilon,
                 )
                 if hmerge_b is not None:
-                    w_cat, s_cat, qb_n, use_e8 = hmerge_b
-                    both_m = torch.empty(
-                        (qc_q_m.shape[0], w_cat.shape[0]),
-                        dtype=torch.bfloat16,
-                        device=dev,
-                    )
+                    assert both_full_b is not None
                     torch.ops.vllm.fp8_gemm_nt_op(
-                        qc_q_m, qc_s_m, w_cat, s_cat, both_m, use_e8
+                        qc_q_m, qc_s_m, w_cat, s_cat, both_full_b[my_sl], use_e8
                     )
-                    q_flat[my_sl].copy_(both_m[:, :qb_n])
-                    gate[my_sl].copy_(both_m[:, qb_n:])
                 else:
                     apply_fp8_linear_into(
                         self.q_b_proj, qc_q_m, q_flat[my_sl], scale=qc_s_m
@@ -5183,17 +5479,10 @@ class Ernie5_5DSAAttention(nn.Module):
                     self.q_a_layernorm.variance_epsilon,
                 )
                 if hmerge_b is not None:
-                    w_cat, s_cat, qb_n, use_e8 = hmerge_b
-                    both_p = torch.empty(
-                        (qc_q_p.shape[0], w_cat.shape[0]),
-                        dtype=torch.bfloat16,
-                        device=dev,
-                    )
+                    assert both_full_b is not None
                     torch.ops.vllm.fp8_gemm_nt_op(
-                        qc_q_p, qc_s_p, w_cat, s_cat, both_p, use_e8
+                        qc_q_p, qc_s_p, w_cat, s_cat, both_full_b[peer_sl], use_e8
                     )
-                    q_flat[peer_sl].copy_(both_p[:, :qb_n])
-                    gate[peer_sl].copy_(both_p[:, qb_n:])
 
                     def _compute_dsa_gate() -> None:
                         pass
@@ -5210,7 +5499,7 @@ class Ernie5_5DSAAttention(nn.Module):
                             self.o_gate, qc_q_p, gate[peer_sl], scale=qc_s_p
                         )
 
-                q = q_flat.view(num_tokens, self.num_local_heads, self.qk_head_dim)
+                q = q_flat.unflatten(-1, (self.num_local_heads, self.qk_head_dim))
                 indexer_hidden = q_c
                 dsa_dbo_done = True
 
@@ -5690,3 +5979,227 @@ class Ernie5_5DSAAttention(nn.Module):
         )
         self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
         out.copy_(self.mla_attn(q, kv_c_normed, k_pe, output_shape=out.shape))
+
+    def forward_l42_trim(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        sp: Any,
+        trim_plan: Any,
+    ) -> torch.Tensor | None:
+        """Layer-42 prefill trim: insert KV + Indexer K for all ``T`` tokens, then run
+        Q/Indexer/DSA/VHA/wo_b on only the ``K`` kept tail rows (or skip completely if ``K == 0``).
+
+        Returns:
+          - ``None`` when ``trim_plan.is_intermediate`` (``K == 0``) succeeded.
+          - ``[K, hidden_size]`` BF16 replicated tensor when ``K > 0`` succeeded.
+          - ``False`` sentinel if preconditions are not met (caller runs normal Layer 42).
+        """
+        from vllm import _custom_ops as ops
+        from vllm.model_executor.layers.attention.mla_attention import (
+            _bmm_with_disjoint_batches,
+            _maybe_view_mla_cache_as_fp8,
+        )
+        from vllm.v1.attention.backends.mla.sparse_utils import (
+            triton_convert_req_index_to_global_index,
+        )
+
+        from .flashindexer import flashindexer_precompute_gates
+        from .sp_prefill import (
+            sp_gather_selected_rows,
+            suspend_sp_context,
+        )
+
+        forward_context = get_forward_context()
+        attn_metadata = forward_context.attn_metadata
+        if isinstance(attn_metadata, list) and attn_metadata:
+            attn_metadata = attn_metadata[0]
+        slot_mapping_dict = forward_context.slot_mapping
+        if (
+            not isinstance(attn_metadata, dict)
+            or not isinstance(slot_mapping_dict, dict)
+            or self.mla_attn.hisparse_cache is not None
+            or self.mla_attn.use_pcp
+            or getattr(self.mla_attn.impl, "dcp_world_size", 1) > 1
+            or getattr(
+                getattr(self.mla_attn.impl, "index_group", None), "num_layers", 1
+            )
+            > 1
+            or getattr(self.mla_attn, "q_pad_num_heads", None) is not None
+            or getattr(self.mla_attn, "W_UK_T", None) is None
+            or self.mla_attn.layer_name not in attn_metadata
+            or self.indexer.k_cache.prefix not in attn_metadata
+        ):
+            return False  # type: ignore[return-value]
+
+        mla_meta = attn_metadata[self.mla_attn.layer_name]
+        idx_meta = attn_metadata[self.indexer.k_cache.prefix]
+        if (
+            mla_meta is None
+            or idx_meta is None
+            or getattr(mla_meta, "num_decode_tokens", -1) != 0
+            or getattr(idx_meta, "num_decodes", -1) != 0
+            or getattr(idx_meta, "prefill", None) is None
+        ):
+            return False  # type: ignore[return-value]
+
+        num_tokens = sp.num_tokens
+        dev = hidden_states.device
+        kept_idx = trim_plan.kept_idx
+        kept_tuple = trim_plan.kept_tuple
+        k_rows = len(kept_tuple)
+
+        # 1) Run input projections on SP-local L rows (halves GEMM compute!).
+        qkv_local, _ = self.fused_qkv_a_proj(hidden_states)
+        kw_local, _ = self.indexer.wk_weights_proj(hidden_states)
+        qc_in_loc, kv_loc, kpe_loc = qkv_local.split(
+            [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+        )
+        k_idx_loc, w_idx_loc = kw_local.split(
+            [self.indexer.head_dim, self.indexer.n_head], dim=-1
+        )
+
+        # 2) All-gather ONLY the 704 KV + Indexer-K columns across T tokens (~11 MiB @ 8K!).
+        pack_kv_loc = torch.cat((kv_loc, kpe_loc, k_idx_loc), dim=-1).contiguous()
+        pack_kv_full = sp.gather(pack_kv_loc)
+        kv_c, k_pe_2d, k_idx = pack_kv_full.split(
+            [self.kv_lora_rank, self.qk_rope_head_dim, self.indexer.head_dim], dim=-1
+        )
+        kv_c_contig = kv_c.contiguous()
+        kv_c_normed = torch.empty_like(kv_c_contig)
+        ops.rms_norm(
+            kv_c_normed,
+            kv_c_contig,
+            self.kv_a_layernorm.weight,
+            self.kv_a_layernorm.variance_epsilon,
+        )
+        k_pe_3d = k_pe_2d.contiguous().unsqueeze(1)
+        dummy_q_pe = torch.empty_like(k_pe_3d)
+        _, k_pe_3d = self.rotary_emb(positions, dummy_q_pe, k_pe_3d)
+
+        # 3) Populate Layer 42 DSA KV cache and Indexer K cache for ALL T tokens.
+        layer_slot_mapping = slot_mapping_dict.get(self.mla_attn.layer_name)
+        self.mla_attn.prepare_kv_cache_update(mla_meta)
+        self.mla_attn.update_kv_cache(
+            kv_c_normed,
+            k_pe_3d,
+            self.mla_attn.kv_cache,
+            layer_slot_mapping,
+            mla_meta,
+            self.mla_attn.kv_cache_dtype,
+            self.mla_attn._k_scale,
+        )
+        self.indexer.insert_k_only(k_idx.contiguous(), positions)
+
+        # Case 1: pure intermediate chunk (0 kept rows) -> DONE!
+        if k_rows == 0:
+            logger.info_once(
+                "ERNIE Layer-42 prefill trim active: intermediate chunk skip"
+            )
+            return None
+
+        logger.info_once(
+            "ERNIE Layer-42 prefill trim active: tail-only compute"
+        )
+
+        # Case 2: gather ONLY the K kept tail rows (~128 rows) and run L42 attn.
+        gates_loc = None
+        if self.indexer.linear_gate is not None:
+            gates_loc = flashindexer_precompute_gates(
+                hidden_states, self.indexer.linear_gate.weight
+            )
+            (hidden_k, qc_in_k, weights_k, gates_k) = sp_gather_selected_rows(
+                sp, kept_idx, hidden_states, qc_in_loc, w_idx_loc, gates_loc
+            )
+        else:
+            (hidden_k, qc_in_k, weights_k) = sp_gather_selected_rows(
+                sp, kept_idx, hidden_states, qc_in_loc, w_idx_loc
+            )
+            gates_k = None
+
+        pos_k = positions[kept_idx].contiguous()
+        with suspend_sp_context():
+            q_c_k = self.q_a_layernorm(qc_in_k.contiguous())
+            q_k = self.q_b_proj(q_c_k)[0].view(
+                k_rows, self.num_local_heads, self.qk_head_dim
+            )
+            gate_k = self.o_gate(q_c_k)
+            dummy_k_pe = torch.empty(
+                (k_rows, 1, self.qk_rope_head_dim), dtype=q_k.dtype, device=dev
+            )
+            q_k[..., self.qk_nope_head_dim :], _ = self.rotary_emb(
+                pos_k, q_k[..., self.qk_nope_head_dim :], dummy_k_pe
+            )
+            topk_k = self.indexer.forward_tail_only(
+                hidden_k,
+                q_c_k,
+                pos_k,
+                weights_k,
+                kept_tuple,
+                precomputed_gates_k=gates_k,
+            )
+            if topk_k is None:
+                return False  # type: ignore[return-value]
+            swa_topk_k = torch.full(
+                (k_rows, self.indexer.topk_indices_buffer.shape[1]),
+                -1,
+                dtype=torch.int32,
+                device=dev,
+            )
+            merge_swa_topk(topk_k, swa_topk_k, pos_k, self.window)
+
+            mqa_q_nope, mqa_q_pe = q_k.split(
+                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+            )
+            W_UK_T = self.mla_attn.W_UK_T
+            assert W_UK_T is not None
+            kv_rank = self.kv_lora_rank
+            mqa_q_k = torch.empty(
+                (k_rows, self.num_local_heads, kv_rank + self.qk_rope_head_dim),
+                dtype=q_k.dtype,
+                device=dev,
+            )
+            _bmm_with_disjoint_batches(
+                mqa_q_nope.transpose(0, 1),
+                W_UK_T,
+                out=mqa_q_k[..., :kv_rank].transpose(0, 1),
+            )
+            mqa_q_k[..., kv_rank:].copy_(mqa_q_pe)
+
+            req_ids_k = mla_meta.req_id_per_token[kept_idx].contiguous()
+            topk_phys_k = triton_convert_req_index_to_global_index(
+                req_ids_k,
+                mla_meta.block_table,
+                swa_topk_k,
+                BLOCK_SIZE=mla_meta.block_size,
+                NUM_TOPK_TOKENS=swa_topk_k.shape[1],
+            )
+            kv_cache_v = _maybe_view_mla_cache_as_fp8(
+                self.mla_attn.kv_cache, self.mla_attn.kv_cache_dtype
+            )
+            attn_lat_k = self.mla_attn.impl._run_mqa_kernel(  # type: ignore[attr-defined]
+                mqa_q_k, kv_cache_v, topk_phys_k
+            )
+            attn_out_k = torch.empty(
+                (k_rows, self.num_local_heads * self.v_head_dim),
+                dtype=q_k.dtype,
+                device=dev,
+            )
+            self.mla_attn._v_up_proj(attn_lat_k, out=attn_out_k)
+            o_k = self.vha(
+                attn_out_k.view(k_rows, self.num_local_heads, self.v_head_dim)
+            )
+            if (
+                k_rows <= 64
+                and o_k.dtype == torch.bfloat16
+                and gate_k.shape[-1] % 128 == 0
+                and getattr(self.wo_b, "tilelang_groups", 0) == 1
+            ):
+                from vllm.models.deepseek_v4_1.tilelang.linear import provide_mxfp8
+
+                mxfp8_z = _gated_mxfp8_cast(o_k.flatten(1), gate_k, apply_sigmoid=True)
+                with provide_mxfp8(mxfp8_z):
+                    return self.wo_b(mxfp8_z.rows)
+            if self._fused_wo_b is not None and k_rows > 64:
+                return self._fused_wo_b(o_k.flatten(1), gate_k)
+            return self.wo_b(o_k.flatten(1) * torch.sigmoid(gate_k))

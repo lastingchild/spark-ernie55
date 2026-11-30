@@ -3053,6 +3053,80 @@ def current_sp() -> ErnieSPRows | None:
     return _CURRENT_SP.get()
 
 
+_L42_TRIM_ENABLED = os.environ.get("SPARK_ERNIE_L42_TRIM", "1") != "0"
+
+
+@dataclass(frozen=True)
+class ErnieL42TrimPlan:
+    """Last-layer (Layer 42) prefill trim plan for a single eager step."""
+
+    kept_idx: torch.Tensor  # 1D int64 on GPU; empty => pure intermediate chunk
+    kept_tuple: tuple[int, ...]  # CPU tuple matching kept_idx (avoids GPU sync)
+    num_tokens: int
+    is_intermediate: bool
+
+
+_CURRENT_L42_TRIM: ContextVar[ErnieL42TrimPlan | None] = ContextVar(
+    "ernie_l42_trim", default=None
+)
+
+
+def current_l42_trim() -> ErnieL42TrimPlan | None:
+    return _CURRENT_L42_TRIM.get()
+
+
+@contextmanager
+def ernie_l42_trim_context(
+    plan: ErnieL42TrimPlan | None,
+) -> Iterator[ErnieL42TrimPlan | None]:
+    if plan is None:
+        yield None
+        return
+    tok = _CURRENT_L42_TRIM.set(plan)
+    try:
+        yield plan
+    finally:
+        _CURRENT_L42_TRIM.reset(tok)
+
+
+@contextmanager
+def suspend_sp_context() -> Iterator[None]:
+    """Temporarily disable SP so tail-only Layer 42 runs replicated across TP ranks."""
+    tok = _CURRENT_SP.set(None)
+    try:
+        yield
+    finally:
+        _CURRENT_SP.reset(tok)
+
+
+def sp_gather_selected_rows(
+    sp: ErnieSPRows,
+    kept_idx: torch.Tensor,
+    *tensors: torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    """Gather global rows ``kept_idx`` from SP-local ``[L, ...]`` tensors (bit-exact)."""
+    k = int(kept_idx.numel())
+    if k == 0:
+        return tuple(t[:0] for t in tensors)
+    if sp.world_size == 1:
+        return tuple(t[kept_idx] for t in tensors)
+    assert sp.world_size == 2
+    L = sp.local_rows
+    if sp.rank == 0:
+        local_idx = kept_idx.clamp(0, L - 1)
+    else:
+        local_idx = (kept_idx - L).clamp(0, L - 1)
+    is_r0 = kept_idx < L
+    tp_group = get_tp_group()
+    out: list[torch.Tensor] = []
+    for t in tensors:
+        sel = t[local_idx].contiguous()
+        gathered = tp_group.all_gather(sel, dim=0)
+        mask = is_r0.view((k,) + (1,) * (t.ndim - 1))
+        out.append(torch.where(mask, gathered[:k], gathered[k : 2 * k]))
+    return tuple(out)
+
+
 _STRICT_PREFILL_INVARIANCE = (
     os.environ.get("SPARK_ERNIE_STRICT_PREFILL_INVARIANCE", "0") != "0"
 )

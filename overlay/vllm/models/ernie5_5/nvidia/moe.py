@@ -803,11 +803,11 @@ class Ernie5_5MoE(nn.Module):
                 bf16_gemm,
                 n,
                 k,
-                block_M=64,
+                block_M=128,
                 block_N=min(128, n),
                 block_K=64,
                 num_stages=3,
-                threads=128,
+                threads=256,
                 out_dtype=T.float32,
             )
             calls.append(bf16_pref_call)

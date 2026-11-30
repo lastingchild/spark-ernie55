@@ -476,6 +476,8 @@ def _mhc_post_mean_triton(
 
 
 class Ernie5_5Model(nn.Module, EagleModelMixin):
+    _supports_l42_trim: bool = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -584,7 +586,12 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors | Ernie5_5AuxOutput:
-        from .sp_prefill import ernie_sp_context
+        from .sp_prefill import (
+            current_l42_trim,
+            ernie_sp_context,
+            sp_gather_selected_rows,
+            suspend_sp_context,
+        )
 
         if get_pp_group().is_first_rank:
             num_in_tokens = (
@@ -596,6 +603,7 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
             assert intermediate_tensors is not None
             num_in_tokens = intermediate_tensors["hidden_states"].shape[0]
 
+        l42_trim = current_l42_trim()
         with ernie_sp_context(num_in_tokens) as sp:
             if get_pp_group().is_first_rank:
                 if inputs_embeds is not None:
@@ -621,9 +629,124 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
                 islice(self.layers, self.start_layer, self.end_layer),
                 start=self.start_layer,
             ):
-                hidden_states, residual, post_mix, res_mix = layer(
-                    hidden_states, positions, post_mix, res_mix, residual
-                )
+                if (
+                    idx == self.end_layer - 1
+                    and l42_trim is not None
+                    and sp is not None
+                    and residual is not None
+                    and get_pp_group().is_last_rank
+                    and self._mtp_hidden_buffer is None
+                    and isinstance(layer.attn, Ernie5_5DSAAttention)
+                ):
+                    extra_pair = sp.pop_pending_mhc_add_pair()
+                    residual, post_mix, res_mix, x_attn_in = (
+                        mhc_fused_post_pre_tilelang(
+                            hidden_states,
+                            residual,
+                            post_mix,
+                            res_mix,
+                            *layer._mhc_args("attn"),
+                            n_splits=1,
+                            tile_n=1,
+                            extra_pair=extra_pair,
+                            norm_weight=layer.attn_norm.weight.data,
+                            norm_eps=layer.attn_norm.variance_epsilon,
+                        )
+                    )
+                    trim_res = layer.attn.forward_l42_trim(
+                        positions, x_attn_in, sp, l42_trim
+                    )
+                    if trim_res is not False:
+                        if trim_res is None:
+                            # Case 1: pure intermediate chunk -> KV + Indexer K updated,
+                            # skip Layer 42 Q/Attn/MoE, final norm, and DSpark context KV.
+                            out_dummy = torch.zeros(
+                                (num_in_tokens, self.config.hidden_size),
+                                dtype=x_attn_in.dtype,
+                                device=x_attn_in.device,
+                            )
+                            if aux_hidden_states:
+                                aux_hidden_states[0]._l42_trim_skip_dspark = True  # type: ignore[attr-defined]
+                                return out_dummy, aux_hidden_states
+                            return out_dummy
+                        # Case 2: final chunk -> run L42 FFN + head/norm + DSpark on K tail rows.
+                        k_idx = l42_trim.kept_idx
+                        to_gather: list[torch.Tensor] = [
+                            residual,
+                            post_mix,
+                            res_mix,
+                            *aux_hidden_states,
+                        ]
+                        gathered_k = sp_gather_selected_rows(sp, k_idx, *to_gather)
+                        res_k, pm_k, rm_k = gathered_k[0], gathered_k[1], gathered_k[2]
+                        prev_aux_k = list(gathered_k[3:])
+                        with suspend_sp_context():
+                            res_k, pm_k, rm_k, x_ffn_k = mhc_fused_post_pre_tilelang(
+                                trim_res,
+                                res_k,
+                                pm_k,
+                                rm_k,
+                                *layer._mhc_args("ffn"),
+                                n_splits=1,
+                                tile_n=1,
+                                norm_weight=layer.ffn_norm.weight.data,
+                                norm_eps=layer.ffn_norm.variance_epsilon,
+                            )
+                            x_out_k = layer.ffn(x_ffn_k)
+                            recon_k = mhc_post_tilelang(x_out_k, res_k, pm_k, rm_k)
+                            aux_k_out: list[torch.Tensor] = prev_aux_k
+                            if self.end_layer in self.aux_hidden_state_layers:
+                                aux_k_out.append(recon_k.mean(dim=1))
+                            h_k = hc_head_fused_kernel_tilelang(
+                                recon_k,
+                                self.hc_head_fn,
+                                self.hc_head_scale,
+                                self.hc_head_base,
+                                self.rms_norm_eps,
+                                self.hc_eps,
+                            )
+                            if h_k.is_cuda and h_k.dtype == torch.bfloat16:
+                                from vllm import _custom_ops as ops
+
+                                normed_k = torch.empty_like(h_k)
+                                ops.rms_norm(
+                                    normed_k,
+                                    h_k,
+                                    self.norm.weight,
+                                    self.norm.variance_epsilon,
+                                )
+                            else:
+                                normed_k = self.norm(h_k)
+                        out_full = torch.zeros(
+                            (num_in_tokens, self.config.hidden_size),
+                            dtype=normed_k.dtype,
+                            device=normed_k.device,
+                        )
+                        out_full[k_idx] = normed_k
+                        if aux_k_out:
+                            aux_k_out[0]._l42_trim_kept_idx = k_idx  # type: ignore[attr-defined]
+                            return out_full, aux_k_out
+                        return out_full
+                    # Fallback if forward_l42_trim declined preconditions (no KV updated yet).
+                    x_full_attn = layer.attn(positions, x_attn_in, None)
+                    residual, post_mix, res_mix, x_ffn_in = (
+                        mhc_fused_post_pre_tilelang(
+                            x_full_attn,
+                            residual,
+                            post_mix,
+                            res_mix,
+                            *layer._mhc_args("ffn"),
+                            n_splits=1,
+                            tile_n=1,
+                            norm_weight=layer.ffn_norm.weight.data,
+                            norm_eps=layer.ffn_norm.variance_epsilon,
+                        )
+                    )
+                    hidden_states = layer.ffn(x_ffn_in)
+                else:
+                    hidden_states, residual, post_mix, res_mix = layer(
+                        hidden_states, positions, post_mix, res_mix, residual
+                    )
                 if sp is not None and idx + 1 in self.aux_hidden_state_layers:
                     sp.flush_pending_mhc_add_into(hidden_states)
                 if idx + 1 in self.aux_hidden_state_layers:
@@ -847,7 +970,12 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
                 and hca_attn.vha.tp_size == 2
                 and hca_attn.vha.U.shape[1] == 16
             ):
-                from .hca_sm120 import _get_hca_fused_kernel, _hca_fused_vha_ut_kernel
+                from .hca_sm120 import (
+                    _get_hca_bf16_kernel,
+                    _get_hca_fused_kernel,
+                    _hca_bf16_1tok_1sync_kernel,
+                    _hca_fused_vha_ut_kernel,
+                )
 
                 swa_blk = int(hca_attn.swa_cache_layer.block_size)
                 comp_blk = max(1, swa_blk // int(hca_attn.compress_ratio))
@@ -857,6 +985,15 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
                 hca_q_eps = float(hca_attn.eps)
                 hca_blk_pairs = sorted(
                     {(swa_blk, comp_blk), (64, 2), (64, 8), (256, 2), (256, 8)}
+                )
+                extra_calls.append(
+                    prepare.call(
+                        _hca_bf16_1tok_1sync_kernel,
+                        hca_heads,
+                        hca_rank_vha,
+                        hca_sm_scale,
+                        hca_q_eps,
+                    )
                 )
                 for s_blk, c_blk in hca_blk_pairs:
                     extra_calls.append(
@@ -872,6 +1009,12 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
                     )
 
                 def _bind_hca() -> None:
+                    _get_hca_bf16_kernel(
+                        hca_heads,
+                        hca_rank_vha,
+                        hca_sm_scale,
+                        hca_q_eps,
+                    )
                     for s_blk, c_blk in hca_blk_pairs:
                         _get_hca_fused_kernel(
                             hca_heads,

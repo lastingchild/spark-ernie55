@@ -899,10 +899,20 @@ __device__ __forceinline__ void __tl_fused_situ_epilogue(
     const int64_t out_row = row_base + ep_i;
     const float val_l = (float)C_shared[ep_i * 128 + col64];
     const float val_r = (float)C_shared[ep_i * 128 + 64 + col64];
-    const float gate = beta_f * tanhf(val_l * inv_beta_f) / (1.0f + expf(-val_l));
+    float gate;
     float up = val_r;
-    if constexpr (HAS_LINEAR_BETA) {
-      up = linear_beta_f * tanhf(val_r * inv_linear_beta_f);
+    if constexpr (BLOCK_M >= 64) {
+      const float tl_l = __tl_fast_tanh(val_l * inv_beta_f);
+      const float sig_l = __fmaf_rn(0.5f, __tl_fast_tanh(0.5f * val_l), 0.5f);
+      gate = beta_f * tl_l * sig_l;
+      if constexpr (HAS_LINEAR_BETA) {
+        up = linear_beta_f * __tl_fast_tanh(val_r * inv_linear_beta_f);
+      }
+    } else {
+      gate = beta_f * tanhf(val_l * inv_beta_f) / (1.0f + expf(-val_l));
+      if constexpr (HAS_LINEAR_BETA) {
+        up = linear_beta_f * tanhf(val_r * inv_linear_beta_f);
+      }
     }
     const float act = gate * up * Weights[out_row];
     const bfloat16_t x_bf16 = (bfloat16_t)act;

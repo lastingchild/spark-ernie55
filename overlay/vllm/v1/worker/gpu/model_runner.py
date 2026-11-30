@@ -2433,6 +2433,70 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_reqs, num_toks, max_query_len, batch_state.has_prefill
         )
 
+    def _maybe_ernie_l42_trim_context(
+        self, input_batch: InputBatch, dummy_run: bool
+    ):
+        if (
+            dummy_run
+            or input_batch.cudagraph_capture
+            or not self.is_last_pp_rank
+            or self.pcp_manager is not None
+            or not input_batch.has_prefill
+            or not bool(input_batch.is_prefilling_np.all())
+            or input_batch.num_tokens <= 256
+            or input_batch.num_tokens != input_batch.num_tokens_after_padding
+        ):
+            return None
+        inner = getattr(self.model, "model", self.model)
+        if not getattr(inner, "_supports_l42_trim", False):
+            return None
+        if getattr(inner, "_mtp_hidden_buffer", None) is not None:
+            return None
+        if (
+            self.prompt_logprobs_worker is not None
+            and self.prompt_logprobs_worker.uses_prompt_logprobs[
+                input_batch.idx_mapping_np
+            ].any()
+        ):
+            return None
+        from vllm.models.ernie5_5.nvidia.sp_prefill import (
+            _L42_TRIM_ENABLED,
+            ErnieL42TrimPlan,
+            ernie_l42_trim_context,
+        )
+
+        if not _L42_TRIM_ENABLED:
+            return None
+        num_reqs = input_batch.num_reqs
+        qsl = input_batch.query_start_loc_np
+        is_pref = input_batch.is_prefilling_np
+        pref_lens = input_batch.prefill_len_np
+        comp_pref = input_batch.num_computed_prefill_tokens_np
+        tail_w = 128 if self.use_aux_hidden_state_outputs else 1
+        kept_list: list[int] = []
+        for r in range(num_reqs):
+            q_start = int(qsl[r])
+            q_end = int(qsl[r + 1])
+            if not bool(is_pref[r]):
+                kept_list.extend(range(q_start, q_end))
+                continue
+            prompt_len = int(pref_lens[r])
+            computed = int(comp_pref[r])
+            floor_pos = max(0, prompt_len - tail_w)
+            keep_start = q_start + max(0, floor_pos - computed)
+            if keep_start < q_end:
+                kept_list.extend(range(keep_start, q_end))
+        if len(kept_list) > input_batch.num_tokens // 2:
+            return None
+        kept_idx = torch.tensor(kept_list, dtype=torch.int64, device=self.device)
+        plan = ErnieL42TrimPlan(
+            kept_idx=kept_idx,
+            kept_tuple=tuple(kept_list),
+            num_tokens=input_batch.num_tokens,
+            is_intermediate=(len(kept_list) == 0),
+        )
+        return ernie_l42_trim_context(plan)
+
     def _build_moe_prefill_metadata(
         self, input_batch: InputBatch
     ) -> MoEPrefillMetadata | None:
@@ -4663,7 +4727,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 else:
                     # Eager (NONE): call the raw model directly.
-                    model_output = self.model(**model_inputs)
+                    l42_ctx = self._maybe_ernie_l42_trim_context(
+                        input_batch, dummy_run
+                    )
+                    if l42_ctx is not None:
+                        with l42_ctx:
+                            model_output = self.model(**model_inputs)
+                    else:
+                        model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
 

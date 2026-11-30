@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DSpark draft model for ERNIE 5 (NVIDIA): SWA-only mHC stages + Markov head."""
 
+import os
 from collections.abc import Iterable
 
 import torch
@@ -119,8 +120,15 @@ class Ernie5_5DSparkModel(nn.Module):
                 for i in range(self.num_dspark_layers)
             ]
         )
+        l42_trim_enabled = os.environ.get("SPARK_ERNIE_L42_TRIM", "1") != "0"
         for layer in self.layers:
             attn = layer.attn
+            # Request-private DSpark SWA (matches DeepSeek V4.1 bounded replay):
+            # never prefix-cached, replays trailing 128 tokens on prefix hit so
+            # Layer 42 + DSpark context KV can safely skip expired prompt rows.
+            if l42_trim_enabled and hasattr(attn, "swa_cache_layer"):
+                attn.swa_cache_layer.prefix_cache_enabled = False
+                attn.swa_cache_layer.prefill_replay_window = 128
             # Trained with plain RoPE at rope_theta (no YaRN), like SWA layers.
             attn.rotary_emb = attn.indexer_rotary_emb = build_deepseek_v4_rope(
                 config,
@@ -240,6 +248,48 @@ class Ernie5_5DSparkModel(nn.Module):
         )
 
         self._sp_local_context_kv: tuple[torch.Tensor, int, int] | None = None
+        self._l42_trim_skip_ctx: bool = False
+        self._l42_trim_ctx_kv: tuple[torch.Tensor, torch.Tensor] | None = None
+        if getattr(aux_hidden_states[0], "_l42_trim_skip_dspark", False):
+            self._l42_trim_skip_ctx = True
+            return
+        trim_kept_idx = getattr(aux_hidden_states[0], "_l42_trim_kept_idx", None)
+        if trim_kept_idx is not None and len(aux_hidden_states) == 3:
+            k_rows = int(aux_hidden_states[0].shape[0])
+            if k_rows == 0:
+                self._l42_trim_skip_ctx = True
+                return
+            joined_k = torch.cat(aux_hidden_states, dim=-1)
+            proj_k = self.main_proj(joined_k)
+            if proj_k.is_cuda and proj_k.dtype == torch.bfloat16:
+                norm_k = torch.empty_like(proj_k)
+                ops.rms_norm(
+                    norm_k,
+                    proj_k,
+                    self.main_norm.weight,
+                    self.main_norm.variance_epsilon,
+                )
+            else:
+                norm_k = self.main_norm(proj_k)
+            kv_k = self.context_wkv_proj(norm_k).view(
+                k_rows, self.num_dspark_layers, self.config.head_dim
+            )
+            kv_parts_k = []
+            for i, layer in enumerate(self.layers):
+                src_i = kv_k[:, i, :].contiguous()
+                if src_i.is_cuda and src_i.dtype == torch.bfloat16:
+                    dst_i = torch.empty_like(src_i)
+                    ops.rms_norm(
+                        dst_i,
+                        src_i,
+                        layer.attn.kv_norm.weight,
+                        layer.attn.kv_norm.variance_epsilon,
+                    )
+                else:
+                    dst_i = layer.attn.kv_norm(src_i)
+                kv_parts_k.append(dst_i)
+            self._l42_trim_ctx_kv = (torch.stack(kv_parts_k, dim=1), trim_kept_idx)
+            return
         sp_t = getattr(aux_hidden_states[0], "_sp_num_tokens", None)
         if (
             sp_t is not None
@@ -336,6 +386,26 @@ class Ernie5_5DSparkModel(nn.Module):
     ) -> None:
         from vllm import _custom_ops as ops
 
+        if getattr(self, "_l42_trim_skip_ctx", False):
+            self._l42_trim_skip_ctx = False
+            return
+        trim_cached = getattr(self, "_l42_trim_ctx_kv", None)
+        if trim_cached is not None:
+            self._l42_trim_ctx_kv = None
+            kv_normed_k, kept_idx = trim_cached
+            pos_k = context_positions[kept_idx]
+            for i, (layer, kv) in enumerate(
+                zip(self.layers, kv_normed_k.unbind(1), strict=True)
+            ):
+                slot_mapping = (
+                    None if context_slot_mappings is None else context_slot_mappings[i]
+                )
+                if slot_mapping is None:
+                    continue
+                _insert_context_kv(
+                    layer.attn, kv.contiguous(), pos_k, slot_mapping[kept_idx]
+                )
+            return
         sp_cached = getattr(self, "_sp_local_context_kv", None)
         if sp_cached is not None:
             self._sp_local_context_kv = None
