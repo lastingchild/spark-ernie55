@@ -102,6 +102,7 @@ run_apply() {
 
   echo "Done. Current host state:"
   run_check
+  echo "Tip: reboot this node (sudo systemctl reboot) so it starts cleanly in multi-user.target with unfragmented UMA memory."
 }
 
 run_revert() {
