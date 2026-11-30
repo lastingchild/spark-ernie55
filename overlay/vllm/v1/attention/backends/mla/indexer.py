@@ -730,7 +730,12 @@ def get_max_prefill_buffer_size(vllm_config: VllmConfig):
     # For DeepSeek-V3.2, the max_model_len is 163840.
     #   40 * 163840 * 132 = 865075200 bytes = 825 MB
     max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-    mult = min(40, max(2, min(max_num_seqs, 4))) if max_model_len > 65536 else 40
+    if max_model_len >= 1048576:
+        mult = 2
+    elif max_model_len > 65536:
+        mult = min(40, max(2, min(max_num_seqs, 4)))
+    else:
+        mult = 40
     return max_model_len * mult
 
 

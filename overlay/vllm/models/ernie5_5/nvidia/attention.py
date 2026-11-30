@@ -104,7 +104,11 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm.models.ernie5_5.config import Ernie5_5Config
 
-from .flashindexer import FLASHINDEXER_TOPK_HEADS, flashindexer_context
+from .flashindexer import (
+    FLASHINDEXER_MIN_KV_LEN,
+    FLASHINDEXER_TOPK_HEADS,
+    flashindexer_context,
+)
 from .indexer_fused_topk import (
     FusedTopkConfig,
     PrefillChunkSlices,
@@ -4667,7 +4671,11 @@ class Ernie5_5Indexer(nn.Module):
     def setup_fused_topk(self, vllm_config: VllmConfig) -> None:
         """Serve large prefill chunks with HALOps fused MQA logits + top-k."""
         # A FlashIndexer gate hands the logits kernel only the heads it selects.
-        num_heads = self.n_head if self.linear_gate is None else FLASHINDEXER_TOPK_HEADS
+        num_heads = (
+            self.n_head
+            if (self.linear_gate is None or FLASHINDEXER_MIN_KV_LEN > 0)
+            else FLASHINDEXER_TOPK_HEADS
+        )
         config = build_fused_topk_config(
             vllm_config,
             num_heads=num_heads,
@@ -5232,11 +5240,15 @@ class Ernie5_5DSAAttention(nn.Module):
             and can_use_prequant_fp8(self.q_b_proj)
             and can_use_prequant_fp8(self.o_gate)
         ):
-            from .flashindexer import flashindexer_precompute_gates
+            from .flashindexer import (
+                flashindexer_precompute_gates,
+                flashindexer_should_run_step,
+            )
 
             kw_local, _ = self.indexer.wk_weights_proj(hidden_states)
             kw_i32 = kw_local.contiguous().view(torch.int32)
-            if self.indexer.linear_gate is not None:
+            use_fi_gates = flashindexer_should_run_step(self.indexer)
+            if use_fi_gates:
                 gates_local = flashindexer_precompute_gates(
                     hidden_states, self.indexer.linear_gate.weight
                 )
@@ -5347,7 +5359,7 @@ class Ernie5_5DSAAttention(nn.Module):
 
                 kw_i32_w = (self.indexer.head_dim + self.indexer.n_head) // 2
                 precomputed_kw = extra_full[:, :kw_i32_w].contiguous().view(torch.bfloat16)
-                if self.indexer.linear_gate is not None:
+                if use_fi_gates:
                     precomputed_gates = (
                         extra_full[:, kw_i32_w:].contiguous().view(torch.float32)
                     )
@@ -5363,14 +5375,17 @@ class Ernie5_5DSAAttention(nn.Module):
             # BF16 fused_qkv_a_proj (2112 % 128 == 64): run fused_qkv_a_proj +
             # wk_weights_proj + linear_gate on local L rows (halving cuBLAS GEMM!)
             # and overlap 0-SM BF16 RDMA gather with Own-Half q_a_layernorm + q_b_proj!
-            from .flashindexer import flashindexer_precompute_gates
+            from .flashindexer import (
+                flashindexer_precompute_gates,
+                flashindexer_should_run_step,
+            )
             from .sp_prefill import rmsnorm_bf16_and_fp8_quant_deepgemm
 
             qkv_local, _ = self.fused_qkv_a_proj(hidden_states)
             kw_local, _ = self.indexer.wk_weights_proj(hidden_states)
             qkv_w = qkv_local.shape[-1]
             kw_w = kw_local.shape[-1]
-            if self.indexer.linear_gate is not None:
+            if flashindexer_should_run_step(self.indexer):
                 gates_local = flashindexer_precompute_gates(
                     hidden_states, self.indexer.linear_gate.weight
                 )
@@ -6004,7 +6019,10 @@ class Ernie5_5DSAAttention(nn.Module):
             triton_convert_req_index_to_global_index,
         )
 
-        from .flashindexer import flashindexer_precompute_gates
+        from .flashindexer import (
+            flashindexer_precompute_gates,
+            flashindexer_should_run_step,
+        )
         from .sp_prefill import (
             sp_gather_selected_rows,
             suspend_sp_context,
@@ -6104,7 +6122,7 @@ class Ernie5_5DSAAttention(nn.Module):
 
         # Case 2: gather ONLY the K kept tail rows (~128 rows) and run L42 attn.
         gates_loc = None
-        if self.indexer.linear_gate is not None:
+        if flashindexer_should_run_step(self.indexer):
             gates_loc = flashindexer_precompute_gates(
                 hidden_states, self.indexer.linear_gate.weight
             )

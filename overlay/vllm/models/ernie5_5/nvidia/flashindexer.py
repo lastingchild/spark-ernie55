@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import os
 from collections.abc import Container, Iterable, Iterator
 
 import torch
@@ -28,10 +29,49 @@ FLASHINDEXER_PARAM_SUFFIXES = (
 # Checkpoint subfolder holding the gate tensors, outside the main weight index.
 FLASHINDEXER_WEIGHTS_SUBFOLDER = "flashindexer"
 
-# Heads kept per token; 8 is a native DeepGEMM head count, so no head padding.
+# Heads kept per token; 8 is a native SM90/SM100 DeepGEMM head count.
+# On SM120/SM121 (GB10), DeepGEMM `sm120_fp8_mqa_logits` requires num_heads in
+# {16, 32, 64}, so heads 8..15 are zero-padded in-kernel (identical logits).
 FLASHINDEXER_TOPK_HEADS = 8
+# Activate FlashIndexer only for prefill chunks whose KV length reaches this
+# threshold (default 262,144 = 256K tokens): below it, run exact 64-head
+# indexing with zero gate/RDMA overhead and 100% lossless bit-exact outputs.
+FLASHINDEXER_MIN_KV_LEN = int(
+    os.environ.get("SPARK_ERNIE_FLASHINDEXER_MIN_KV_LEN", "262144")
+)
 _BLOCK_M = 32
 _BLOCK_K = 64
+
+
+def _flashindexer_out_heads(topk_heads: int) -> int:
+    cap = current_platform.get_device_capability()
+    if cap is not None and cap.major == 12 and topk_heads < 16:
+        return 16
+    return topk_heads
+
+
+def flashindexer_should_run_step(indexer: nn.Module) -> bool:
+    """True iff FlashIndexer is attached and this step has a prefill chunk >= min_kv_len."""
+    if getattr(indexer, "linear_gate", None) is None:
+        return False
+    min_kv = FLASHINDEXER_MIN_KV_LEN
+    if min_kv <= 0:
+        return True
+    from vllm.forward_context import get_forward_context
+
+    fc = get_forward_context()
+    meta = fc.attn_metadata
+    if isinstance(meta, list) and meta:
+        meta = meta[0]
+    if not isinstance(meta, dict):
+        return False
+    idx_meta = meta.get(indexer.k_cache.prefix)
+    if idx_meta is None or idx_meta.prefill is None:
+        return False
+    for ch in idx_meta.prefill.chunks:
+        if int(ch.max_local_total_seq_lens) >= min_kv:
+            return True
+    return False
 
 
 def attach_flashindexer_gate(indexer: nn.Module) -> None:
@@ -58,9 +98,10 @@ def attach_flashindexer_gate(indexer: nn.Module) -> None:
     # Patched here, not in patches.py, which runs in every vLLM process.
     patch_sparse_attn_indexer_flashindexer()
     logger.info_once(
-        "FlashIndexer prefill head selection: top %d of %d heads.",
+        "FlashIndexer prefill head selection: top %d of %d heads (min_kv_len=%d).",
         FLASHINDEXER_TOPK_HEADS,
         n_head,
+        FLASHINDEXER_MIN_KV_LEN,
     )
 
 
@@ -96,6 +137,7 @@ def _flashindexer_fused_gemm_kernel(
     HIDDEN: tl.constexpr,
     NH: tl.constexpr,
     TOPK: tl.constexpr,
+    OUT_NH: tl.constexpr,
     HDI32: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -145,16 +187,26 @@ def _flashindexer_fused_gemm_kernel(
         cur = tl.where(sel_mask, NEG_INF, cur)
         gate_at = tl.sum(tl.where(sel_mask, gates, 0.0), axis=1)  # [BM]
         w_at = tl.sum(tl.where(sel_mask, w_vec, 0.0), axis=1)  # [BM]
-        tl.store(w_sel_ptr + offs_m * TOPK + i, w_at * gate_at, mask=m_mask)
+        tl.store(w_sel_ptr + offs_m * OUT_NH + i, w_at * gate_at, mask=m_mask)
         # (d) Gather the picked head's Q as one [BM, HDI32] int32 row per pass.
         q_off = offs_m[:, None] * NH * HDI32 + idx[:, None] * HDI32 + d[None, :]
         q_vec = tl.load(q_i32_ptr + q_off, mask=m_mask[:, None], other=0)  # [BM,HDI32]
-        out_off = offs_m[:, None] * TOPK * HDI32 + i * HDI32 + d[None, :]
+        out_off = offs_m[:, None] * OUT_NH * HDI32 + i * HDI32 + d[None, :]
         tl.store(q_sel_i32_ptr + out_off, q_vec, mask=m_mask[:, None])
         if HAS_Q_SF:
             # MXFP4 Q keeps its block scales beside Q, one word per head.
             sf = tl.load(q_sf_ptr + offs_m * NH + idx, mask=m_mask, other=0)
-            tl.store(q_sf_sel_ptr + offs_m * TOPK + i, sf, mask=m_mask)
+            tl.store(q_sf_sel_ptr + offs_m * OUT_NH + i, sf, mask=m_mask)
+    if OUT_NH > TOPK:
+        z_f32 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        z_i32 = tl.zeros((BLOCK_M, HDI32), dtype=tl.int32)
+        z_sf = tl.zeros((BLOCK_M,), dtype=tl.int32)
+        for i in range(TOPK, OUT_NH):
+            tl.store(w_sel_ptr + offs_m * OUT_NH + i, z_f32, mask=m_mask)
+            out_off = offs_m[:, None] * OUT_NH * HDI32 + i * HDI32 + d[None, :]
+            tl.store(q_sel_i32_ptr + out_off, z_i32, mask=m_mask[:, None])
+            if HAS_Q_SF:
+                tl.store(q_sf_sel_ptr + offs_m * OUT_NH + i, z_sf, mask=m_mask)
 
     # PDL: all stores are done, so let the downstream logits kernel launch.
     if USE_GDC:
@@ -179,15 +231,16 @@ def flashindexer_select_heads_fused(
     head_dim_bytes = head_dim * q.element_size()
     assert head_dim_bytes % 4 == 0, head_dim_bytes
     head_dim_i32 = head_dim_bytes // 4
-    q_sel_i32 = q.new_empty((tokens, topk_heads, head_dim_i32), dtype=torch.int32)
-    w_sel = weights.new_empty((tokens, topk_heads))
+    out_heads = _flashindexer_out_heads(topk_heads)
+    q_sel_i32 = q.new_empty((tokens, out_heads, head_dim_i32), dtype=torch.int32)
+    w_sel = weights.new_empty((tokens, out_heads))
     q_i32 = q.contiguous().view(torch.int32)
     if q_sf is None:
         q_sf_sel = None
         q_sf_in, q_sf_out = q_i32, q_sel_i32
     else:
         assert q_sf.shape == (tokens, num_heads), tuple(q_sf.shape)
-        q_sf_sel = q_sf.new_empty((tokens, topk_heads))
+        q_sf_sel = q_sf.new_empty((tokens, out_heads))
         q_sf_in, q_sf_out = q_sf.contiguous(), q_sf_sel
 
     # PDL: the gate GEMM reads neither, so it can run before the predecessor ends.
@@ -207,6 +260,7 @@ def flashindexer_select_heads_fused(
         HIDDEN=hidden.shape[-1],
         NH=num_heads,
         TOPK=topk_heads,
+        OUT_NH=out_heads,
         HDI32=head_dim_i32,
         BLOCK_M=_BLOCK_M,
         BLOCK_K=_BLOCK_K,
@@ -283,6 +337,7 @@ def _flashindexer_precomputed_select_kernel(
     B,
     NH: tl.constexpr,
     TOPK: tl.constexpr,
+    OUT_NH: tl.constexpr,
     HDI32: tl.constexpr,
     BLOCK_M: tl.constexpr,
     HAS_Q_SF: tl.constexpr,
@@ -314,14 +369,24 @@ def _flashindexer_precomputed_select_kernel(
         cur = tl.where(sel_mask, NEG_INF, cur)
         gate_at = tl.sum(tl.where(sel_mask, gates, 0.0), axis=1)
         w_at = tl.sum(tl.where(sel_mask, w_vec, 0.0), axis=1)
-        tl.store(w_sel_ptr + offs_m * TOPK + i, w_at * gate_at, mask=m_mask)
+        tl.store(w_sel_ptr + offs_m * OUT_NH + i, w_at * gate_at, mask=m_mask)
         q_off = offs_m[:, None] * NH * HDI32 + idx[:, None] * HDI32 + d[None, :]
         q_vec = tl.load(q_i32_ptr + q_off, mask=m_mask[:, None], other=0)
-        out_off = offs_m[:, None] * TOPK * HDI32 + i * HDI32 + d[None, :]
+        out_off = offs_m[:, None] * OUT_NH * HDI32 + i * HDI32 + d[None, :]
         tl.store(q_sel_i32_ptr + out_off, q_vec, mask=m_mask[:, None])
         if HAS_Q_SF:
             sf = tl.load(q_sf_ptr + offs_m * NH + idx, mask=m_mask, other=0)
-            tl.store(q_sf_sel_ptr + offs_m * TOPK + i, sf, mask=m_mask)
+            tl.store(q_sf_sel_ptr + offs_m * OUT_NH + i, sf, mask=m_mask)
+    if OUT_NH > TOPK:
+        z_f32 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        z_i32 = tl.zeros((BLOCK_M, HDI32), dtype=tl.int32)
+        z_sf = tl.zeros((BLOCK_M,), dtype=tl.int32)
+        for i in range(TOPK, OUT_NH):
+            tl.store(w_sel_ptr + offs_m * OUT_NH + i, z_f32, mask=m_mask)
+            out_off = offs_m[:, None] * OUT_NH * HDI32 + i * HDI32 + d[None, :]
+            tl.store(q_sel_i32_ptr + out_off, z_i32, mask=m_mask[:, None])
+            if HAS_Q_SF:
+                tl.store(q_sf_sel_ptr + offs_m * OUT_NH + i, z_sf, mask=m_mask)
     if USE_GDC:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -337,14 +402,15 @@ def flashindexer_select_heads_precomputed(
     tokens, num_heads, head_dim = q.shape
     head_dim_bytes = head_dim * q.element_size()
     head_dim_i32 = head_dim_bytes // 4
-    q_sel_i32 = q.new_empty((tokens, topk_heads, head_dim_i32), dtype=torch.int32)
-    w_sel = weights.new_empty((tokens, topk_heads))
+    out_heads = _flashindexer_out_heads(topk_heads)
+    q_sel_i32 = q.new_empty((tokens, out_heads, head_dim_i32), dtype=torch.int32)
+    w_sel = weights.new_empty((tokens, out_heads))
     q_i32 = q.contiguous().view(torch.int32)
     if q_sf is None:
         q_sf_sel = None
         q_sf_in, q_sf_out = q_i32, q_sel_i32
     else:
-        q_sf_sel = q_sf.new_empty((tokens, topk_heads))
+        q_sf_sel = q_sf.new_empty((tokens, out_heads))
         q_sf_in, q_sf_out = q_sf.contiguous(), q_sf_sel
     pdl = current_platform.is_arch_support_pdl()
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if pdl else {"USE_GDC": False}
@@ -360,6 +426,7 @@ def flashindexer_select_heads_precomputed(
         tokens,
         NH=num_heads,
         TOPK=topk_heads,
+        OUT_NH=out_heads,
         HDI32=head_dim_i32,
         BLOCK_M=_BLOCK_M,
         HAS_Q_SF=q_sf is not None,
@@ -447,12 +514,18 @@ def _flashindexer_fp8_fp4_mqa_logits(
         return _orig_mqa_logits(
             q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=clean_logits
         )
+    kv_len = int(kv[0].shape[0])
+    if FLASHINDEXER_MIN_KV_LEN > 0 and kv_len < FLASHINDEXER_MIN_KV_LEN:
+        return _orig_mqa_logits(
+            q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=clean_logits
+        )
     q_values, q_sf = q
     # Proof that the selection ran, not just that the gate was built.
     logger.info_once(
-        "FlashIndexer selecting %d of %d heads for the prefill logits kernel.",
+        "FlashIndexer selecting %d of %d heads for prefill logits (min_kv_len=%d).",
         FLASHINDEXER_TOPK_HEADS,
         q_values.shape[1],
+        FLASHINDEXER_MIN_KV_LEN,
     )
     if inputs.precomputed_gates is not None:
         start, end = _chunk_range(inputs, weights)

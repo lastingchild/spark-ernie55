@@ -105,3 +105,36 @@ All tests ran on frozen TileLang cache (`DEV_UNFREEZE=0`, 0 JIT errors), unlocke
 | `4x4K` (`16,384` tok) | — | **`3.890 s` (`4,212.3 tok/s`)** | — |
 | `bench_ernie` `prefill-4k` / `prefill-8k` | `3,225.7` / `3,634.6 tok/s` | **`3,590.5` / `4,007.8 tok/s`** | **`+11.3%` / `+10.3%`** |
 | `bench_ernie` decode (`code` / `ko T=0` / `en T=0`) | `66.8` / `53.4` / `51.8 tok/s` | **`67.9` / `55.0` / `52.4 tok/s`** | Full decode parity |
+
+## 6. SM120 Threshold-Gated FlashIndexer (`>= 262,144`) & Concurrency Stress (`9234ac711`)
+
+- **Date / Time (KST):** 2026-11-30 12:40 ~ 14:48 KST
+- **Commit:** `vllm-ernie` `7a5943f66` -> `9234ac711` (`overlay/VLLM_REV=9234ac711`)
+
+### 6.1 SM120 Bring-Up & Quality/Speed Evaluation
+- **Root cause of SM120 failure:** Baidu's `FlashIndexer` selects top-8 of 64 heads, while SM120 DeepGEMM `sm120_fp8_mqa_logits` asserts `num_heads in {16, 32, 64}`.
+- **Fix (`flashindexer.py`):** In-kernel `8 -> 16` zero-padding (`OUT_NH=16`, zeroing heads `8..15` inside `_flashindexer_fused_gemm_kernel` and `_flashindexer_precomputed_select_kernel` when `cap.major == 12`). Unit test verified `max_diff=3.05e-05, nan=False`, with `3.32x` faster `mqa_logits` at `128K`.
+- **Unconditional FlashIndexer OFF vs ON evaluation (`16K..128K`):**
+  - Speedup (`sparkDash PrefillBench`): `4K -1.9%`, `8K +0.7%`, `16K -0.1%`, `32K +1.3%`, `64K +2.2%` (`-0.34 s`), `128K +4.1%` (`34.462 -> 33.091 s`, `-1.37 s`).
+  - Quality & long-context tool calls: `quality_gate <= 2K` `10/10 exact`, 4-needle `64K` + `16K/64K/128K` needles + Korean tax QA (`16K/48K`) + single-step tool calls (`16K/32K/64K` with staging decoy) + 5-step `24K` multi-turn tool trajectory all passed cleanly (`KL 0.0004..0.0081`, minor wording/thinking variance).
+- **Threshold-gating decision (`SPARK_ERNIE_FLASHINDEXER_MIN_KV_LEN=262144`):**
+  - Below `262,144` KV tokens: pure-CPU `flashindexer_should_run_step(indexer)` skips `flashindexer_precompute_gates` (all 3 DSA call sites in `attention.py`, zero extra GEMM or RDMA bytes) and `_flashindexer_fp8_fp4_mqa_logits` forwards straight to `_orig_mqa_logits` (100% lossless exact 64-head).
+  - At `>= 262,144` KV tokens: activates top-8 head selection (`8 -> 16` zero-pad on SM120) to save significant time on ultra-long contexts (`~17-18 s` projected at `512K`).
+- **1M buffer cap (`vllm/v1/attention/backends/mla/indexer.py`):** Capped `get_max_prefill_buffer_size` multiplier to `2` when `max_model_len >= 1048576` (matching the `2M`-token buffer of `524K * 4` and saving `264 MiB` of locked workspace when opting into 1M).
+
+### 6.2 `1M @ 0.86` vs `524K @ 0.87` Comparison & Concurrency Suite
+- Tested `MAX_MODEL_LEN=1048576` first: `GPU_MEM_UTIL=0.87` tripped `4 GiB` startup memguard during `warm_tail_shapes` by `71 MiB`; `GPU_MEM_UTIL=0.86` booted cleanly (`16.84 GiB`/GPU, `2,118,852` KV tok = `2.02x` @ 1M, head idle `6.61 GiB` / min `4.41 GiB`).
+- Full concurrency suite measured on `9234ac711`:
+  - **Concurrent prefill (`bench_multiprefill.py`):** `1x4K` `4,030.3`, `1x8K` `4,291.9`, `2x4K` `4,231.3` (`parity A/B exact=True`), `4x2K` `4,140.7`, `2x8K` `4,270.1`, `4x4K` `4,217.8 tok/s`; `4x25K` needles `3,579.0 tok/s` (`4/4 PASS`), `2x100K` needles `3,572.9 tok/s` (`2/2 PASS`).
+  - **Prefill + decode interleave (`bench_mixed_itl.py`):**
+    - `C2+32K`: agg decode `51.0 tok/s`, ITL `p50/p95/max = 63.4 / 587.8 / 636.6 ms`, prefill `3,346.0 tok/s` (`9.79 s`).
+    - `C2+64K`: agg decode `33.6 tok/s`, ITL `p50/p95/max = 64.2 / 653.0 / 773.7 ms`, prefill `3,187.3 tok/s` (`20.56 s`).
+    - `C4+32K`: agg decode `85.0 tok/s`, ITL `p50/p95/max = 89.2 / 605.9 / 645.8 ms`, prefill `3,240.7 tok/s` (`10.11 s`).
+    - `C4+64K`: agg decode `62.0 tok/s`, ITL `p50/p95/max = 91.6 / 663.1 / 702.2 ms`, prefill `3,133.5 tok/s` (`20.91 s`).
+  - **Promoted Default (`MAX_MODEL_LEN=524288`, `GPU_MEM_UTIL=0.87`, `ENABLE_FLASHINDEXER=1`, `FLASHINDEXER_MIN_KV_LEN=262144`):**
+    - KV cache pool: **`18.18 GiB`/GPU · `2,322,800` tokens (`4.43x` @ `524,288`)**.
+    - `quality_gate`: **`10/10 exact`** (`KL=0.00000`, `dPPL=+0.00%`, `n=2,408 tok`).
+    - `verify_c4_m64`: **`OVERALL_M64_C4_PASS=True`** (`0.000000 max_dlp`).
+    - 8-seq mixed chaos (`59K + 30K + 7.5K + 3.7K` needles + short QA + 2 streaming decodes): 0 FlashIndexer activations, decode TTFT `0.16 / 0.98 s`, ITL max `798.6 ms`, head `MemAvailable` min `5.82 GiB` / worker `7.17 GiB`.
+    - `292K` (`292,551` tok `>= 262,144`) + concurrent active decode + mid-flight `2K`: both TP0 & TP1 activated FlashIndexer cleanly, `292K` needle **`103.75 s` (`2,819.7 tok/s`, PASS)**, active decode `ITL p50/p95/max = 56.0 / 681.5 / 696.4 ms`, `2K` needle PASS; UMA `MemAvailable` min **head `4.39 GiB` / worker `5.76 GiB`** (`+1.39 GiB` above `3 GiB` steady memguard).
+- **Note on mid-flight scheduling:** While active decodes interleave smoothly during a `260K-292K` prefill (`ITL max 696.4 ms`), a newly arriving waiting short request injected after a `260K+` prefill has already started waits until the long prefill finishes before admission.

@@ -71,18 +71,25 @@ fi
 for m in ${EXTRA_MOUNTS:-}; do run_args+=(-v "$m"); done
 
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.87}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-524288}"
 MAX_NUM_SCHEDULED_TOKENS="${MAX_NUM_SCHEDULED_TOKENS:-2048}"
+ENABLE_FLASHINDEXER="${ENABLE_FLASHINDEXER:-1}"
+FLASHINDEXER_MIN_KV_LEN="${FLASHINDEXER_MIN_KV_LEN:-262144}"
+env_args+=(-e "SPARK_ERNIE_FLASHINDEXER_MIN_KV_LEN=${FLASHINDEXER_MIN_KV_LEN}")
 serve=(
   /models/ernie --served-model-name ernie --host "$API_HOST" --port "$API_PORT" --trust-remote-code
   --tensor-parallel-size 2 --nnodes 2 --master-addr "$MASTER" --master-port 29501
   --load-format direct
-  --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 524288 --max-num-seqs 8
+  --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len "$MAX_MODEL_LEN" --max-num-seqs 8
   --max-num-batched-tokens 8448 --max-num-scheduled-tokens "$MAX_NUM_SCHEDULED_TOKENS" --gpu-memory-utilization "$GPU_MEM_UTIL"
   --prefill-yield short --prefill-yield-limit-s 10 --async-scheduling --mm-processor-cache-gb 0
   --compilation-config '{"max_cudagraph_capture_size": 64}'
   --kernel-config '{"linear_backend": "tilelang"}'
   --reasoning-parser ernie5 --tool-call-parser ernie5 --enable-auto-tool-choice
 )
+if [ "$ENABLE_FLASHINDEXER" = "1" ]; then
+  serve+=(--hf-overrides '{"enable_flashindexer": true}')
+fi
 if [ -n "${KV_OFFLOAD_DIR:-}" ]; then
   KV_OFFLOAD_NVME_BYTES="${KV_OFFLOAD_NVME_BYTES:-137438953472}"
   KV_OFFLOAD_STAGING_BYTES="${KV_OFFLOAD_STAGING_BYTES:-268435456}"
