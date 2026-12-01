@@ -1,6 +1,6 @@
 # 2026-12-02 Overnight Lossless Decode Tuning (`v0.4.2`, `150bd89cc`)
 
-- **Date:** 2026-12-01 21:40 KST ~ 2026-12-02 02:55 KST
+- **Date:** 2026-12-01 21:40 KST ~ 2026-12-02 08:20 KST (overnight tuning completed `02:55 KST`; serving-proxy-isolated full `sparkDash` re-run `08:00-08:19 KST`)
 - **Baseline:** `spark-ernie55:76fa03d16` (`v0.4.1`, `1M` context, `GPU_MEM_UTIL=0.90`, unlocked clocks: GPU `3,003 MHz`, CPU big cores `3.9 GHz` `performance` governor)
 - **Final Image / Rev:** `spark-ernie55:150bd89cc` (`vllm-ernie` `5d9fd0375` + `150bd89cc`, `sparknet` patches `0004` + `0005`, `DEV_TREE=0 DEV_UNFREEZE=0` after clean reboot of both nodes)
 - **Plan:** [2026-12-01-overnight-decode-tuning-plan.md](../plans/2026-12-01-overnight-decode-tuning-plan.md)
@@ -24,37 +24,39 @@ Executed all tracks of the overnight lossless decode tuning plan under strict bi
 
 ## Final Production Benchmarks (`150bd89cc` vs `v0.4.1` `76fa03d16`)
 
-Measured on clean-rebooted `head` + `worker`, pure production (`DEV_TREE=0 DEV_UNFREEZE=0`, `1M` context, `GPU_MEM_UTIL=0.90`, unlocked clocks GPU `3,003 MHz` / CPU `3.9 GHz` `performance`, thermal-gated `GPU <= 60°C, CPU <= 70°C`).
+Measured on clean-rebooted `head` + `worker`, pure production (`DEV_TREE=0 DEV_UNFREEZE=0`, `1M` context, `GPU_MEM_UTIL=0.90`, unlocked clocks GPU `3,003 MHz` / CPU `3.9 GHz` `performance`, thermal-gated `GPU <= 60°C, CPU <= 70°C`) with external serving-proxy traffic isolated during the `08:00-08:19 KST` `tools/bench_sparkdash_protocol.py --mode all` run.
 
 ### `sparkDash DecodeBench` (`maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, `n=3` median)
 
-| Prompt Type | Concurrency | `v0.4.1` agg | `150bd89cc` agg | Delta agg | `v0.4.1` ITL p50 | `150bd89cc` ITL p50 / p95 | Delta ITL p50 |
+| Prompt Type | Concurrency | `v0.4.1` agg | `150bd89cc` agg (per-stream) | Delta agg | `v0.4.1` ITL p50 | `150bd89cc` ITL p50 / p95 | Delta ITL p50 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `structured` | `C=1` | `142.0` | **`143.1 tok/s`** | `+0.8%` | `55.5 ms` | **`55.3 / 60.8 ms`** | **`-0.2 ms`** |
-| `structured` | `C=2` | `243.2` | **`243.9 tok/s`** | `+0.3%` | — | **`64.7 / 69.2 ms`** | — |
-| `structured` | `C=4` | `372.8` | **`380.8 tok/s`** | **`+2.1%`** | — | **`80.8 / 88.8 ms`** | — |
-| `structured` | `C=8` | `597.7` | **`618.8 tok/s`** | **`+3.5%`** | `104.6 ms` | **`102.4 / 110.2 ms`** | **`-2.2 ms`** |
-| `code` | `C=1` | `89.5` | **`94.9 tok/s`** | **`+6.0%`** | `60.4 ms` | **`59.9 / 67.6 ms`** | **`-0.5 ms`** |
-| `code` | `C=2` | `127.8` | **`132.0 tok/s`** | **`+3.3%`** | — | **`74.5 / 86.9 ms`** | — |
-| `code` | `C=4` | `180.0` | **`185.4 tok/s`** | **`+3.0%`** | — | **`103.1 / 122.2 ms`** | — |
-| `code` | `C=8` | `271.1` | `268.5 tok/s` | `-1.0%` | `142.2 ms` | **`142.1 / 162.5 ms`** | **`-0.1 ms`** |
-| `prose` | `C=1` | `45.4` | `44.4 tok/s` | `-2.2%` | `48.3 ms` | **`47.3 / 59.4 ms`** | **`-1.0 ms`** |
-| `prose` | `C=2` | `70.3` | **`71.3 tok/s`** | **`+1.4%`** | — | **`54.9 / 62.2 ms`** | — |
-| `prose` | `C=4` | `114.0` | `110.7 tok/s` | `-2.9%` | — | **`69.5 / 78.3 ms`** | — |
-| `prose` | `C=8` | `169.1` | **`172.3 tok/s`** | **`+1.9%`** | `89.7 ms` | **`88.7 / 98.8 ms`** | **`-1.0 ms`** |
+| `structured` | `C=1` | `142.0` | **`142.2 tok/s`** (`142.2`) | `+0.1%` | `55.5 ms` | **`55.1 / 62.0 ms`** | **`-0.4 ms`** |
+| `structured` | `C=2` | `243.2` | `232.1 tok/s` (`118.8`) | `-4.6%` | `65.1 ms` | **`64.4 / 73.5 ms`** | **`-0.7 ms`** |
+| `structured` | `C=4` | `372.8` | **`378.5 tok/s`** (`96.2`) | **`+1.5%`** | `82.2 ms` | **`80.7 / 91.6 ms`** | **`-1.5 ms`** |
+| `structured` | `C=8` | `597.7` | **`609.5 tok/s`** (`76.1`) | **`+2.0%`** | `104.6 ms` | **`102.7 / 115.9 ms`** | **`-1.9 ms`** |
+| `code` | `C=1` | `89.5` | **`91.5 tok/s`** (`91.5`) | **`+2.2%`** | `60.4 ms` | **`59.5 / 71.4 ms`** | **`-0.9 ms`** |
+| `code` | `C=2` | `127.8` | **`131.5 tok/s`** (`68.5`) | **`+2.9%`** | `73.8 ms` | `74.7 / 87.9 ms` | `+0.9 ms` |
+| `code` | `C=4` | `180.0` | **`184.7 tok/s`** (`51.5`) | **`+2.6%`** | `104.5 ms` | **`100.8 / 117.2 ms`** | **`-3.7 ms`** |
+| `code` | `C=8` | `271.1` | `267.9 tok/s` (`36.8`) | `-1.2%` | `142.2 ms` | `142.6 / 165.8 ms` | `+0.4 ms` |
+| `prose` | `C=1` | `45.4` | **`45.5 tok/s`** (`45.6`) | `+0.2%` | `48.3 ms` | **`48.0 / 54.8 ms`** | **`-0.3 ms`** |
+| `prose` | `C=2` | `70.3` | `70.1 tok/s` (`37.7`) | `-0.3%` | `55.5 ms` | **`54.9 / 62.3 ms`** | **`-0.6 ms`** |
+| `prose` | `C=4` | `114.0` | `112.1 tok/s` (`30.3`) | `-1.7%` | `69.7 ms` | **`69.0 / 83.6 ms`** | **`-0.7 ms`** |
+| `prose` | `C=8` | `169.1` | **`169.2 tok/s`** (`24.0`) | `+0.1%` | `89.7 ms` | **`88.7 / 100.8 ms`** | **`-1.0 ms`** |
 
+- `ITL p50` improved in **10 of 12** cells (`structured` faster at every concurrency `-0.4..-1.9 ms`, `prose` faster at every concurrency `-0.3..-1.0 ms`, `code C=4 -3.7 ms`). On the short `structured C=2` workload (`400` tokens/stream, `~3.5 s` e2e), a `135 ms` `TTFT p50->p95` arrival stagger (`184.5 -> 319.6 ms`) accounted for the `-4.6%` aggregate variance despite `ITL p50` improving (`65.1 -> 64.4 ms`).
+- Earlier post-reboot run (`02:27-02:46 KST`, cold Bank-1 IRLS): `structured` `143.1 / 243.9 / 380.8 / 618.8 tok/s` (`C=8 ITL 102.4 ms`), `code` `94.9 / 132.0 / 185.4 / 268.5 tok/s`, `prose` `44.4 / 71.3 / 110.7 / 172.3 tok/s`.
 - Immediate post-`DecodeBench` deterministic `T=0` (`max_tokens=256`, verifying 2-bank IRLS non-contamination): `C=1 49.3 tok/s (50.6 ms)`, `C=2 76.0 tok/s (7.41 s)`, `C=4 126.6 tok/s (9.08 s, 85.1 ms)`, **`C=8 177.1 tok/s (12.69 s, 119.4 ms)`**.
 
 ### `sparkDash PrefillBench` (`4K..128K`, raw / calibrated `tok/s`)
 
-| Context | Prompt Tokens | `v0.4.1` raw | `150bd89cc` raw | `150bd89cc` cal | `150bd89cc` TTFT p50 | Delta raw |
+| Context | Prompt Tokens | `v0.4.1` raw | `150bd89cc` raw | `150bd89cc` cal | `150bd89cc` TTFT p50 (p95) | Delta raw |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `4K` | `3,956` | `3,651.2` | `3,644.6` | `4,260.4` | `1.085 s` | `-0.18%` |
-| `8K` | `7,889` | `3,835.1` | `3,811.4` | `4,124.0` | `2.070 s` | `-0.62%` |
-| `16K` | `15,732` | `3,921.6` | `3,830.4` | `3,982.5` | `4.107 s` | `-2.33%` (1-rep thermal jitter pre-cooldown) |
-| `32K` | `31,441` | `3,943.9` | **`3,956.2`** | `4,035.9` | `7.947 s` | **`+0.31%`** |
-| `64K` | `62,836` | `3,840.4` | **`3,848.1`** | `3,885.5` | `16.329 s` | **`+0.20%`** |
-| `128K` | `125,649` | `3,586.3` | `3,577.7` | `3,593.7` | `35.120 s` | `-0.24%` |
+| `4K` | `3,956` | `3,651.2` | **`3,663.7`** | `4,165.8` | **`1.080 s`** (`1.084 s`) | **`+0.34%`** |
+| `8K` | `7,889` | `3,835.1` | **`3,861.7`** | `4,124.4` | **`2.043 s`** (`2.073 s`) | **`+0.69%`** |
+| `16K` | `15,732` | `3,921.6` | **`3,931.8`** | `4,064.0` | **`4.001 s`** (`4.005 s`) | **`+0.26%`** |
+| `32K` | `31,441` | `3,943.9` | **`3,972.5`** | `4,038.9` | **`7.915 s`** (`7.935 s`) | **`+0.73%`** |
+| `64K` | `62,836` | `3,840.4` | **`3,861.5`** | `3,892.7` | **`16.272 s`** (`16.277 s`) | **`+0.55%`** |
+| `128K` | `125,649` | `3,586.3` | **`3,591.0`** | `3,604.4` | **`34.990 s`** (`35.007 s`) | **`+0.13%`** |
 
 ### CopyDrafter & Mixed Prefill+Decode ITL Regression Checks (`150bd89cc`, `1M`)
 
@@ -122,4 +124,4 @@ Measured on clean-rebooted `head` + `worker`, pure production (`DEV_TREE=0 DEV_U
 - **`quality_gate` (`256` tok vs `v0.4.1`)**: `exact=10/10`, `mean_ppl=1.2860` (`dPPL=+0.00%`), `KL(p50/p95/max)=0.00000/0.00000/0.00000` (`n=2408 tok`, `loops=0/10`).
 - **`verify_c4_m64`**: `0.000000 max_dlp` across Check 1 (`M<=64`), Check 2 (`C=1..4`), Check 3 (concurrent `C=4`), Check 4 (`seq>128`), `OVERALL_M64_C4_PASS=True`.
 - **Post-startup `jit_monitor` warnings**: `0` on both `head` and `worker`.
-- **UMA `MemAvailable`**: clean-boot `head` `5.83 GiB` / `worker` `7.33 GiB`; 20-min full `DecodeBench + 128K PrefillBench` stress min `head` **`4.15 GiB`** / `worker` **`5.56 GiB`**; post-suite idle `head` **`6.12 GiB`** / `worker` **`7.54 GiB`** (`memguard=active`).
+- **UMA `MemAvailable`**: clean-boot `head` `5.83 GiB` / `worker` `7.33 GiB`; 20-min full `DecodeBench + 128K PrefillBench` stress min `head` **`4.00-4.15 GiB`** / `worker` **`5.52-5.56 GiB`**; post-suite idle `head` **`6.01-6.12 GiB`** / `worker` **`7.48-7.54 GiB`** (`memguard=active`).

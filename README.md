@@ -18,7 +18,7 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
   - SM120 threshold-gated FlashIndexer (`flashindexer.py`, `ENABLE_FLASHINDEXER=1`, `SPARK_ERNIE_FLASHINDEXER_MIN_KV_LEN=262144`): in-kernel `8 -> 16` head zero-padding satisfies SM120 DeepGEMM `sm120_fp8_mqa_logits` (`num_heads in {16,32,64}`) for ultra-long prefill (`>= 262,144` KV tokens, `3.32x` faster `mqa_logits`), while keeping `0..262,143` tokens 100% lossless 64-head exact with zero gate GEMM or RDMA overhead
   - `~7.5 GiB`/node GB10 UMA memory reclamation (`7d591647e`): compact FULL CUDA decode graphs (`86 -> 32`, `SPARK_ERNIE_COMPACT_DECODE_GRAPHS=1`), shared PyNCCL comms + direct-RoCE NCCL buffer sizing (`-2.74 GiB` `/dev/zero`), DSpark `lane 1` workspace cap (`692.6 -> 43.7 MB`), decode-sized DSA/SWA/C128A/indexer buffers (`-1.56 GiB` @ 1M), `40 MiB`/slot 0-SM async RoCE channel (`<= 8448` tokens, `80 MiB` above), transient SP prefill scratch buffers, and `64 MiB` FlashInfer workspace, enabling default **`1M (1,048,576)` context** with **`3.445M` KV tokens (`3.29x` @ 1M / `6.57x` @ 524K)**
   - FlashInfer SM120 sparse MLA `num_splits_eff` launch + GB10 6-split wave pinning (`76fa03d16`): patches `sparse_mla_sm120_decode_{dsv4,dsv3_2}` to launch only `num_splits_eff` active split CTAs (eliminating `~568K` dead 89 KiB-SMEM early-exit blocks/step at `1M` `C=8`), pins online-softmax `global_sum` FMA contraction order for bit-exact parity with stock CUDA 13.0 cubins, scales code-pinned `cpb` via `min(num_splits, max(13, ceil(num_splits/6)))` (`13` @ 524K, `22` @ 1M -> `num_splits_eff=6`), and skips redundant cold-boot FlashInfer sparse MLA autotuning
-  - Lossless decode verification & RoCE suite (`150bd89cc`): Sun et al. Block Verification (`rejection_sample_method=block`), `inplace_logits` (`copy_logits` elision), TP row-sharded control verification (`SPARK_ERNIE_SHARD_CTRL_VERIFY=1`: `all_to_all_rows` + fused zero-spill TileLang `concat_shards_{plain,multimax}` / `resample_row_shard` / `insert_row_shard_resampled`, halving 201K-vocab FP32 RoCE bytes), DSpark L0 `mhc_pre_broadcast` hoisting, 2-bank regime-separated IRLS (`T==0` / `T>0`), and `sparknet` 12 KiB single-lane inline 8B tail-tag (`REG=40, SPILL=0 B`, `-0.90..-1.25 us`/op), lifting `structured C=8` to **`618.8 tok/s`** (`ITL 102.4 ms`), `code C=1` to **`94.9 tok/s`** (`+6.0%`), and `prose C=8` to **`172.3 tok/s`** (`ITL 88.7 ms`)
+  - Lossless decode verification & RoCE suite (`150bd89cc`): Sun et al. Block Verification (`rejection_sample_method=block`), `inplace_logits` (`copy_logits` elision), TP row-sharded control verification (`SPARK_ERNIE_SHARD_CTRL_VERIFY=1`: `all_to_all_rows` + fused zero-spill TileLang `concat_shards_{plain,multimax}` / `resample_row_shard` / `insert_row_shard_resampled`, halving 201K-vocab FP32 RoCE bytes), DSpark L0 `mhc_pre_broadcast` hoisting, 2-bank regime-separated IRLS (`T==0` / `T>0`), and `sparknet` 12 KiB single-lane inline 8B tail-tag (`REG=40, SPILL=0 B`, `-0.90..-1.25 us`/op), lifting `structured C=8` to **`609.5 tok/s`** (`ITL 102.7 ms`), `code C=4` to **`184.7 tok/s`** (`ITL 100.8 ms`, `-3.7 ms`), and improving every `PrefillBench` length `4K..128K` (`128K 34.990 s`)
   - Single-batch overlap & SP Own-Half/Peer-Half 0-SM DBO + mixed-step prefill/decode isolation & interleave (`2048` chunk, `stall=0.5 s`, `steps=3`) + `--prefill-yield short` mid-flight preemption (`18.7x` TTFT)
   - Prefill 1-CTA VHA + MoE 3-way inplace + DSA SP DBO + Decode MXFP8 cast fusion + certified unimodal multimax greedy verify + batch-invariant `M <= 64` verify (`T1`–`T6`) + opt-in `STRICT=1` `M=9..2048` full prefill invariance
   - CopyDrafter (`max_drafts=24`, `min_match=16`, `64K` dense + `64`-stride sparse middle scan) + SM120 adaptive verification (concurrency-tiered `tau` + temperature bonus, 2-bank ERNIE 7-step IRLS warm prior) + `TileLangConfidenceHead` + hybrid KV byte packing
@@ -32,28 +32,28 @@ The **sparkDash** full-suite numbers below were measured on `150bd89cc` (`2026-1
 
 | Context | Prompt Tokens | Median TTFT | Prefill Throughput (Raw / Calibrated) | `524K` Reference | Repeats |
 | --- | ---: | ---: | ---: | ---: | :---: |
-| **4K** | `3,956` | `1.085 s` | **`3,644.6`** / `4,260.4 tok/s` | `3,708.2` / `4,449.9 tok/s` | 3 |
-| **8K** | `7,889` | `2.070 s` | **`3,811.4`** / `4,124.0 tok/s` | `3,976.1` / `4,367.5 tok/s` | 3 |
-| **16K** | `15,732` | `4.107 s` | **`3,830.4`** / `3,982.5 tok/s` | `4,041.0` / `4,234.4 tok/s` | 3 |
-| **32K** | `31,441` | `7.947 s` | **`3,956.2`** / `4,035.9 tok/s` | `4,030.6` / `4,124.6 tok/s` | 3 |
-| **64K** | `62,836` | `16.329 s` | **`3,848.1`** / `3,885.5 tok/s` | `3,915.7` / `3,959.6 tok/s` | 2 |
-| **128K** | `125,649` | `35.120 s` | **`3,577.7`** / `3,593.7 tok/s` | `3,633.8` / `3,652.6 tok/s` | 2 |
+| **4K** | `3,956` | `1.080 s` | **`3,663.7`** / `4,165.8 tok/s` | `3,708.2` / `4,449.9 tok/s` | 3 |
+| **8K** | `7,889` | `2.043 s` | **`3,861.7`** / `4,124.4 tok/s` | `3,976.1` / `4,367.5 tok/s` | 3 |
+| **16K** | `15,732` | `4.001 s` | **`3,931.8`** / `4,064.0 tok/s` | `4,041.0` / `4,234.4 tok/s` | 3 |
+| **32K** | `31,441` | `7.915 s` | **`3,972.5`** / `4,038.9 tok/s` | `4,030.6` / `4,124.6 tok/s` | 3 |
+| **64K** | `62,836` | `16.272 s` | **`3,861.5`** / `3,892.7 tok/s` | `3,915.7` / `3,959.6 tok/s` | 2 |
+| **128K** | `125,649` | `34.990 s` | **`3,591.0`** / `3,604.4 tok/s` | `3,633.8` / `3,652.6 tok/s` | 2 |
 
 ### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, `n=3` median, DSpark `k=7`, `150bd89cc`, `1M` context)
 
 | Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT (`p50`/`p95`) · ITL (`p50`/`p95`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **`structured`** (`count 1->200`) | **`143.1 tok/s`** | `122.0` / **`243.9 tok/s`** | `96.0` / **`380.8 tok/s`** | `77.0` / **`618.8 tok/s`** (`8/8`) | `170.9 / 176.0 ms` · `55.3 / 60.8 ms` |
-| **`code`** | **`94.9 tok/s`** | `66.8` / **`132.0 tok/s`** | `50.7` / **`185.4 tok/s`** | `36.2` / **`268.5 tok/s`** (`8/8`) | `182.3 / 182.9 ms` · `59.9 / 67.6 ms` |
-| **`prose`** | **`44.4 tok/s`** | `38.1` / **`71.3 tok/s`** | `31.1` / **`110.7 tok/s`** | `23.8` / **`172.3 tok/s`** (`8/8`) | `180.2 / 180.8 ms` · `47.3 / 59.4 ms` |
+| **`structured`** (`count 1->200`) | **`142.2 tok/s`** | `118.8` / **`232.1 tok/s`** | `96.2` / **`378.5 tok/s`** | `76.1` / **`609.5 tok/s`** (`8/8`) | `149.2 / 169.6 ms` · `55.1 / 62.0 ms` |
+| **`code`** | **`91.5 tok/s`** | `68.5` / **`131.5 tok/s`** | `51.5` / **`184.7 tok/s`** | `36.8` / **`267.9 tok/s`** (`8/8`) | `187.3 / 188.6 ms` · `59.5 / 71.4 ms` |
+| **`prose`** | **`45.5 tok/s`** | `37.7` / **`70.1 tok/s`** | `30.3` / **`112.1 tok/s`** | `24.0` / **`169.2 tok/s`** (`8/8`) | `180.5 / 186.6 ms` · `48.0 / 54.8 ms` |
 
-> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). At `C=8`, ITL `p50`/`p95` is `88.7-142.1 ms` / `98.8-162.5 ms` (`structured C=8`: `102.4 ms`, `-2.2 ms` vs `v0.4.1`; `prose C=8`: `88.7 ms`, `-1.0 ms` vs `v0.4.1`). Full `v0.4.2` analysis and per-track ablations are recorded in [docs/sessions/2026-12-02-overnight-decode-tuning.md](docs/sessions/2026-12-02-overnight-decode-tuning.md).*
+> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). Measured with serving proxy traffic isolated. At `C=8`, ITL `p50`/`p95` is `88.7-142.6 ms` / `100.8-165.8 ms` (`structured C=8`: `102.7 ms`, `-1.9 ms` vs `v0.4.1`; `prose C=8`: `88.7 ms`, `-1.0 ms` vs `v0.4.1`; `code C=4`: `100.8 ms`, `-3.7 ms` vs `v0.4.1`). Full `v0.4.2` analysis and per-track ablations are recorded in [docs/sessions/2026-12-02-overnight-decode-tuning.md](docs/sessions/2026-12-02-overnight-decode-tuning.md).*
 
 ### Memory & Integrity Verification
 
 | Metric | Result |
 | --- | --- |
-| KV Cache Pool (`1M` default, `150bd89cc`) | **`3,445,094` tokens** (`3.29x` @ `1,048,576` / `6.57x` @ `524,288`; clean-reboot `head` boot `5.83 GiB`, `DecodeBench + 128K` stress min `4.15 GiB`, idle `6.12 GiB`; `worker` boot `7.33 GiB`, stress min `5.56 GiB`, idle `7.54 GiB`, `memguard=active`) |
+| KV Cache Pool (`1M` default, `150bd89cc`) | **`3,445,094` tokens** (`3.29x` @ `1,048,576` / `6.57x` @ `524,288`; clean-reboot `head` boot `5.83 GiB`, `DecodeBench + 128K` stress min `4.00-4.15 GiB`, idle `6.01-6.12 GiB`; `worker` boot `7.33 GiB`, stress min `5.52-5.56 GiB`, idle `7.48-7.54 GiB`, `memguard=active`) |
 | Batch Invariance (`M <= 64`) | `verify_c4_m64` (`T1`-`T6`, `150bd89cc` @ `1M`): `0.000000` `max_dlp` across `C=1..4` and `seq > 128` (`100% exact`) |
 | `quality_gate` (`256` tok, `150bd89cc` @ `1M` vs `v0.4.1` `1M`) | `exact=10/10`, `mean_ppl=1.2860` (`dPPL=+0.00%`), `KL(p50/p95/max)=0.00000/0.00000/0.00000` (`n=2408 tok`, `loops=0/10`, `0 B` spills across new/modified TileLang kernels, `0` post-startup JIT warnings) |
 | Threshold-Gated FlashIndexer & Mid-Flight Short Yield (`7d591647e`, `1M`) | `< 262,144` (`<= 260,052` tok): `0` activations, 100% lossless (`10/10 exact`); `>= 262,144` (`303,801` tok): both TP ranks activate cleanly (`2,928.5 tok/s`, `PASS`). Mid-flight short requests injected during a running `303K` prefill preempt cleanly (chat `6.76 s`, 1.5K needle `3.36 s`, `PASS`) |
