@@ -248,6 +248,7 @@ class Sampler:
             input_ids,
             expanded_local_pos,
             return_logprobs=logprobs_dims is not None,
+            inplace_logits=logprobs_dims is None and self.sink is None,
         )
 
         if self.trace_replay_state is not None:
@@ -348,6 +349,8 @@ class Sampler:
         skip_temperature: bool = False,
         dead_row_cut: torch.Tensor | None = None,
         cu_num_logits: torch.Tensor | None = None,
+        inplace_logits: bool = False,
+        premasked: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if skip_temperature:
             if not self.any_non_temperature_logits_processing(idx_mapping_np):
@@ -358,7 +361,10 @@ class Sampler:
         live_idx_mapping: torch.Tensor | None = None
         row_top_k: torch.Tensor | None = None
         row_top_p: torch.Tensor | None = None
-        if dead_row_cut is not None and cu_num_logits is not None:
+        if premasked is not None:
+            expanded_idx_mapping, row_top_k, row_top_p = premasked
+            live_idx_mapping = expanded_idx_mapping
+        elif dead_row_cut is not None and cu_num_logits is not None:
             from vllm.v1.worker.gpu import tilelang_inputs
 
             expanded_idx_mapping, row_top_k, row_top_p = (
@@ -373,8 +379,14 @@ class Sampler:
             )
             live_idx_mapping = expanded_idx_mapping
 
-        # Copy logits to a new FP32 tensor (skipping dead rows when masked).
-        logits = tilelang_sampling.copy_logits(logits, live_idx_mapping)
+        # Own an FP32 logits buffer; skip the copy when the caller hands over an
+        # exclusive contiguous FP32 tensor whose raw values are no longer needed.
+        if not (
+            inplace_logits
+            and logits.dtype == torch.float32
+            and logits.is_contiguous()
+        ):
+            logits = tilelang_sampling.copy_logits(logits, live_idx_mapping)
 
         # Apply logit bias (e.g., allowed_token_ids, min_tokens) in place.
         self.logit_bias_state.apply_logit_bias(
@@ -451,6 +463,7 @@ class Sampler:
         input_ids: torch.Tensor,
         expanded_local_pos: torch.Tensor,
         return_logprobs: bool = False,
+        inplace_logits: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         in_kernel_temperature = (
             type(self) is Sampler
@@ -471,6 +484,7 @@ class Sampler:
             expanded_local_pos,
             skip_top_k_top_p=True,
             skip_temperature=in_kernel_temperature,
+            inplace_logits=inplace_logits,
         )
         top_k, top_p = self.sampling_states.get_top_k_top_p(
             expanded_idx_mapping, idx_mapping_np

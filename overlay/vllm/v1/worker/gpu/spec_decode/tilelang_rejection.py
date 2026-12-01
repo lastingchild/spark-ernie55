@@ -292,6 +292,25 @@ __device__ __forceinline__ float vllm_block_threshold(float log_p, float log_m) 
 
 // u <= h, ordered: a NaN threshold accepts nothing.
 __device__ __forceinline__ int vllm_at_most(float u, float h) { return u <= h; }
+
+// Exact IEEE-754 no-FMA multimax matching Ernie5_5ParallelLMHead._multimax_kernel.
+__device__ __forceinline__ float vllm_eval_multimax_rt(
+    float x, float r0, float r1, float r2, float r3,
+    float t0, float t1, float t2, float t3) {
+  const float a_in = __fsub_rn(r0, x);
+  const float b_in = __fsub_rn(x, r1);
+  const float c_in = __fsub_rn(r2, x);
+  const float d_in = __fsub_rn(x, r3);
+  const float a = (a_in <= 0.0f) ? 0.0f : a_in;
+  const float b = (b_in <= 0.0f) ? 0.0f : b_in;
+  const float c = (c_in <= 0.0f) ? 0.0f : c_in;
+  const float d = (d_in <= 0.0f) ? 0.0f : d_in;
+  float y = __fadd_rn(x, __fmul_rn(t0, a));
+  y = __fadd_rn(y, __fmul_rn(t1, b));
+  y = __fadd_rn(y, __fmul_rn(t2, __fmul_rn(c, c)));
+  y = __fadd_rn(y, __fmul_rn(t3, __fmul_rn(d, d)));
+  return y;
+}
 """
 )
 
@@ -2495,5 +2514,557 @@ def register_shard_block_verification(
     declare(
         lambda: shard_rejection_calls(
             logits_dtypes, shard_vocab_size, tp_size, widths, cuts
+        )
+    )
+
+
+# --- Row-sharded control-path verification and resampling ---------------------
+
+
+@tilelang.jit(pass_configs=_PASS)
+def concat_shards_fp32_kernel(world: int, has_multimax: bool = False):
+    """Concatenate exchanged FP32 vocab shards ``(world, max_rows, shard_vocab)``
+    into ``(my_rows, world * shard_vocab)`` in one pass, optionally fusing
+    bit-exact ``multimax``."""
+    max_rows, my_rows, shard_vocab = T.dynamic("max_rows, my_rows, shard_vocab")
+    total_vocab = world * shard_vocab
+
+    if has_multimax:
+
+        @T.prim_func
+        def concat_shards_multimax(
+            exchanged: T.Tensor((world, max_rows, shard_vocab), T.float32),
+            out: T.Tensor((my_rows, total_vocab), T.float32),
+            mm_ranges: T.Tensor((4,), T.float32),
+            mm_ts: T.Tensor((4,), T.float32),
+        ):
+            with T.Kernel(
+                T.ceildiv(shard_vocab, 1024), my_rows * world, threads=256
+            ) as (blk, by):
+                T.import_source(_HEADER)
+                T.assume(shard_vocab % 4 == 0)
+                tx = T.get_thread_binding()
+                row = by // world
+                rank_id = by % world
+                col = blk * 1024 + tx * 4
+                r0 = T.alloc_var(T.float32, init=mm_ranges[0])
+                r1 = T.alloc_var(T.float32, init=mm_ranges[1])
+                r2 = T.alloc_var(T.float32, init=mm_ranges[2])
+                r3 = T.alloc_var(T.float32, init=mm_ranges[3])
+                t0 = T.alloc_var(T.float32, init=mm_ts[0])
+                t1 = T.alloc_var(T.float32, init=mm_ts[1])
+                t2 = T.alloc_var(T.float32, init=mm_ts[2])
+                t3 = T.alloc_var(T.float32, init=mm_ts[3])
+                vals = T.alloc_local((4,), T.float32)
+                if col + 4 <= shard_vocab:
+                    for j in T.vectorized(4):
+                        vals[j] = exchanged[rank_id, row, col + j]
+                    for j in T.unroll(4):
+                        vals[j] = T.call_extern(
+                            "float32",
+                            "vllm_eval_multimax_rt",
+                            vals[j],
+                            r0,
+                            r1,
+                            r2,
+                            r3,
+                            t0,
+                            t1,
+                            t2,
+                            t3,
+                        )
+                    for j in T.vectorized(4):
+                        out[row, rank_id * shard_vocab + col + j] = vals[j]
+
+        return concat_shards_multimax
+
+    @T.prim_func
+    def concat_shards_plain(
+        exchanged: T.Tensor((world, max_rows, shard_vocab), T.float32),
+        out: T.Tensor((my_rows, total_vocab), T.float32),
+    ):
+        with T.Kernel(
+            T.ceildiv(shard_vocab, 1024), my_rows * world, threads=256
+        ) as (blk, by):
+            T.assume(shard_vocab % 4 == 0)
+            tx = T.get_thread_binding()
+            row = by // world
+            rank_id = by % world
+            col = blk * 1024 + tx * 4
+            vals = T.alloc_local((4,), T.float32)
+            if col + 4 <= shard_vocab:
+                for j in T.vectorized(4):
+                    vals[j] = exchanged[rank_id, row, col + j]
+                for j in T.vectorized(4):
+                    out[row, rank_id * shard_vocab + col + j] = vals[j]
+
+    return concat_shards_plain
+
+
+def concat_shards_fp32(
+    exchanged: torch.Tensor,
+    my_rows: int,
+    mm_ranges: torch.Tensor | None = None,
+    mm_ts: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Concatenate ``exchanged[world, max_rows, shard_vocab]`` into
+    ``out[my_rows, world * shard_vocab]`` (FP32), optionally applying multimax."""
+    world, _, shard_vocab = exchanged.shape
+    out = exchanged.new_empty(my_rows, world * shard_vocab)
+    if my_rows == 0 or shard_vocab == 0:
+        return out
+    has_mm = mm_ranges is not None and mm_ts is not None
+    kernel = _kernel(concat_shards_fp32_kernel, int(world), has_mm)
+    if has_mm:
+        kernel(exchanged, out, mm_ranges, mm_ts)
+    else:
+        kernel(exchanged, out)
+    return out
+
+
+@tilelang.jit(pass_configs=_PASS)
+def resample_row_shard_kernel(
+    logits_dtype: str,
+    idx_dtype: str,
+    drafts_dtype: str,
+    pos_dtype: str,
+    run: int,
+    cut: bool = False,
+):
+    """Row-sharded ``resample_kernel``: computes block winners only for requests
+    whose rejected/bonus row falls inside ``[row_start, row_end)``."""
+    reqs, my_logits_rows, vocab, blocks = T.dynamic(
+        "reqs, my_logits_rows, vocab, blocks"
+    )
+    idx_len, drafts_len, temp_len, seed_len, pos_len, cut_len = T.dynamic(
+        "idx_len, drafts_len, temp_len, seed_len, pos_len, cut_len"
+    )
+    logits_stride, argmax_stride, max_stride = T.dynamic(
+        "logits_stride, argmax_stride, max_stride", "int64"
+    )
+
+    @T.macro
+    def passes(logits, raw, score, best, best_index, local_row, rejected, word_seed,
+               temp, apply_temperature, blk, tx, noisy):  # fmt: skip
+        for r in T.unroll(_PASSES // run):
+            col0 = blk * RESAMPLE_BLOCK + r * (_THREADS * run) + run * tx
+            _load_run(logits, raw, local_row, col0, vocab, run)
+            for k in T.unroll(run):
+                local = r * (_THREADS * run) + run * tx + k
+                index = col0 + k
+                if noisy:
+                    word = T.alloc_var(
+                        T.uint32,
+                        init=T.call_extern(
+                            "uint32", "vllm_randint32", word_seed[0], index
+                        ),
+                    )
+                score[0] = -T.infinity(T.float32)
+                if index < vocab:
+                    score[0] = T.cast(raw[k], T.float32)
+                    if noisy:
+                        if (apply_temperature != 0) & (temp != T.float32(1)):
+                            score[0] = T.call_extern(
+                                "float32", "vllm_div_full", score[0], temp
+                            )
+                    score[0] = T.if_then_else(
+                        T.cast(index, T.int64) == rejected[0],
+                        -T.infinity(T.float32),
+                        score[0],
+                    )
+                    if noisy:
+                        score[0] = T.call_extern(
+                            "float32", "vllm_gumbel_score", score[0], word
+                        )
+                if r * run + k == 0:
+                    best[0] = score[0]
+                    best_index[0] = local
+                else:
+                    _keep_or_take(best, best_index, score[0], local)
+
+    @T.prim_func
+    def resample_row_shard(
+        local_argmax: T.StridedTensor((reqs, blocks), (argmax_stride, 1), T.int64),
+        local_max: T.StridedTensor((reqs, blocks), (max_stride, 1), T.float32),
+        logits: T.StridedTensor(
+            (my_logits_rows, vocab), (logits_stride, 1), logits_dtype
+        ),
+        num_sampled: T.Tensor((reqs,), T.int32),
+        cu_num_logits: T.Tensor((reqs + 1,), T.int32),
+        expanded_idx_mapping: T.Tensor((idx_len,), idx_dtype),
+        drafts: T.Tensor((drafts_len,), drafts_dtype),
+        temperature: T.Tensor((temp_len,), T.float32),
+        seeds: T.Tensor((seed_len,), T.int64),
+        pos: T.Tensor((pos_len,), pos_dtype),
+        dead_row_cut: T.Tensor((cut_len,), T.int32),
+        apply_temperature: T.int32,
+        row_start: T.int32,
+        row_end: T.int32,
+    ):
+        with T.Kernel(reqs, blocks, threads=_THREADS) as (req, blk):
+            T.import_source(_HEADER)
+            tx = T.get_thread_binding()
+            raw = T.alloc_local((run,), logits_dtype)
+            score = T.alloc_local((1,), T.float32)
+            best = T.alloc_local((1,), T.float32)
+            best_index = T.alloc_local((1,), T.int32)
+            other = T.alloc_local((1,), T.float32)
+            other_index = T.alloc_local((1,), T.int32)
+            rejected = T.alloc_local((1,), T.int64)
+            word_seed = T.alloc_local((1,), T.uint32)
+            partial = T.alloc_shared((_WARPS,), T.float32)
+            partial_index = T.alloc_shared((_WARPS,), T.int32)
+            if run > 1:
+                T.assume(logits_stride % 16 == 0)
+
+            end = T.alloc_var(T.int32, init=cu_num_logits[req + 1])
+            row = T.alloc_var(
+                T.int64,
+                init=T.cast(cu_num_logits[req], T.int64)
+                + T.cast(num_sampled[req], T.int64),
+            )
+            owns_row = (row >= T.cast(row_start, T.int64)) & (
+                row < T.cast(row_end, T.int64)
+            )
+            state = T.alloc_var(
+                T.int64, init=T.cast(expanded_idx_mapping[row], T.int64)
+            )
+            temp = T.alloc_var(T.float32, init=temperature[state])
+            bonus = row == T.cast(end - 1, T.int64)
+            if owns_row & ((temp != T.float32(0)) | bonus):
+                local_row = T.alloc_var(
+                    T.int64, init=row - T.cast(row_start, T.int64)
+                )
+                draft = T.alloc_var(
+                    T.int64,
+                    init=T.cast(
+                        drafts[T.min(row + 1, T.cast(end - 1, T.int64))], T.int64
+                    ),
+                )
+                rejected[0] = T.if_then_else(
+                    _ends_block(
+                        bonus | (draft < 0), num_sampled[req], dead_row_cut, req, cut
+                    ),
+                    T.int64(-1),
+                    draft,
+                )
+                seed = T.alloc_var(
+                    T.int64,
+                    init=T.if_then_else(
+                        state >= 0, seeds[T.max(state, T.int64(0))], T.int64(0)
+                    ),
+                )
+                word_seed[0] = _randint_at(seed, pos[row], pos_dtype, False)
+                if T.if_then_else(state >= 0, temp, T.float32(0)) != T.float32(0):
+                    passes(logits, raw, score, best, best_index, local_row, rejected,
+                           word_seed, temp, apply_temperature, blk, tx, True)  # fmt: skip
+                else:
+                    passes(logits, raw, score, best, best_index, local_row, rejected,
+                           word_seed, temp, apply_temperature, blk, tx, False)  # fmt: skip
+                _block_argmax(
+                    best, best_index, other, other_index, partial, partial_index, tx
+                )
+                if tx == 0:
+                    local_argmax[req, blk] = T.cast(
+                        blk * RESAMPLE_BLOCK + best_index[0], T.int64
+                    )
+                    local_max[req, blk] = best[0]
+            elif tx == 0:
+                local_argmax[req, blk] = T.int64(0)
+                local_max[req, blk] = -T.infinity(T.float32)
+
+    return resample_row_shard
+
+
+def resample_row_shard(
+    resampled_local_argmax: torch.Tensor,
+    resampled_local_max: torch.Tensor,
+    my_logits: torch.Tensor,
+    num_sampled: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    draft_sampled: torch.Tensor,
+    temperature: torch.Tensor,
+    seed: torch.Tensor,
+    pos: torch.Tensor,
+    row_start: int,
+    row_end: int,
+    dead_row_cut: torch.Tensor | None = None,
+    apply_temperature: bool = False,
+) -> None:
+    if num_sampled.shape[0] == 0:
+        return
+    kernel = _kernel(
+        resample_row_shard_kernel,
+        *resample_key(
+            my_logits.dtype,
+            expanded_idx_mapping.dtype,
+            draft_sampled.dtype,
+            pos.dtype,
+            _triton_run(my_logits),
+            dead_row_cut is not None,
+        ),
+    )
+    kernel(
+        resampled_local_argmax,
+        resampled_local_max,
+        my_logits,
+        num_sampled,
+        cu_num_logits,
+        expanded_idx_mapping.contiguous(),
+        draft_sampled.contiguous(),
+        temperature,
+        seed,
+        pos.contiguous(),
+        num_sampled if dead_row_cut is None else dead_row_cut,
+        int(apply_temperature),
+        int(row_start),
+        int(row_end),
+    )
+
+
+@tilelang.jit(pass_configs=_PASS)
+def insert_row_shard_resampled_kernel(
+    tp_size: int,
+    index_dtype: str,
+    limited: bool = False,
+):
+    """Select the owning rank's resampled or bonus token directly by
+    ``owner = position // row_split`` and commit each request's count."""
+    requests, width = T.dynamic("requests, width")
+    mapping_len, state_len, cut_len = T.dynamic("mapping_len, state_len, cut_len")
+    sampled_stride, pair_stride = T.dynamic("sampled_stride, pair_stride", "int64")
+
+    @T.prim_func
+    def insert_row_shard_resampled(
+        sampled: T.StridedTensor((requests, width), (sampled_stride, 1), T.int64),
+        counts: T.Tensor((requests,), T.int32),
+        gathered_pairs: T.StridedTensor(
+            (requests, 4 * tp_size), (pair_stride, 1), T.float32
+        ),
+        cu: T.Tensor((requests + 1,), T.int32),
+        mapping: T.Tensor((mapping_len,), index_dtype),
+        temperature: T.Tensor((state_len,), T.float32),
+        dead_row_cut: T.Tensor((cut_len,), T.int32),
+        row_split: T.int32,
+    ):
+        with T.Kernel(requests, threads=1) as row:
+            count = T.alloc_var(T.int32, init=counts[row])
+            if limited:
+                counts[row] = T.min(count + 1, dead_row_cut[row] + 1)
+            else:
+                counts[row] = count + 1
+            position = cu[row] + count
+            state = mapping[position]
+            if (
+                T.cast(temperature[state] != 0, T.int32)
+                | T.cast(position == cu[row + 1] - 1, T.int32)
+            ) != 0:
+                owner = T.min(position // row_split, tp_size - 1)
+                sampled[row, count] = T.cast(
+                    gathered_pairs[row, owner * 4 + 1], T.int64
+                )
+
+    return insert_row_shard_resampled
+
+
+def verify_and_resample_row_sharded(
+    my_logits: torch.Tensor,
+    total_logits: int,
+    row_split: int,
+    row_start: int,
+    row_end: int,
+    draft_sampled: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    pos: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    expanded_local_pos: torch.Tensor,
+    temperature: torch.Tensor,
+    seed: torch.Tensor,
+    num_speculative_steps: int,
+    vocab_size: int,
+    tp_size: int,
+    all_gather_dim0_fn: Callable[[torch.Tensor], torch.Tensor],
+    all_gather_last_fn: Callable[[torch.Tensor], torch.Tensor],
+    dead_row_cut: torch.Tensor | None = None,
+    kernel_steps: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row-sharded block verification and resampling over processed full-vocab
+    logits slices ``my_logits[row_start:row_end, vocab_size]``."""
+    num_reqs = cu_num_logits.shape[0] - 1
+    my_rows = row_end - row_start
+    steps = num_speculative_steps if kernel_steps is None else kernel_steps
+    assert steps <= num_speculative_steps
+
+    blocks = -(-vocab_size // STATS_BLOCK)
+    my_stats = my_logits.new_empty(row_split, 4 * blocks, dtype=torch.float32)
+    if my_rows > 0:
+        compute_local_stats_shard(
+            my_stats[:my_rows],
+            my_logits,
+            draft_sampled[row_start : min(row_end + 1, total_logits)],
+            expanded_idx_mapping[row_start:row_end],
+            expanded_local_pos[row_start:row_end],
+            temperature,
+            steps,
+            vocab_start=0,
+            apply_temperature=False,
+        )
+
+    gathered_stats = all_gather_dim0_fn(my_stats)[:total_logits]
+
+    cumulative_log_p = my_logits.new_empty(total_logits, dtype=torch.float32)
+    sampled = draft_sampled.new_empty(
+        num_reqs, num_speculative_steps + 1, dtype=torch.int64
+    )
+    num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
+    target_rejected_logsumexp = my_logits.new_empty(num_reqs, dtype=torch.float32)
+    draft_rejected_logsumexp = my_logits.new_empty(num_reqs, dtype=torch.float32)
+    verify_shard(
+        sampled[:, : steps + 1],
+        num_sampled,
+        target_rejected_logsumexp,
+        draft_rejected_logsumexp,
+        cumulative_log_p,
+        gathered_stats,
+        draft_sampled,
+        cu_num_logits,
+        idx_mapping,
+        temperature,
+        seed,
+        pos,
+        steps,
+        vocab_size,
+        dead_row_cut,
+    )
+
+    local_pairs = my_logits.new_empty(num_reqs, 4, dtype=torch.float32)
+    if my_rows > 0 and num_reqs > 0:
+        resample_blocks = -(-vocab_size // RESAMPLE_BLOCK)
+        resampled_local_argmax = my_logits.new_empty(
+            num_reqs, resample_blocks, dtype=torch.int64
+        )
+        resampled_local_max = my_logits.new_empty(
+            num_reqs, resample_blocks, dtype=torch.float32
+        )
+        resample_row_shard(
+            resampled_local_argmax,
+            resampled_local_max,
+            my_logits,
+            num_sampled,
+            cu_num_logits,
+            expanded_idx_mapping,
+            draft_sampled,
+            temperature,
+            seed,
+            pos,
+            row_start,
+            row_end,
+            dead_row_cut,
+            apply_temperature=False,
+        )
+        pair_fn = _kernel(resample_shard_pair_kernel, resample_blocks)
+        pair_fn(local_pairs, resampled_local_argmax, resampled_local_max)
+    elif num_reqs > 0:
+        local_pairs.zero_()
+
+    gathered_pairs = all_gather_last_fn(local_pairs)
+
+    if num_reqs > 0:
+        insert_fn = _kernel(
+            insert_row_shard_resampled_kernel,
+            int(tp_size),
+            _DTYPES[expanded_idx_mapping.dtype],
+            dead_row_cut is not None,
+        )
+        insert_fn(
+            sampled,
+            num_sampled,
+            gathered_pairs,
+            cu_num_logits,
+            expanded_idx_mapping.contiguous(),
+            temperature,
+            num_sampled if dead_row_cut is None else dead_row_cut,
+            int(row_split),
+        )
+    return sampled, num_sampled
+
+
+def row_shard_control_calls(
+    vocab_size: int,
+    tp_size: int,
+    step_widths: Sequence[int],
+    has_multimax: bool = False,
+    cuts: Sequence[bool] = (False,),
+) -> list:
+    blocks = -(-vocab_size // STATS_BLOCK)
+    resample_blocks = -(-vocab_size // RESAMPLE_BLOCK)
+    calls = [
+        _call(concat_shards_fp32_kernel, int(tp_size), has_multimax),
+        _call(resample_shard_pair_kernel, resample_blocks),
+    ]
+    for run in _runs_for_strides(torch.float32, (vocab_size,)):
+        calls.append(
+            _call(
+                local_stats_shard_kernel,
+                *local_stats_shard_key(
+                    torch.float32, torch.int32, RUNNER_IDX_DTYPE, torch.int32, run
+                ),
+            )
+        )
+        for cut in cuts:
+            calls.append(
+                _call(
+                    resample_row_shard_kernel,
+                    *resample_key(
+                        torch.float32,
+                        RUNNER_IDX_DTYPE,
+                        torch.int32,
+                        torch.int64,
+                        run,
+                        cut,
+                    ),
+                )
+            )
+    for cut in cuts:
+        calls.append(
+            _call(
+                insert_row_shard_resampled_kernel,
+                int(tp_size),
+                _DTYPES[RUNNER_IDX_DTYPE],
+                cut,
+            )
+        )
+        for steps in dict.fromkeys(step_widths):
+            calls.append(
+                _call(
+                    verify_shard_kernel,
+                    *verify_shard_key(
+                        torch.int32,
+                        RUNNER_IDX_DTYPE,
+                        torch.int64,
+                        blocks,
+                        steps,
+                        cut,
+                    ),
+                )
+            )
+    return calls
+
+
+def register_row_shard_control_verification(
+    vocab_size: int,
+    tp_size: int,
+    num_speculative_steps: int,
+    step_widths: Sequence[int] = (),
+    has_multimax: bool = False,
+    dead_rows: bool = False,
+) -> None:
+    cuts = (False, True) if dead_rows else (False,)
+    widths = tuple(dict.fromkeys(step_widths or (num_speculative_steps,)))
+    declare(
+        lambda: row_shard_control_calls(
+            vocab_size, tp_size, widths, has_multimax=has_multimax, cuts=cuts
         )
     )

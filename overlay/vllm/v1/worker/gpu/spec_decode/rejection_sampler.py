@@ -253,6 +253,7 @@ class RejectionSampler:
         dead_row_cut: torch.Tensor | None = None,
         sink: _SinkChunk | None = None,
         kernel_steps: int | None = None,
+        inplace_logits: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """With ``dead_row_cut`` ([num_reqs] int32), each request commits at most its
         cut plus one: block verification ends its block at the cut, the other
@@ -285,6 +286,7 @@ class RejectionSampler:
             draft_sampled,
             expanded_local_pos,
             skip_temperature=in_kernel_temperature,
+            inplace_logits=inplace_logits,
             **(
                 {"dead_row_cut": live_row_cut, "cu_num_logits": cu_num_logits}
                 if live_row_cut is not None
@@ -422,6 +424,7 @@ class RejectionSampler:
                 None if dead_row_cut is None else dead_row_cut[start:end],
                 sink,
                 kernel_steps,
+                inplace_logits=logprobs_dims is None and sink is None,
             )
             if sink is not None:
                 alternates = sink.alternates

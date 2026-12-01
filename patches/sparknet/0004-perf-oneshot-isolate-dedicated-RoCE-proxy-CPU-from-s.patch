@@ -1,0 +1,246 @@
+From 1611adcc23de3428737da9c93690a859900726e2 Mon Sep 17 00:00:00 2001
+From: overnight <overnight@local>
+Date: Wed, 2 Dec 2026 01:33:44 +0900
+Subject: [PATCH 4/5] perf(oneshot): isolate dedicated RoCE proxy CPU from
+ sibling threads
+
+---
+ sparknet/oneshot/_proxy.py     |  1 +
+ sparknet/oneshot/_roce_proxy.c | 82 +++++++++++++++++++++++++++++++++-
+ tests/oneshot_sim/simulate.c   | 62 +++++++++++++++++++++++++
+ 3 files changed, 144 insertions(+), 1 deletion(-)
+
+diff --git a/sparknet/oneshot/_proxy.py b/sparknet/oneshot/_proxy.py
+index 8233f08..f2375bd 100644
+--- a/sparknet/oneshot/_proxy.py
++++ b/sparknet/oneshot/_proxy.py
+@@ -319,6 +319,7 @@ class Proxy:
+             # SPARKNET_ROCE_PROXY_CPU: the CPUs the thread may run on (empty = unpinned), and the one it first ran on.
+             "proxy_cpus": self._proxy_cpus(),
+             "proxy_cpu_observed": int(self._lib.roce_stat(self._ctx, 6)) - 1 if self._lib.roce_stat(self._ctx, 6) else None,
++            "proxy_cpu_isolated_threads": int(self._lib.roce_stat(self._ctx, 7)),
+             "writes_completed_per_hca": [
+                 int(self._lib.roce_hca_stat(self._ctx, hca, 0))
+                 for hca in range(len(self.hca_names))
+diff --git a/sparknet/oneshot/_roce_proxy.c b/sparknet/oneshot/_roce_proxy.c
+index 8bf669a..bd742f5 100644
+--- a/sparknet/oneshot/_roce_proxy.c
++++ b/sparknet/oneshot/_roce_proxy.c
+@@ -46,7 +46,9 @@
+ #include <string.h>
+ #include <sys/mman.h>
+ #ifdef __linux__
++#include <dirent.h>
+ #include <sys/prctl.h>
++#include <sys/syscall.h>
+ #endif
+ #include <time.h>
+ #include <unistd.h>
+@@ -136,10 +138,13 @@ typedef struct {
+     uint64_t writes_completed;
+     // Proxy thread placement (SPARKNET_ROCE_PROXY_CPU): the CPUs the thread may
+     // run on (a zeroed context is unpinned) and, plus one, the CPU it first
+-    // ran on.
++    // ran on. When pinned to one CPU and SPARKNET_ROCE_PROXY_ISOLATE != "0",
++    // sibling threads in the process have that CPU removed from their affinity.
+     uint64_t proxy_cpu_mask[ROCE_CPU_WORDS];
+     int proxy_cpu_count;
+     int proxy_cpu_observed_plus1;
++    int proxy_cpu_isolate;
++    int proxy_cpu_isolated_threads;
+     // Optional per-op trace (SPARKNET_ROCE_TRACE): CLOCK_MONOTONIC_RAW times of
+     // the doorbell seen, the direct posts done, the ring relay done and the
+     // completions drained, written by sequence into the runtime's shared trace
+@@ -369,6 +374,56 @@ static int resolve_proxy_cpus(const char *value, uint64_t *mask, char *err, size
+     return count;
+ }
+ 
++#ifdef __linux__
++static int single_proxy_cpu(const roce_ctx_t *c) {
++    if (c->proxy_cpu_count != 1) {
++        return -1;
++    }
++    for (long cpu = 0; cpu < CPU_SETSIZE; cpu++) {
++        if (mask_test(c->proxy_cpu_mask, cpu)) {
++            return (int)cpu;
++        }
++    }
++    return -1;
++}
++
++static int clear_cpu_from_tid(pid_t tid, int proxy_cpu) {
++    cpu_set_t set;
++    CPU_ZERO(&set);
++    if (sched_getaffinity(tid, sizeof(set), &set) != 0) {
++        return 0;
++    }
++    if (!CPU_ISSET(proxy_cpu, &set) || CPU_COUNT(&set) <= 1) {
++        return 0;
++    }
++    CPU_CLR(proxy_cpu, &set);
++    return sched_setaffinity(tid, sizeof(set), &set) == 0 ? 1 : 0;
++}
++
++static int isolate_other_threads(int proxy_cpu) {
++    pid_t self_tid = (pid_t)syscall(SYS_gettid);
++    DIR *dir = opendir("/proc/self/task");
++    if (dir == NULL) {
++        return 0;
++    }
++    int cleared = 0;
++    struct dirent *ent;
++    while ((ent = readdir(dir)) != NULL) {
++        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
++            continue;
++        }
++        char *end = NULL;
++        long tid = strtol(ent->d_name, &end, 10);
++        if (end == ent->d_name || *end != '\0' || tid <= 0 || (pid_t)tid == self_tid) {
++            continue;
++        }
++        cleared += clear_cpu_from_tid((pid_t)tid, proxy_cpu);
++    }
++    closedir(dir);
++    return cleared;
++}
++#endif
++
+ // Name the proxy thread and apply the requested placement from inside it.
+ static int place_proxy_thread(roce_ctx_t *c) {
+ #ifdef __linux__
+@@ -387,6 +442,13 @@ static int place_proxy_thread(roce_ctx_t *c) {
+             set_err(c, "pthread_setaffinity_np", rc);
+             return -1;
+         }
++        if (c->proxy_cpu_isolate && c->proxy_cpu_count == 1) {
++            int proxy_cpu = single_proxy_cpu(c);
++            if (proxy_cpu >= 0) {
++                __atomic_fetch_add(&c->proxy_cpu_isolated_threads,
++                                   isolate_other_threads(proxy_cpu), __ATOMIC_RELAXED);
++            }
++        }
+     }
+     int cpu = sched_getcpu();
+     c->proxy_cpu_observed_plus1 = cpu >= 0 ? cpu + 1 : 0;
+@@ -679,6 +741,12 @@ roce_ctx_t *roce_create(int world, int rank, const char *const *hca_names, int n
+     if (c->proxy_cpu_count < 0) {
+         free(c); return NULL;
+     }
++    const char *isolate = getenv("SPARKNET_ROCE_PROXY_ISOLATE");
++    if (isolate && isolate[0] != '\0' && strcmp(isolate, "0") && strcmp(isolate, "1")) {
++        snprintf(err, err_len, "SPARKNET_ROCE_PROXY_ISOLATE must be 0 or 1");
++        free(c); return NULL;
++    }
++    c->proxy_cpu_isolate = !(isolate && strcmp(isolate, "0") == 0);
+ #ifndef __linux__
+     if (c->proxy_cpu_count > 0) {
+         snprintf(err, err_len, "SPARKNET_ROCE_PROXY_CPU: thread pinning is only supported on Linux");
+@@ -1238,6 +1306,16 @@ int roce_start(roce_ctx_t *c) {
+     }
+     atomic_store(&c->failed, 0);
+     atomic_store(&c->running, 1);
++    __atomic_store_n(&c->proxy_cpu_isolated_threads, 0, __ATOMIC_RELAXED);
++#ifdef __linux__
++    if (c->proxy_cpu_isolate && c->proxy_cpu_count == 1) {
++        int proxy_cpu = single_proxy_cpu(c);
++        if (proxy_cpu >= 0) {
++            __atomic_fetch_add(&c->proxy_cpu_isolated_threads,
++                               clear_cpu_from_tid(0, proxy_cpu), __ATOMIC_RELAXED);
++        }
++    }
++#endif
+     int rc = pthread_create(&c->thread, NULL, proxy_main, c);
+     if (rc != 0) {
+         atomic_store(&c->running, 0);
+@@ -1273,6 +1351,8 @@ uint64_t roce_stat(roce_ctx_t *c, int which) {
+         return (uint64_t)c->proxy_cpu_count;
+     case 6:
+         return (uint64_t)c->proxy_cpu_observed_plus1;
++    case 7:
++        return (uint64_t)__atomic_load_n(&c->proxy_cpu_isolated_threads, __ATOMIC_RELAXED);
+     default:
+         return 0;
+     }
+diff --git a/tests/oneshot_sim/simulate.c b/tests/oneshot_sim/simulate.c
+index 6c14c9b..bd49a37 100644
+--- a/tests/oneshot_sim/simulate.c
++++ b/tests/oneshot_sim/simulate.c
+@@ -424,6 +424,24 @@ static void gid_selection(void) {
+     assert(strstr(err, "invalid GID subnet prefix for HCA 1: 33"));
+ }
+ 
++#ifdef __linux__
++struct peer_affinity_arg {
++    atomic_int ready;
++    atomic_int stop;
++    pid_t tid;
++};
++
++static void *peer_affinity_worker(void *arg) {
++    struct peer_affinity_arg *a = (struct peer_affinity_arg *)arg;
++    a->tid = (pid_t)syscall(SYS_gettid);
++    atomic_store(&a->ready, 1);
++    while (!atomic_load(&a->stop)) {
++        usleep(100);
++    }
++    return NULL;
++}
++#endif
++
+ static void placement(void) {
+     // SPARKNET_ROCE_PROXY_CPU parsing (none, one core, the big-core set) and, on
+     // Linux, that a pinned proxy thread reports the CPUs it was given and ran on.
+@@ -499,6 +517,50 @@ static void placement(void) {
+     assert(roce_proxy_cpus(ranks[0], cpus, 4) == 1 && cpus[0] == 0);
+     assert(!roce_failed(ranks[0]));
+     cleanup();
++    // Dual-stage single-core isolation: when proxy_cpu_isolate is enabled on a
++    // host with >= 2 allowed CPUs, both the caller thread and pre-existing
++    // sibling threads have the proxy CPU removed from their affinity mask.
++    {
++        cpu_set_t orig_set;
++        CPU_ZERO(&orig_set);
++        if (sched_getaffinity(0, sizeof(orig_set), &orig_set) == 0 && CPU_COUNT(&orig_set) >= 2) {
++            int first_cpu = -1, second_cpu = -1;
++            for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
++                if (CPU_ISSET(cpu, &orig_set)) {
++                    if (first_cpu < 0) first_cpu = cpu;
++                    else { second_cpu = cpu; break; }
++                }
++            }
++            assert(first_cpu >= 0 && second_cpu >= 0);
++            struct peer_affinity_arg peer_arg = {0};
++            pthread_t peer_th;
++            assert(pthread_create(&peer_th, NULL, peer_affinity_worker, &peer_arg) == 0);
++            while (!atomic_load(&peer_arg.ready)) usleep(50);
++
++            world = 3; ring4 = 0; stripes = 1; rotate = 0;
++            setup(0);
++            mask_set(ranks[0]->proxy_cpu_mask, second_cpu);
++            ranks[0]->proxy_cpu_count = 1;
++            ranks[0]->proxy_cpu_isolate = 1;
++            assert(!roce_start(ranks[0]));
++            for (int i = 0; i < 10000 && roce_stat(ranks[0], 6) == 0; i++) usleep(100);
++            assert(roce_stat(ranks[0], 6) == (uint64_t)(second_cpu + 1));
++            assert(roce_stat(ranks[0], 7) >= 2);
++            cpu_set_t main_after, peer_after;
++            CPU_ZERO(&main_after);
++            CPU_ZERO(&peer_after);
++            assert(sched_getaffinity(0, sizeof(main_after), &main_after) == 0);
++            assert(!CPU_ISSET(second_cpu, &main_after) && CPU_ISSET(first_cpu, &main_after));
++            assert(sched_getaffinity(peer_arg.tid, sizeof(peer_after), &peer_after) == 0);
++            assert(!CPU_ISSET(second_cpu, &peer_after) && CPU_ISSET(first_cpu, &peer_after));
++            assert(!roce_failed(ranks[0]));
++            cleanup();
++
++            atomic_store(&peer_arg.stop, 1);
++            pthread_join(peer_th, NULL);
++            assert(sched_setaffinity(0, sizeof(orig_set), &orig_set) == 0);
++        }
++    }
+ #endif
+ }
+ 
+-- 
+2.47.3
+

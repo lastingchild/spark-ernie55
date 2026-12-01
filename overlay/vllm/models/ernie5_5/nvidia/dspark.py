@@ -464,6 +464,20 @@ class Ernie5_5DSparkModel(nn.Module):
                 continue
             _insert_context_kv(attn, kv, context_positions, slot_mapping)
 
+    def finalize_mhc_broadcast_weights(self) -> None:
+        if not self.layers:
+            return
+        layer = self.layers[0]
+        broadcast = (
+            layer.hc_attn_fn.detach()
+            .view(-1, layer.hc_mult, layer.hidden_size)
+            .sum(dim=1)
+        )
+        if layer.hc_attn_fn_broadcast is None:
+            layer.hc_attn_fn_broadcast = broadcast
+        else:
+            layer.hc_attn_fn_broadcast.copy_(broadcast)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -472,7 +486,11 @@ class Ernie5_5DSparkModel(nn.Module):
     ) -> torch.Tensor:
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
-        hidden_states = inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+        hidden_states = (
+            inputs_embeds
+            if self.layers and self.layers[0].hc_attn_fn_broadcast is not None
+            else inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+        )
         residual = post_mix = res_mix = None
         for layer in self.layers:
             hidden_states, residual, post_mix, res_mix = layer(
@@ -889,6 +907,7 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         fold_vha(self)
+        self.model.finalize_mhc_broadcast_weights()
         from .moe import Ernie5_5MoE
 
         packed_gates = sum(

@@ -375,7 +375,7 @@ class Ernie5_5DecoderLayer(nn.Module):
         else:
             for name in ("gate_up_proj", "down_proj"):
                 ffn += l2_prefetch.linear_segments(name, getattr(self.ffn, name, None))
-        attn._l2pf_ffn = l2_prefetch.make_plan(ffn, l2_prefetch.BUDGET_FFN, device)
+        attn._l2pf_ffn = l2_prefetch.make_ffn_plan(ffn, device)
 
         # NEXT window: prefetched during MoE / dense down_proj all-reduce.
         plan_next = None
@@ -398,7 +398,7 @@ class Ernie5_5DecoderLayer(nn.Module):
             packed_comp = getattr(compressor, "_packed_wkv_wgate", None)
             if packed_comp is not None:
                 segs += l2_prefetch.param_segments("comp_packed", packed_comp, ("values",))
-            plan_next = l2_prefetch.make_plan(segs, l2_prefetch.BUDGET_NEXT, device)
+            plan_next = l2_prefetch.make_next_plan(segs, device)
         self.ffn._l2pf_next = plan_next
         if hasattr(self.ffn, "experts"):
             self.ffn.experts._l2pf_next = plan_next
@@ -1450,11 +1450,15 @@ class Ernie5_5ForCausalLM(
             for idx, layer in enumerate(layers):
                 layer.build_l2_prefetch(layers[idx + 1] if idx + 1 < len(layers) else None)
             l2_prefetch.logger.info_once(
-                "ERNIE 5.5 L2 weight prefetch enabled across %d layers (WO=%dMB FFN=%dMB NEXT=%dMB)",
+                "ERNIE 5.5 L2 weight prefetch enabled across %d layers "
+                "(WO=%dMB FFN=%dMB NEXT=%dMB bands WO=%s FFN=%s NEXT=%s)",
                 len(layers),
                 l2_prefetch.BUDGET_WO // 1_000_000,
                 l2_prefetch.BUDGET_FFN // 1_000_000,
                 l2_prefetch.BUDGET_NEXT // 1_000_000,
+                l2_prefetch.WO_BANDS or "-",
+                l2_prefetch.FFN_BANDS or "-",
+                l2_prefetch.NEXT_BANDS or "-",
             )
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:

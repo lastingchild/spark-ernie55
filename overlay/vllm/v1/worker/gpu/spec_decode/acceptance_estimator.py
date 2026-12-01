@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import numpy as np
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -508,6 +509,30 @@ class OnlineAcceptanceEstimator:
         self._refits = 0
         self._warm_started = False
 
+        # Two independent regime banks so greedy (bank 0: temp == 0) and
+        # stochastic (bank 1: temp > 0) traffic never cross-contaminate IRLS.
+        # ``self.slope`` and ``self.intercepts`` stay fixed-address active
+        # buffers read by the captured DSpark CUDA graph and are synced from
+        # the active bank on regime switches or refits.
+        self._active_bank = 0
+        self._bank_steps_since_refit = [0, 0]
+        self._bank_refits = [0, 0]
+        self._bank_slope = torch.full(
+            (2, 1), init_slope, dtype=torch.float32, device=device
+        )
+        self._bank_intercepts = torch.full(
+            (2, num_speculative_steps), init_bias, dtype=torch.float32, device=device
+        )
+        self._bank_info = torch.zeros(
+            2, num_speculative_steps, 3, dtype=torch.float32, device=device
+        )
+        self._bank_grad = torch.zeros(
+            2, num_speculative_steps, 2, dtype=torch.float32, device=device
+        )
+        self._bank_counts = torch.zeros(
+            2, num_speculative_steps, dtype=torch.float32, device=device
+        )
+
         # The learned coefficients used for predicting acceptance.
         self.slope = torch.full((1,), init_slope, dtype=torch.float32, device=device)
         self.intercepts = torch.full(
@@ -527,40 +552,10 @@ class OnlineAcceptanceEstimator:
             max_num_reqs, num_speculative_steps, dtype=torch.float32, device=device
         )
 
-        # Per-round Newton-IRLS statistics, cleared after each refit. For observation
-        # i the design row is xᵢ = [fᵢ, eₖ], the IRLS weight is wᵢ = pᵢ(1-pᵢ), and the
-        # residual is yᵢ - pᵢ, where yᵢ is the label (1 for accepted, 0 for rejected).
-        # XᵀWX is then the negative Hessian of the Bernoulli log-likelihood loss and
-        # Xᵀ(Y-P) is its gradient, so the Newton step for θ = [ω, β₀ … βₙ₋₁] is the
-        # the solution of (XᵀWX + λI) Δθ = Xᵀ(Y-P).
-        #
-        # Columns [aₖ, bₖ, cₖ] are each position's contribution to the XᵀWX arrowhead:
-        #   ⎡ a    b₀   b₁ … bₙ₋₁ ⎤
-        #   ⎢ b₀   c₀             ⎥
-        #   ⎢ b₁        c₁        ⎥
-        #   ⎢ ⋮            ⋱      ⎥
-        #   ⎣ bₙ₋₁           cₙ₋₁ ⎦
-        # bₖ and cₖ are per-position, but a = Σₖ aₖ is one scalar shared by all of
-        # them.
-        self.info = torch.zeros(
-            num_speculative_steps, 3, dtype=torch.float32, device=device
-        )
-        # Columns [g₀ₖ, g₁ₖ] are each position's contribution to the Xᵀ(Y-P) vector:
-        #   ⎡ g₀    ⎤
-        #   ⎢ g₁₀   ⎥
-        #   ⎢ g₁₁   ⎥
-        #   ⎢  ⋮    ⎥
-        #   ⎣ g₁ₙ₋₁ ⎦
-        # As above, g₁ₖ is per-position and g₀ = Σₖ g₀ₖ is shared.
-        self.grad = torch.zeros(
-            num_speculative_steps, 2, dtype=torch.float32, device=device
-        )
-        # Number of graded drafts per-position in the current round, zeroed after
-        # each refit. _refit_kernel uses this to damp coefficient updates by:
-        # n / (n + DAMPING_OBSERVATIONS)
-        self.counts = torch.zeros(
-            num_speculative_steps, dtype=torch.float32, device=device
-        )
+        # Bank 0 views kept as primary attributes for legacy inspection/tests.
+        self.info = self._bank_info[0]
+        self.grad = self._bank_grad[0]
+        self.counts = self._bank_counts[0]
         self._local_max_buf: torch.Tensor | None = None
         self._local_sumexp_buf: torch.Tensor | None = None
 
@@ -606,7 +601,7 @@ class OnlineAcceptanceEstimator:
         the feature that carries the draft's top-2 margin."""
         if refit_interval is not None:
             self._refit_interval = int(refit_interval)
-        self.slope.fill_(
+        slope_val = (
             float(prior_slope)
             if prior_slope is not None
             else (
@@ -615,6 +610,8 @@ class OnlineAcceptanceEstimator:
                 else _INIT_CONFIDENCE_HEAD_SLOPE
             )
         )
+        self._bank_slope.fill_(slope_val)
+        self.slope.fill_(slope_val)
         if warm_start or prior_intercepts is not None:
             priors = (
                 (
@@ -631,35 +628,57 @@ class OnlineAcceptanceEstimator:
                 else float(priors[-1] if priors else _INIT_CONFIDENCE_HEAD_BIAS)
                 for i in range(self.num_speculative_steps)
             ]
-            self.intercepts.copy_(
-                torch.tensor(vals, dtype=torch.float32, device=self.device)
-            )
-            self.info[:, 0].fill_(
+            t_vals = torch.tensor(vals, dtype=torch.float32, device=self.device)
+            self._bank_intercepts[0].copy_(t_vals)
+            self._bank_intercepts[1].copy_(t_vals)
+            self.intercepts.copy_(t_vals)
+            self._bank_info[:, :, 0].fill_(
                 (self._WARM_PRIOR_CURVATURE * 4.0) / self.num_speculative_steps
             )
-            self.info[:, 1].zero_()
-            self.info[:, 2].fill_(self._WARM_PRIOR_CURVATURE)
-            self.grad.zero_()
-            self.counts.fill_(self._WARM_PRIOR_COUNTS)
+            self._bank_info[:, :, 1].zero_()
+            self._bank_info[:, :, 2].fill_(self._WARM_PRIOR_CURVATURE)
+            self._bank_grad.zero_()
+            self._bank_counts.fill_(self._WARM_PRIOR_COUNTS)
             self._warm_started = True
         else:
+            self._bank_intercepts.fill_(_INIT_CONFIDENCE_HEAD_BIAS)
             self.intercepts.fill_(_INIT_CONFIDENCE_HEAD_BIAS)
-            self.info.zero_()
-            self.grad.zero_()
-            self.counts.zero_()
+            self._bank_info.zero_()
+            self._bank_grad.zero_()
+            self._bank_counts.zero_()
             self._warm_started = False
+        self._active_bank = 0
+        self._bank_steps_since_refit = [0, 0]
+        self._bank_refits = [0, 0]
 
-    def step(
+    def select_regime(self, has_sampled: bool) -> None:
+        """Load the greedy (0) or sampled (1) IRLS bank into the fixed-address
+        ``slope`` and ``intercepts`` buffers read by the captured draft graph."""
+        bank = 1 if has_sampled else 0
+        if bank != self._active_bank:
+            self.slope.copy_(self._bank_slope[bank])
+            self.intercepts.copy_(self._bank_intercepts[bank])
+            self._active_bank = bank
+
+    def _step_bank(
         self,
+        bank: int,
         idx_mapping: torch.Tensor,
         num_sampled: torch.Tensor,
         num_rejected: torch.Tensor,
         dead_row_cut: torch.Tensor | None = None,
         copy_int_state: torch.Tensor | None = None,
     ) -> None:
-        # Accumulate the previous step's graded drafts into the IRLS statistics.
         num_reqs = idx_mapping.shape[0]
+        b_slope = self._bank_slope[bank]
+        b_intercepts = self._bank_intercepts[bank]
+        b_info = self._bank_info[bank]
+        b_grad = self._bank_grad[bank]
+        b_counts = self._bank_counts[bank]
         if self.device.type != "cuda":
+            # Keep CPU fallback on bank 0 / active bank identically.
+            prev = (self.slope, self.intercepts, self.info, self.grad, self.counts)
+            self.info, self.grad, self.counts = b_info, b_grad, b_counts
             if dead_row_cut is not None and num_reqs > 0:
                 num_accepted = (num_sampled - 1).clamp_min(0)
                 live_rejected = (dead_row_cut[:num_reqs] - num_accepted).clamp_min(0)
@@ -671,14 +690,22 @@ class OnlineAcceptanceEstimator:
                     -1,
                     idx_mapping,
                 )
+            self._steps_since_refit = self._bank_steps_since_refit[bank]
+            self.slope, self.intercepts = b_slope, b_intercepts
             self._step_cpu(idx_mapping, num_sampled, num_rejected)
+            self._bank_steps_since_refit[bank] = self._steps_since_refit
+            self.slope, self.intercepts, self.info, self.grad, self.counts = prev
+            if bank == self._active_bank:
+                self.slope.copy_(b_slope)
+                self.intercepts.copy_(b_intercepts)
             return
+
         if num_reqs > 0:
             has_dead_row_cut = dead_row_cut is not None
             has_copy_state = copy_int_state is not None
             _accumulate_kernel[(self.num_speculative_steps,)](
-                self.info,
-                self.grad,
+                b_info,
+                b_grad,
                 idx_mapping,
                 num_sampled,
                 num_rejected,
@@ -689,28 +716,26 @@ class OnlineAcceptanceEstimator:
                 self.features.stride(0),
                 self.predictions,
                 self.predictions.stride(0),
-                self.counts,
+                b_counts,
                 num_reqs,
                 HAS_DEAD_ROW_CUT=has_dead_row_cut,
                 HAS_COPY_STATE=has_copy_state,
                 BLOCK_R=triton.next_power_of_2(max(num_reqs, 1)),
             )
 
-        self._steps_since_refit += 1
-        if self._steps_since_refit < self._refit_interval:
+        self._bank_steps_since_refit[bank] += 1
+        if self._bank_steps_since_refit[bank] < self._refit_interval:
             return
-        self._steps_since_refit = 0
+        self._bank_steps_since_refit[bank] = 0
 
-        # Fit the coefficients to the accumulated statistics gathered over the
-        # course of the last REFIT_INTERVAL steps.
         _refit_kernel[(1,)](
-            self.slope,
-            self.intercepts,
-            self.info,
-            self.info.stride(0),
-            self.grad,
-            self.grad.stride(0),
-            self.counts,
+            b_slope,
+            b_intercepts,
+            b_info,
+            b_info.stride(0),
+            b_grad,
+            b_grad.stride(0),
+            b_counts,
             NUM_SPECULATIVE_STEPS=self.num_speculative_steps,
             L2=self.L2,
             DAMPING=self.DAMPING_OBSERVATIONS,
@@ -720,7 +745,88 @@ class OnlineAcceptanceEstimator:
             INFO_RETENTION=self.INFO_RETENTION,
             BLOCK=triton.next_power_of_2(self.num_speculative_steps),
         )
+        self._bank_refits[bank] += 1
         self._refits += 1
+        if bank == self._active_bank:
+            self.slope.copy_(b_slope)
+            self.intercepts.copy_(b_intercepts)
+
+    def step(
+        self,
+        idx_mapping: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        dead_row_cut: torch.Tensor | None = None,
+        copy_int_state: torch.Tensor | None = None,
+        *,
+        temperatures_np: np.ndarray | None = None,
+        idx_mapping_np: np.ndarray | None = None,
+        temperatures_gpu: torch.Tensor | None = None,
+    ) -> None:
+        # Accumulate graded drafts into the matching temperature regime bank
+        # (bank 0: greedy T == 0; bank 1: stochastic T > 0) and sync active
+        # coefficients for the upcoming draft graph replay.
+        if (
+            temperatures_np is None
+            or idx_mapping_np is None
+            or idx_mapping_np.size == 0
+        ):
+            self._step_bank(
+                self._active_bank,
+                idx_mapping,
+                num_sampled,
+                num_rejected,
+                dead_row_cut=dead_row_cut,
+                copy_int_state=copy_int_state,
+            )
+            return
+
+        req_temps = temperatures_np[idx_mapping_np]
+        has_greedy = bool(np.any(req_temps == 0.0))
+        has_sampled = bool(np.any(req_temps > 0.0))
+        if has_greedy and not has_sampled:
+            self._step_bank(
+                0,
+                idx_mapping,
+                num_sampled,
+                num_rejected,
+                dead_row_cut=dead_row_cut,
+                copy_int_state=copy_int_state,
+            )
+            self.select_regime(False)
+        elif has_sampled and not has_greedy:
+            self._step_bank(
+                1,
+                idx_mapping,
+                num_sampled,
+                num_rejected,
+                dead_row_cut=dead_row_cut,
+                copy_int_state=copy_int_state,
+            )
+            self.select_regime(True)
+        else:
+            assert temperatures_gpu is not None
+            safe_idx = idx_mapping.clamp_min(0)
+            t_req = temperatures_gpu[safe_idx]
+            greedy_idx = torch.where((idx_mapping >= 0) & (t_req == 0.0), idx_mapping, -1)
+            sampled_idx = torch.where((idx_mapping >= 0) & (t_req > 0.0), idx_mapping, -1)
+            self._step_bank(
+                0,
+                greedy_idx,
+                num_sampled,
+                num_rejected,
+                dead_row_cut=dead_row_cut,
+                copy_int_state=copy_int_state,
+            )
+            self._step_bank(
+                1,
+                sampled_idx,
+                num_sampled,
+                num_rejected,
+                dead_row_cut=dead_row_cut,
+                copy_int_state=copy_int_state,
+            )
+            self.select_regime(True)
 
     def warmup_refit(self) -> None:
         """Compile ``_refit_kernel`` at startup on zero scratch tensors so the

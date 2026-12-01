@@ -22,7 +22,7 @@ MODEL="${MODEL:-/models/ERNIE-5.5-Flash-Preview}"
 CACHE_DIR="${CACHE_DIR:-\$HOME/.cache/spark-ernie55-jit}"
 VLLM_DEV="${VLLM_DEV:-\$HOME/vllm-dev}"
 NAME="${CONTAINER_NAME:-ernie-tp2}"
-_DEFAULT_SPEC_CONFIG='{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true}'
+_DEFAULT_SPEC_CONFIG='{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true,"rejection_sample_method":"block"}'
 SPEC_CONFIG="${SPEC_CONFIG:-$_DEFAULT_SPEC_CONFIG}"
 MEMGUARD_DIR="${MEMGUARD_DIR:-\$HOME/.local/libexec/spark-ernie55}"
 MEMGUARD_ENABLE="${MEMGUARD_ENABLE:-1}"
@@ -44,6 +44,9 @@ env_args=(
   -e PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.85
   -e VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE=67108864
   -e VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS=sparse_mla_sm120_decode_dsv4
+  -e VLLM_DS41_L2_PREFETCH_WO_BANDS=17-32=10,33-64=0
+  -e VLLM_DS41_L2_PREFETCH_FFN_BANDS=33-64=0
+  -e VLLM_DS41_L2_PREFETCH_NEXT_BANDS=33-64=0
   -e TILELANG_CACHE_DIR=/root/.cache/tilelang
   -e TRITON_CACHE_DIR=/root/.cache/triton
   -e CUDA_CACHE_PATH=/root/.cache/nv/ComputeCache

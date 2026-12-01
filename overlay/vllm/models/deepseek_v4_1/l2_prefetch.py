@@ -117,6 +117,8 @@ def parse_row_bands(raw: str | None) -> tuple[tuple[int, int, int], ...]:
 # A malformed value stops the worker at import: a band that silently did not apply
 # would look like a budget that does nothing.
 WO_BANDS = parse_row_bands(os.getenv("VLLM_DS41_L2_PREFETCH_WO_BANDS"))
+FFN_BANDS = parse_row_bands(os.getenv("VLLM_DS41_L2_PREFETCH_FFN_BANDS"))
+NEXT_BANDS = parse_row_bands(os.getenv("VLLM_DS41_L2_PREFETCH_NEXT_BANDS"))
 
 
 class RowBandPlans:
@@ -176,6 +178,8 @@ def param_segments(name: str, owner: object, attrs: tuple[str, ...]) -> list[Seg
 
 
 def make_plan(segments: list[Segment], budget: int, device: torch.device):
+    if budget <= 0:
+        return None
     seen: set[int] = set()
     unique = []
     for segment in segments:
@@ -186,20 +190,41 @@ def make_plan(segments: list[Segment], budget: int, device: torch.device):
     return plan
 
 
-def make_wo_plan(segments: list[Segment], device: torch.device):
-    """The WO or COMP window's plan: ``BUDGET_WO``, and each row band's budget where
-    ``VLLM_DS41_L2_PREFETCH_WO_BANDS`` names one. Without bands this is ``make_plan``'s
-    plan itself."""
-    default = make_plan(segments, BUDGET_WO, device)
-    if not WO_BANDS:
+def _make_banded_plan(
+    segments: list[Segment],
+    default_budget: int,
+    bands: tuple[tuple[int, int, int], ...],
+    device: torch.device,
+):
+    default = make_plan(segments, default_budget, device)
+    if not bands:
         return default
     return RowBandPlans(
         default,
         [
             (first, last, make_plan(segments, budget, device))
-            for first, last, budget in WO_BANDS
+            for first, last, budget in bands
         ],
     )
+
+
+def make_wo_plan(segments: list[Segment], device: torch.device):
+    """The WO or COMP window's plan: ``BUDGET_WO``, and each row band's budget where
+    ``VLLM_DS41_L2_PREFETCH_WO_BANDS`` names one. Without bands this is ``make_plan``'s
+    plan itself."""
+    return _make_banded_plan(segments, BUDGET_WO, WO_BANDS, device)
+
+
+def make_ffn_plan(segments: list[Segment], device: torch.device):
+    """The FFN window's plan: ``BUDGET_FFN``, and each row band's budget where
+    ``VLLM_DS41_L2_PREFETCH_FFN_BANDS`` names one."""
+    return _make_banded_plan(segments, BUDGET_FFN, FFN_BANDS, device)
+
+
+def make_next_plan(segments: list[Segment], device: torch.device):
+    """The NEXT window's plan: ``BUDGET_NEXT``, and each row band's budget where
+    ``VLLM_DS41_L2_PREFETCH_NEXT_BANDS`` names one."""
+    return _make_banded_plan(segments, BUDGET_NEXT, NEXT_BANDS, device)
 
 
 def warmup() -> bool:

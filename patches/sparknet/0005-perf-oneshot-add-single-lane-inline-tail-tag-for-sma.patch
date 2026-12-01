@@ -1,0 +1,744 @@
+From dc8b1fe4bb29b5b5919c5a2ec8ef29460c8e295f Mon Sep 17 00:00:00 2001
+From: overnight <overnight@local>
+Date: Wed, 2 Dec 2026 01:37:53 +0900
+Subject: [PATCH 5/5] perf(oneshot): add single-lane inline tail-tag for small
+ 2-rank all-reduce
+
+---
+ sparknet/oneshot/_device.py           | 100 ++++++++++++++++++++-
+ sparknet/oneshot/_kernels.py          |   1 +
+ sparknet/oneshot/_oneshot_tilelang.py |  23 +++--
+ sparknet/oneshot/_roce_proxy.c        |  83 ++++++++++++++++-
+ sparknet/oneshot/runtime.py           |  60 +++++++++++--
+ tests/oneshot_sim/simulate.c          | 124 ++++++++++++++++++++++----
+ tests/test_oneshot_cpu.py             |  41 ++++++++-
+ 7 files changed, 398 insertions(+), 34 deletions(-)
+
+diff --git a/sparknet/oneshot/_device.py b/sparknet/oneshot/_device.py
+index 7ec8ec3..153c853 100644
+--- a/sparknet/oneshot/_device.py
++++ b/sparknet/oneshot/_device.py
+@@ -30,17 +30,21 @@ FUNCTIONS = (
+     "roce_atomic_add_relaxed_gpu_u32",
+     "roce_st_release_gpu_u32",
+     "roce_st_relaxed_sys_u32",
++    "roce_st_relaxed_sys_u64",
+     "roce_fence_sc_sys",
+     "roce_fence_sc_gpu",
+     "roce_wait_until_eq_acquire_sys",
++    "roce_wait_until_eq_acquire_sys_u64",
+     "roce_trap",
+     "roce_ptr",
+     "roce_copy_pack",
+     "roce_doorbell",
++    "roce_doorbell_allreduce",
+     "roce_doorbell_exchange",
+     "roce_wait_flags",
+     "roce_wait_device_eq",
+     "roce_wait_peers",
++    "roce_wait_peers_allreduce",
+     "roce_tail",
+     "roce_reduce_pack_f32",
+     "roce_reduce_pack_f16",
+@@ -67,6 +71,8 @@ _HEADER = r"""
+ // buffer arguments.
+ #define ROCE_PACK_BYTES 16
+ #define ROCE_MODE_EXCHANGE 0x80000000u
++#define ROCE_MODE_INLINE_TAIL 0x40000000u
++#define ROCE_INLINE_TAIL_MAGIC 0x7FF5D1A900000000ULL
+ 
+ typedef unsigned int roce_u32;
+ typedef unsigned char roce_byte;
+@@ -102,6 +108,10 @@ __device__ __forceinline__ void roce_st_relaxed_sys_u32(void *p, roce_u32 x) {
+     asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(x) : "memory");
+ }
+ 
++__device__ __forceinline__ void roce_st_relaxed_sys_u64(void *p, unsigned long long x) {
++    asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(p), "l"(x) : "memory");
++}
++
+ // Trace (SPARKNET_ROCE_TRACE): %globaltimer stamps into the op's record of the
+ // pinned trace file (sparknet.oneshot.trace).
+ __device__ __forceinline__ unsigned long long roce_globaltimer() {
+@@ -144,9 +154,11 @@ __device__ __forceinline__ void roce_fence_sc_sys() { asm volatile("fence.sc.sys
+ __device__ __forceinline__ void roce_fence_sc_gpu() { asm volatile("fence.sc.gpu;" ::: "memory"); }
+ 
+ // Control-record words beside the doorbell's: the wait timeout the host sets
+-// (microseconds), and the time a timed-out wait had waited.
++// (microseconds), the time a timed-out wait had waited, and the max byte size
++// eligible for single-lane inline tail-tag all-reduce.
+ #define ROCE_CTRL_TIMEOUT_US 28
+ #define ROCE_CTRL_WAITED_US 32
++#define ROCE_CTRL_INLINE_TAIL_MAX_BYTES 36
+ 
+ // Wait until the word at p equals expected (system scope). Returns 0 on a
+ // match, else the microseconds waited (at least 1) once the timeout in the
+@@ -174,6 +186,28 @@ __device__ __forceinline__ roce_u32 roce_wait_until_eq_acquire_sys(const void *p
+     }
+ }
+ 
++__device__ __forceinline__ roce_u32 roce_wait_until_eq_acquire_sys_u64(const void *p, unsigned long long expected,
++                                                                       const roce_byte *ctrl) {
++    unsigned long long start = 0ull, limit = 0ull;
++    for (roce_u32 polls = 1u;; polls++) {
++        unsigned long long seen;
++        asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(seen) : "l"(p) : "memory");
++        if (seen == expected) {
++            return 0u;
++        }
++        if ((polls & 63u) == 0u) {
++            unsigned long long now = roce_globaltimer();
++            if (start == 0ull) {
++                start = now;
++                limit = 1000ull * (unsigned long long)roce_ld_relaxed_sys_u32(ctrl + ROCE_CTRL_TIMEOUT_US);
++            } else if (now - start >= limit) {
++                roce_u32 waited = (roce_u32)((now - start) / 1000ull);
++                return waited == 0u ? 1u : waited;
++            }
++        }
++    }
++}
++
+ // Stop the GPU: a timed-out collective leaves this rank's data unusable, and
+ // nothing after it may run on it. The host reads the control record, which
+ // the caller wrote and fenced first.
+@@ -248,6 +282,19 @@ __device__ __forceinline__ roce_u32 roce_doorbell(void *stage_counter, roce_u32
+     return 0u;
+ }
+ 
++// Phase 2 (all-reduce): tag eligible small 2-rank ops with ROCE_MODE_INLINE_TAIL
++// using the launch-time scalar flag (zero extra pinned host memory loads).
++__device__ __forceinline__ roce_u32 roce_doorbell_allreduce(void *stage_counter, roce_u32 grid, roce_byte *ctrl,
++                                                            roce_u32 nbytes, roce_u32 seq, int inline_tail) {
++#if ROCE_WORLD == 2 && ROCE_NEIGHBOR_LANES == ROCE_HCA_COUNT
++    roce_u32 raw = inline_tail ? (nbytes | ROCE_MODE_INLINE_TAIL) : nbytes;
++#else
++    (void)inline_tail;
++    roce_u32 raw = nbytes;
++#endif
++    return roce_doorbell(stage_counter, grid, ctrl, raw, seq);
++}
++
+ // Phase 2 (reduce-scatter / exchange): publish per-peer chunk_bytes with the
+ // exchange mode bit set so the proxy sends each peer p its own slice at
+ // send[slot] + p * chunk_bytes.
+@@ -335,6 +382,57 @@ __device__ __forceinline__ void roce_wait_peers(int block, int tidx, const roce_
+     }
+ }
+ 
++__device__ __forceinline__ void roce_wait_peers_allreduce(int block, int tidx, const roce_byte *flags,
++                                                          roce_byte *recv, long long slot_bytes,
++                                                          roce_u32 nbytes, roce_u32 seq, roce_byte *ctrl,
++                                                          const void *rung, const void *arrival,
++                                                          int inline_tail,
++                                                          roce_byte *trace_record = nullptr) {
++    if (block == 0) {
++#if ROCE_WORLD == 2 && ROCE_NEIGHBOR_LANES == ROCE_HCA_COUNT
++        if (inline_tail) {
++            if (tidx == 0) {
++                roce_wait_device_eq(rung, seq, ctrl);
++                const int peer = 1 - ROCE_RANK;
++                const long long slot = (long long)(seq & 1u);
++                roce_byte *tail = recv + ((long long)peer * ROCE_SLOTS + slot) * slot_bytes + (long long)nbytes;
++                const unsigned long long expected = ((unsigned long long)seq) ^ ROCE_INLINE_TAIL_MAGIC;
++                roce_u32 waited = roce_wait_until_eq_acquire_sys_u64(tail, expected, ctrl);
++#if ROCE_TRACE
++                if (trace_record != nullptr && waited == 0u) {
++                    int lane = (int)(seq % (roce_u32)ROCE_HCA_COUNT);
++                    roce_trace_store(trace_record, ROCE_TRACE_W_FLAGS + peer * ROCE_HCA_COUNT + lane,
++                                     roce_globaltimer());
++                }
++#endif
++                if (waited != 0u) {
++                    int lane = (int)(seq % (roce_u32)ROCE_HCA_COUNT);
++                    roce_st_relaxed_sys_u32(ctrl + 12, (roce_u32)peer);
++                    roce_st_relaxed_sys_u32(ctrl + 24, (roce_u32)lane);
++                    roce_st_relaxed_sys_u32(ctrl + ROCE_CTRL_WAITED_US, waited);
++                    roce_fence_sc_sys();
++                    roce_st_relaxed_sys_u32(ctrl + 8, seq);
++                    roce_fence_sc_sys();
++                    roce_trap();
++                }
++                roce_st_relaxed_sys_u64(tail, 0ull);
++            }
++        } else if (tidx < ROCE_WORLD * ROCE_HCA_COUNT) {
++            roce_wait_device_eq(rung, seq, ctrl);
++            roce_wait_flags(tidx, flags, seq, ctrl, trace_record);
++        }
++#else
++        (void)recv; (void)slot_bytes; (void)nbytes; (void)inline_tail;
++        if (tidx < ROCE_WORLD * ROCE_HCA_COUNT) {
++            roce_wait_device_eq(rung, seq, ctrl);
++            roce_wait_flags(tidx, flags, seq, ctrl, trace_record);
++        }
++#endif
++    } else if (tidx == 0) {
++        roce_wait_device_eq(arrival, seq, ctrl);
++    }
++}
++
+ // Phase 5: the last block to finish publishes the next epoch; returns 1 in
+ // that block.
+ __device__ __forceinline__ roce_u32 roce_tail(void *tail_counter, roce_u32 grid, void *epoch, roce_u32 seq) {
+diff --git a/sparknet/oneshot/_kernels.py b/sparknet/oneshot/_kernels.py
+index 448883f..1ac9b7f 100644
+--- a/sparknet/oneshot/_kernels.py
++++ b/sparknet/oneshot/_kernels.py
+@@ -53,6 +53,7 @@ class Launch:
+     copy_self: int = 0  # exchange / all-to-all: copy this rank's own block into output
+     num_stages: int = 1  # number of pipeline stages in one kernel launch
+     stage_packs: int = 0  # max 16-byte packs per stage (0 = size_packs)
++    inline_tail: int = 0  # 1 when 2-rank direct all-reduce uses single-lane inline 8-byte tail tag
+ 
+ 
+ def kernel_setting_problems(environ: Mapping[str, str]) -> list[str]:
+diff --git a/sparknet/oneshot/_oneshot_tilelang.py b/sparknet/oneshot/_oneshot_tilelang.py
+index 952d9f9..caa4711 100644
+--- a/sparknet/oneshot/_oneshot_tilelang.py
++++ b/sparknet/oneshot/_oneshot_tilelang.py
+@@ -103,6 +103,7 @@ def _build(dtype_name: str, world_size: int, rank: int, threads: int, slots: int
+             arrival_index: T.int32,
+             grid_x: T.int32,
+             trace_base: T.int64,
++            inline_tail: T.int32,
+         ):
+             with T.Kernel(grid_x, threads=threads) as bx:
+                 T.annotate_min_blocks_per_sm(resident)
+@@ -140,24 +141,33 @@ def _build(dtype_name: str, world_size: int, rank: int, threads: int, slots: int
+                 # 2. the last block to finish staging rings the proxy doorbell
+                 if tx == 0:
+                     rang = T.alloc_var(T.uint32)
+-                    rang = T.call_extern("roce_doorbell", T.address_of(counters[stage_index]), T.cast(grid_x, T.uint32),
+-                                         T.call_extern("roce_ptr", region_base + T.cast(ctrl_off, T.int64), dtype="handle"), T.cast(nbytes, T.uint32), seq, dtype=T.uint32)
++                    rang = T.call_extern("roce_doorbell_allreduce", T.address_of(counters[stage_index]), T.cast(grid_x, T.uint32),
++                                         T.call_extern("roce_ptr", region_base + T.cast(ctrl_off, T.int64), dtype="handle"),
++                                         T.cast(nbytes, T.uint32), seq, inline_tail, dtype=T.uint32)
+                     if rang != T.uint32(0):
+                         T.call_extern("roce_st_release_gpu_u32", T.address_of(counters[rung_index]), seq, dtype="handle")
+                         if traced:
+                             T.call_extern("roce_trace_stamp", trace_base, seq, w_doorbell, dtype="handle")
+                 # PDL: let dependents launch; they read out only after their own pdl_sync
+                 T.pdl_trigger()
+-                # 3. block 0 waits for every peer's payload-stripe flags, the other blocks for block 0
++                # 3. block 0 waits for every peer's payload-stripe flags (or inline tail), the other blocks for block 0
+                 if traced:
+-                    T.call_extern("roce_wait_peers", bx, tx, T.call_extern("roce_ptr", region_base + T.cast(flag_off, T.int64), dtype="handle"), seq,
++                    T.call_extern("roce_wait_peers_allreduce", bx, tx,
++                                  T.call_extern("roce_ptr", region_base + T.cast(flag_off, T.int64), dtype="handle"),
++                                  T.call_extern("roce_ptr", region_base + T.cast(recv_off, T.int64), dtype="handle"),
++                                  T.cast(slot_bytes, T.int64), T.cast(nbytes, T.uint32), seq,
+                                   T.call_extern("roce_ptr", region_base + T.cast(ctrl_off, T.int64), dtype="handle"),
+                                   T.address_of(counters[rung_index]), T.address_of(counters[arrival_index]),
++                                  inline_tail,
+                                   T.call_extern("roce_trace_record_if", trace_base, seq, T.cast(bx == 0, T.int32), dtype="handle"), dtype="handle")
+                 else:
+-                    T.call_extern("roce_wait_peers", bx, tx, T.call_extern("roce_ptr", region_base + T.cast(flag_off, T.int64), dtype="handle"), seq,
++                    T.call_extern("roce_wait_peers_allreduce", bx, tx,
++                                  T.call_extern("roce_ptr", region_base + T.cast(flag_off, T.int64), dtype="handle"),
++                                  T.call_extern("roce_ptr", region_base + T.cast(recv_off, T.int64), dtype="handle"),
++                                  T.cast(slot_bytes, T.int64), T.cast(nbytes, T.uint32), seq,
+                                   T.call_extern("roce_ptr", region_base + T.cast(ctrl_off, T.int64), dtype="handle"),
+-                                  T.address_of(counters[rung_index]), T.address_of(counters[arrival_index]), dtype="handle")
++                                  T.address_of(counters[rung_index]), T.address_of(counters[arrival_index]),
++                                  inline_tail, dtype="handle")
+                 T.sync_threads()
+                 if bx == 0:
+                     if tx == 0:
+@@ -239,6 +249,7 @@ def get_launcher(
+             int(launch.flag_off), int(launch.send_off), int(launch.ctrl_off), int(launch.slot_bytes),
+             int(launch.stage_index), int(launch.tail_index), int(launch.rung_index),
+             int(launch.arrival_index), int(launch.grid_x), int(launch.trace_base),
++            int(launch.inline_tail),
+         )
+ 
+     _PREPARED_LAUNCHERS.add(process_key)
+diff --git a/sparknet/oneshot/_roce_proxy.c b/sparknet/oneshot/_roce_proxy.c
+index bd742f5..69f92bf 100644
+--- a/sparknet/oneshot/_roce_proxy.c
++++ b/sparknet/oneshot/_roce_proxy.c
+@@ -66,6 +66,9 @@
+ // Control-record word (uint32) holding the collective wait timeout in
+ // microseconds, set by the host runtime (runtime.CTRL_TIMEOUT_WORD).
+ #define ROCE_CTRL_TIMEOUT_WORD 7
++// Control-record word (uint32) holding the max byte size eligible for
++// single-lane inline 8-byte tail-tag all-reduce (world == 2, direct).
++#define ROCE_CTRL_INLINE_TAIL_MAX_WORD 9
+ #define ROCE_PORT 1
+ #define ROCE_SEND_DEPTH 256
+ #define ROCE_ABI_VERSION 10
+@@ -76,6 +79,13 @@
+ // flag[m][slot][fragment]) on hop 1 and forwarded into opp's recv[rank][slot]
+ // on hop 2, so the GPU flag wait is unchanged.
+ #define ROCE_MODE_EXCHANGE 0x80000000u
++// Bit 30 of the doorbell byte count: 2-rank direct all-reduce using a single
++// RDMA write carrying the 64B-aligned payload plus an 8-byte completion tag
++// at offset nbytes, eliminating the separate flag WQE and second HCA stripe.
++#define ROCE_MODE_INLINE_TAIL 0x40000000u
++// High 32 bits of the 8-byte inline tail tag (IEEE-754 NaN pattern, never
++// produced by valid float32/bf16/fp16 tensor payloads).
++#define ROCE_INLINE_TAIL_MAGIC 0x7FF5D1A900000000ULL
+ // Model graphs leave sub-millisecond gaps between collectives.  Keep the
+ // proxy hot across those gaps; sleeping there adds one scheduler wakeup to
+ // every collective on the graph's critical path.
+@@ -1130,17 +1140,84 @@ static inline int relay_both_directions(roce_ctx_t *c, uint32_t seq, uint32_t nb
+     return relay_both_directions_mode(c, seq, nbytes, 0);
+ }
+ 
++static int post_inline_tail_peer(roce_ctx_t *c, uint32_t seq, uint32_t nbytes,
++                                 int p, uint8_t *send) {
++    uint32_t slot = seq & 1u;
++    int width = peer_width(c->world, c->rank, p, c->n_stripes);
++    int lane = (int)(seq % (uint32_t)width);
++    int h = c->route_hca[p][lane];
++    roce_hca_t *hca = &c->hca[h];
++    while (hca->outstanding[p] >= ROCE_SEND_DEPTH / 4) {
++        if (drain_cq(c, h) != 0) {
++            return -1;
++        }
++        if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
++            snprintf(c->err, sizeof(c->err),
++                     "RoCE proxy stopped with %u writes outstanding to rank %d",
++                     hca->outstanding[p], p);
++            return -1;
++        }
++    }
++    uint64_t tail = ((uint64_t)seq) ^ ROCE_INLINE_TAIL_MAGIC;
++    __atomic_store_n((uint64_t *)(void *)(send + nbytes), tail, __ATOMIC_RELEASE);
++#if defined(__aarch64__)
++    __asm__ volatile("dmb oshst" ::: "memory");
++#elif defined(__x86_64__)
++    __asm__ volatile("sfence" ::: "memory");
++#else
++    __sync_synchronize();
++#endif
++    uint32_t total_bytes = nbytes + 8u;
++    struct ibv_sge sge = {
++        .addr = (uint64_t)(uintptr_t)send,
++        .length = total_bytes,
++        .lkey = hca->mr->lkey,
++    };
++    struct ibv_send_wr wr;
++    memset(&wr, 0, sizeof(wr));
++    wr.wr_id = (uint64_t)p;
++    wr.sg_list = &sge;
++    wr.num_sge = 1;
++    wr.opcode = IBV_WR_RDMA_WRITE;
++    wr.send_flags = IBV_SEND_SIGNALED;
++    wr.wr.rdma.remote_addr =
++        c->peer_addr[p] + c->recv_off +
++        ((uint64_t)c->rank * ROCE_SLOTS + slot) * c->slot_bytes;
++    wr.wr.rdma.rkey = c->peer_rkey[lane][p];
++    struct ibv_send_wr *bad = NULL;
++    int rc = ibv_post_send(hca->qp[p], &wr, &bad);
++    if (rc != 0) {
++        set_err(c, "ibv_post_send", rc);
++        return -1;
++    }
++    hca->outstanding[p] += 1;
++    hca->bytes_posted += total_bytes;
++    return 0;
++}
++
+ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
+     int exchange = (raw_nbytes & ROCE_MODE_EXCHANGE) != 0;
+-    uint32_t nbytes = raw_nbytes & ~ROCE_MODE_EXCHANGE;
++    int inline_tail = (raw_nbytes & ROCE_MODE_INLINE_TAIL) != 0;
++    uint32_t nbytes = raw_nbytes & ~(ROCE_MODE_EXCHANGE | ROCE_MODE_INLINE_TAIL);
+     size_t required = exchange ? (size_t)c->world * (size_t)nbytes : (size_t)nbytes;
+-    if (nbytes == 0 || nbytes % 16 != 0 || required > c->slot_bytes) {
++    if (inline_tail) {
++        if (exchange || c->world != 2 || c->ring4 != 0 || nbytes == 0 ||
++            (nbytes % 64u) != 0 || (size_t)nbytes + 8 > c->slot_bytes) {
++            snprintf(c->err, sizeof(c->err),
++                     "invalid RoCE inline-tail payload size %u (world %d, ring4 %d, slot %zu)",
++                     nbytes, c->world, c->ring4, c->slot_bytes);
++            return -1;
++        }
++    } else if (nbytes == 0 || nbytes % 16 != 0 || required > c->slot_bytes) {
+         snprintf(c->err, sizeof(c->err), "invalid RoCE payload size %u (slot %zu)", nbytes, c->slot_bytes);
+         return -1;
+     }
+     uint32_t slot = seq & 1u;
+     uint8_t *send = c->region + c->send_off + (size_t)slot * c->slot_bytes;
+-    if (c->mesh_rotate) {
++    if (inline_tail) {
++        int p = 1 - c->rank;
++        if (post_inline_tail_peer(c, seq, nbytes, p, send) != 0) return -1;
++    } else if (c->mesh_rotate) {
+         // Equal byte striping is independent of submission order. Give each
+         // HCA one write before the next round; rotate first HCA and class.
+         int opposite = (c->rank + 2) % c->world;
+diff --git a/sparknet/oneshot/runtime.py b/sparknet/oneshot/runtime.py
+index 716e330..7ea2340 100644
+--- a/sparknet/oneshot/runtime.py
++++ b/sparknet/oneshot/runtime.py
+@@ -77,9 +77,12 @@ DEFAULT_TIMEOUT_MS = 10_000
+ # The control record holds the timeout in microseconds as an int32 word.
+ MAX_TIMEOUT_MS = (2**31 - 1) // 1000
+ # Control-record words (int32) beside the doorbell's: the timeout the host
+-# sets, and the time a timed-out wait had waited (both microseconds).
++# sets, the time a timed-out wait had waited (both microseconds), and the max
++# byte size eligible for single-lane inline 8-byte tail-tag all-reduce.
+ CTRL_TIMEOUT_WORD = 7
+ CTRL_WAITED_WORD = 8
++CTRL_INLINE_TAIL_MAX_WORD = 9
++DEFAULT_SINGLE_LANE_MAX_BYTES = 12288
+ # Replaced settings, refused with the reason instead of being ignored.
+ REMOVED_SETTINGS = {
+     "SPARKNET_ROCE_SPIN_LIMIT": "it counted polls; sparknet 0.4.0 times waits in "
+@@ -147,9 +150,38 @@ ENV_PEER_HCAS = ("SPARKNET_ROCE_PEER_HCAS",)
+ ENV_TIMEOUT_MS = ("SPARKNET_ROCE_TIMEOUT_MS",)
+ ENV_TOPOLOGY = ("SPARKNET_ROCE_TOPOLOGY",)
+ ENV_DISPATCH = ("SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES",)
++ENV_INLINE_TAIL = ("SPARKNET_ROCE_INLINE_TAIL",)
++ENV_SINGLE_LANE_MAX = ("SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES",)
+ TOPOLOGIES = ("direct", "ring4", "mesh4")
+ 
+ 
++def _resolve_inline_tail_max_bytes(world_size: int, topology: str, slot_bytes: int) -> int:
++    """Max payload bytes for 2-rank direct single-lane inline tail-tag all-reduce (0 = off)."""
++    raw_enable = os.getenv(ENV_INLINE_TAIL[0])
++    if raw_enable is not None and raw_enable != "":
++        if raw_enable not in ("0", "1"):
++            raise ValueError(f"{ENV_INLINE_TAIL[0]} must be 0 or 1, got {raw_enable!r}")
++        if raw_enable == "0":
++            return 0
++    raw_limit = os.getenv(ENV_SINGLE_LANE_MAX[0])
++    if raw_limit is None or raw_limit == "":
++        limit = DEFAULT_SINGLE_LANE_MAX_BYTES
++    else:
++        try:
++            limit = int(raw_limit, 0)
++        except ValueError as exc:
++            raise ValueError(
++                f"{ENV_SINGLE_LANE_MAX[0]} must be a non-negative 64-byte-aligned integer, got {raw_limit!r}"
++            ) from exc
++    if limit < 0 or (limit % 64) != 0:
++        raise ValueError(
++            f"{ENV_SINGLE_LANE_MAX[0]} must be a non-negative 64-byte-aligned integer, got {limit}"
++        )
++    if limit == 0 or int(world_size) != 2 or topology != "direct" or int(slot_bytes) < 128:
++        return 0
++    return min(limit, int(slot_bytes) - 64)
++
++
+ def _removed_setting_problems(environ: Mapping[str, str]) -> list[str]:
+     """One message per replaced setting still present in ``environ``."""
+ 
+@@ -565,15 +597,17 @@ class RoceOneshotAllReduce:
+         self._ctrl_base = host_ptr + self._layout.ctrl_off
+         # ctrl record: seq, nbytes, error seq, missing peer, nbytes per slot
+         # (the proxy uses these when it has to catch up), the missing HCA,
+-        # the wait timeout (host-written) and the time a timed-out wait waited.
++        # the wait timeout (host-written), the time a timed-out wait waited,
++        # and the single-lane inline-tail max byte threshold (host-written).
+         self._ctrl_words = self._region[
+-            self._layout.ctrl_off : self._layout.ctrl_off + 4 * (CTRL_WAITED_WORD + 1)
++            self._layout.ctrl_off : self._layout.ctrl_off + 4 * (CTRL_INLINE_TAIL_MAX_WORD + 1)
+         ].view(torch.int32)
+         self._error_word = self._ctrl_words[2:3]
+         # numpy view of the control words: reading it costs nanoseconds, so the
+         # health check before and after every launch stays off the profile.
+         self._ctrl_np = self._ctrl_words.numpy()
+         self._ctrl_np[CTRL_TIMEOUT_WORD] = 1000 * self.timeout_ms
++        self.inline_tail_max_bytes = 0
+         self._epoch_address = self._counters.data_ptr()
+ 
+         error: Optional[str] = None
+@@ -583,6 +617,10 @@ class RoceOneshotAllReduce:
+         try:
+             # Inside the collective report: a node's own subnet map can be wrong.
+             self.gid_networks = _gid_networks(self.hca_names, _subnets_from_env())
++            self.inline_tail_max_bytes = _resolve_inline_tail_max_bytes(
++                self.world_size, self.topology, slot_bytes
++            )
++            self._ctrl_np[CTRL_INLINE_TAIL_MAX_WORD] = self.inline_tail_max_bytes
+             # Dispatch is independent of registered capacity. vLLM also uses
+             # max_size for its sequence-parallel execution threshold.
+             self.dispatch_max_bytes = _env_int(*ENV_DISPATCH, default=self.max_size)
+@@ -626,6 +664,7 @@ class RoceOneshotAllReduce:
+             "flag_stride": self._layout.flag_stride,
+             "max_size": self.max_size,
+             "dispatch_max_bytes": self.dispatch_max_bytes,
++            "inline_tail_max_bytes": self.inline_tail_max_bytes,
+             "max_gather_bytes": self.max_gather_bytes,
+             "timeout_ms": self.timeout_ms,
+             "threads": self._threads,
+@@ -676,12 +715,13 @@ class RoceOneshotAllReduce:
+             raise RuntimeError("RoCE all-reduce connect failed: " + "; ".join(failures))
+         if self.rank == 0:
+             logger.info(
+-                "one-shot collectives ready: world=%d hcas=%s stripes=%d gids=%s max_size=%d traffic_class=%d",
++                "one-shot collectives ready: world=%d hcas=%s stripes=%d gids=%s max_size=%d inline_tail_max=%d traffic_class=%d",
+                 self.world_size,
+                 ",".join(self.hca_names),
+                 self.stripe_count,
+                 ",".join(f"{name}:{index}" for name, index in zip(self.hca_names, self.gid_indices, strict=True)),
+                 self.max_size,
++                self.inline_tail_max_bytes,
+                 self._proxy.traffic_class,
+             )
+ 
+@@ -917,6 +957,7 @@ class RoceOneshotAllReduce:
+         num_stages: int = 1,
+         stage_packs: int = 0,
+         max_blocks: int = 0,
++        inline_tail: int = 0,
+     ) -> Launch:
+         """The family-neutral description of one collective launch."""
+         size_packs = nbytes // PACK_BYTES
+@@ -935,7 +976,7 @@ class RoceOneshotAllReduce:
+             grid_x=grid_blocks, row_packs=row_packs, trace_base=self._trace_base,
+             src_peer_packs=src_peer_packs, dst_peer_packs=dst_peer_packs,
+             total_src_packs=total_src_packs, valid_out_packs=valid_out_packs, copy_self=copy_self,
+-            num_stages=num_stages, stage_packs=stage_packs,
++            num_stages=num_stages, stage_packs=stage_packs, inline_tail=inline_tail,
+         )
+ 
+     def prepare(
+@@ -1072,7 +1113,13 @@ class RoceOneshotAllReduce:
+                     else self._aligned_scratch(1, out)
+                 )
+                 self._order_stream(capturing)
+-                launcher(self._launch(src, dst, nbytes))
++                use_inline_tail = int(
++                    self.inline_tail_max_bytes > 0
++                    and nbytes <= self.inline_tail_max_bytes
++                    and (nbytes & 63) == 0
++                    and nbytes + 8 <= self._slot_bytes
++                )
++                launcher(self._launch(src, dst, nbytes, inline_tail=use_inline_tail))
+                 if dst is not out:
+                     out.copy_(dst)
+                 self._mark_stream(capturing)
+@@ -1798,6 +1845,7 @@ class RoceOneshotAllReduce:
+             "stripe_count": self.stripe_count,
+             "max_size": self.max_size,
+             "dispatch_max_bytes": self.dispatch_max_bytes,
++            "inline_tail_max_bytes": self.inline_tail_max_bytes,
+             "max_gather_bytes": self.max_gather_bytes,
+             "slot_bytes": self._slot_bytes,
+             "epoch": int(self._counters[0].item()),
+diff --git a/tests/oneshot_sim/simulate.c b/tests/oneshot_sim/simulate.c
+index bd49a37..6419164 100644
+--- a/tests/oneshot_sim/simulate.c
++++ b/tests/oneshot_sim/simulate.c
+@@ -47,17 +47,34 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr
+     } else if (ring4 == 0) {
+         struct ibv_send_wr *last = wr;
+         while (last->next) last = last->next;
+-        uint32_t seq;
+-        memcpy(&seq, (void *)(uintptr_t)last->sg_list->addr, sizeof(seq));
+-        int r = qp->source;
+-        unsigned per_op = (unsigned)((world - 1) * stripes);
+-        if (!posted_in_round[r] || posted_seq[r] != seq) {
+-            assert(!posted_in_round[r] || posted_in_round[r] == per_op);
+-            posted_seq[r] = seq; posted_in_round[r] = 0;
++        if (!(last->send_flags & IBV_SEND_INLINE)) {
++            assert(wr->next == NULL);
++            assert(world == 2);
++            assert(wr->sg_list->length >= 64 + 8 && ((wr->sg_list->length - 8) % 64) == 0);
++            uint64_t tail;
++            memcpy(&tail, (const uint8_t *)(uintptr_t)wr->sg_list->addr + wr->sg_list->length - 8, sizeof(tail));
++            assert((tail & 0xFFFFFFFF00000000ULL) == ROCE_INLINE_TAIL_MAGIC);
++            uint32_t seq = (uint32_t)(tail ^ ROCE_INLINE_TAIL_MAGIC);
++            int r = qp->source;
++            int expected_lane = (int)(seq % (uint32_t)stripes);
++            assert(qp->dest == 1 - r);
++            assert(qp->hca == ranks[r]->route_hca[qp->dest][expected_lane]);
++            assert(!posted_in_round[r] || posted_in_round[r] == (unsigned)((world - 1) * stripes));
++            posted_seq[r] = seq;
++            posted_in_round[r] = 0;
++        } else {
++            uint32_t seq;
++            memcpy(&seq, (void *)(uintptr_t)last->sg_list->addr, sizeof(seq));
++            int r = qp->source;
++            unsigned per_op = (unsigned)((world - 1) * stripes);
++            if (!posted_in_round[r] || posted_seq[r] != seq) {
++                assert(!posted_in_round[r] || posted_in_round[r] == per_op);
++                posted_seq[r] = seq; posted_in_round[r] = 0;
++            }
++            unsigned ordinal = posted_in_round[r]++;
++            assert(ordinal < per_op);
++            assert(qp->dest == (r + 1 + (int)(ordinal / (unsigned)stripes)) % world);
+         }
+-        unsigned ordinal = posted_in_round[r]++;
+-        assert(ordinal < per_op);
+-        assert(qp->dest == (r + 1 + (int)(ordinal / (unsigned)stripes)) % world);
+     }
+     pthread_mutex_lock(&lock);
+     for (; wr; wr = wr->next) {
+@@ -201,16 +218,17 @@ static void setup(uint32_t seed) {
+     }
+     roce_blob_t blobs[4];
+     for(int r=0;r<world;r++) assert(!roce_local_blob(ranks[r], &blobs[r], sizeof(blobs[r])));
+-    blobs[2].abi--;
++    int check_rank = world - 1;
++    blobs[check_rank].abi--;
+     assert(roce_connect(ranks[0],blobs,sizeof(blobs))==-1);
+-    blobs[2].abi++;
++    blobs[check_rank].abi++;
+     // Mixed geometry must be rejected, including the rank without a direct QP.
+-    blobs[2].ring4 ^= 1;
++    blobs[check_rank].ring4 ^= 1;
+     assert(roce_connect(ranks[0],blobs,sizeof(blobs))==-1);
+-    blobs[2].ring4 ^= 1;
+-    blobs[2].mesh_rotate ^= 1;
++    blobs[check_rank].ring4 ^= 1;
++    blobs[check_rank].mesh_rotate ^= 1;
+     assert(roce_connect(ranks[0],blobs,sizeof(blobs))==-1);
+-    blobs[2].mesh_rotate ^= 1;
++    blobs[check_rank].mesh_rotate ^= 1;
+     for(int r=0;r<world;r++) assert(!roce_connect(ranks[r],blobs,sizeof(blobs)));
+ }
+ static void cleanup(void) {
+@@ -564,8 +582,82 @@ static void placement(void) {
+ #endif
+ }
+ 
++static void inline_tail_world2(unsigned count, uint32_t seed) {
++    // 2-rank direct all-reduce mixing single-lane inline-tail ops (<= 1024 B,
++    // 64B-aligned) with normal multi-lane ops (16, 48, 2048, 4096 B) plus
++    // proxy pause/catch-up and uint32 wraparound.
++    const unsigned sizes[] = {64, 16, 128, 48, 512, 2048, 1024, 4096};
++    const unsigned inline_limit = 1024;
++    world = 2; ring4 = 0; rotate = 0; exchange_mode = 0;
++    setup(seed);
++    // Reject invalid inline-tail sizes/flags cleanly.
++    atomic_store(&ranks[0]->running, 1);
++    assert(post_op(ranks[0], 1, 48u | ROCE_MODE_INLINE_TAIL) == -1);
++    assert(post_op(ranks[0], 1, 4096u | ROCE_MODE_INLINE_TAIL) == -1);
++    assert(post_op(ranks[0], 1, 64u | ROCE_MODE_INLINE_TAIL | ROCE_MODE_EXCHANGE) == -1);
++    atomic_store(&ranks[0]->running, 0);
++
++    uint32_t next[2]; unsigned done[2] = {0}; int active[2] = {0};
++    for (int r = 0; r < 2; r++) { next[r] = seed + 1; assert(!roce_start(ranks[r])); }
++    roce_stop(ranks[0]);
++    int resumed = 0;
++    unsigned remaining = count * 2;
++    while (remaining) {
++        progress();
++        uint32_t *doorbell = (uint32_t *)(ranks[0]->region + ranks[0]->ctrl_off);
++        if (!resumed && __atomic_load_n(doorbell, __ATOMIC_ACQUIRE) == seed + 2) {
++            assert(!roce_start(ranks[0])); resumed = 1;
++        }
++        for (int r = 0; r < 2; r++) {
++            roce_ctx_t *c = ranks[r]; assert(!roce_failed(c));
++            uint32_t seq = next[r];
++            unsigned bytes = sizes[seq % 8];
++            int use_inline = (bytes <= inline_limit && (bytes % 64) == 0 && bytes + 8 <= c->slot_bytes);
++            if (!active[r] && done[r] < count && random_u32() % 4 == 0) {
++                uint8_t *send = c->region + c->send_off + (seq & 1u) * c->slot_bytes;
++                for (unsigned i = 0; i < bytes; i++) send[i] = pattern(r, seq, i);
++                uint32_t *ctrl = (uint32_t *)(c->region + c->ctrl_off);
++                uint32_t raw = use_inline ? (bytes | ROCE_MODE_INLINE_TAIL) : bytes;
++                __atomic_store_n(&ctrl[4 + (seq & 1u)], raw, __ATOMIC_RELEASE);
++                __atomic_store_n(ctrl, seq, __ATOMIC_RELEASE);
++                active[r] = 1;
++            }
++            if (active[r]) {
++                int peer = 1 - r;
++                uint8_t *recv = c->region + c->recv_off + ((size_t)peer * 2 + (seq & 1u)) * c->slot_bytes;
++                int ready = 1;
++                if (use_inline) {
++                    uint64_t expected = ((uint64_t)seq) ^ ROCE_INLINE_TAIL_MAGIC;
++                    uint64_t seen = __atomic_load_n((uint64_t *)(void *)(recv + bytes), __ATOMIC_ACQUIRE);
++                    ready = (seen == expected);
++                    if (ready) {
++                        __atomic_store_n((uint64_t *)(void *)(recv + bytes), 0ULL, __ATOMIC_RELAXED);
++                    }
++                } else {
++                    for (int l = 0; l < stripes; l++)
++                        ready &= __atomic_load_n(flag(c, peer, seq, l), __ATOMIC_ACQUIRE) == seq;
++                }
++                if (ready) {
++                    for (unsigned i = 0; i < bytes; i++) assert(recv[i] == pattern(peer, seq, i));
++                    done[r]++; next[r]++; active[r] = 0; remaining--;
++                }
++            }
++        }
++    }
++    for (int i = 0; i < 1000; i++) progress();
++    // Both HCAs must be exercised when stripes == 2.
++    if (stripes == 2) {
++        for (int r = 0; r < 2; r++) {
++            assert(ranks[r]->hca[0].bytes_posted > 0 && ranks[r]->hca[1].bytes_posted > 0);
++        }
++    }
++    cleanup();
++}
++
+ int main(void) {
+     for(stripes=1;stripes<=2;stripes++) {
++        inline_tail_world2(1000, 0);
++        inline_tail_world2(400, UINT32_MAX - 100);
+         world=3;ring4=0;run(1000,0);
+         exchange_mode=1;run(500,0);exchange_mode=0;
+         world=4;ring4=1;run(3000,0);run(1000,UINT32_MAX-100);
+diff --git a/tests/test_oneshot_cpu.py b/tests/test_oneshot_cpu.py
+index 8bce85b..1f24973 100644
+--- a/tests/test_oneshot_cpu.py
++++ b/tests/test_oneshot_cpu.py
+@@ -363,7 +363,8 @@ class FailStopTest(unittest.TestCase):
+ 
+     def _runtime_constants(self) -> dict:
+         tree = ast.parse((ROCE / "runtime.py").read_text())
+-        names = {"DEFAULT_TIMEOUT_MS", "MAX_TIMEOUT_MS", "CTRL_TIMEOUT_WORD", "CTRL_WAITED_WORD", "REMOVED_SETTINGS"}
++        names = {"DEFAULT_TIMEOUT_MS", "MAX_TIMEOUT_MS", "CTRL_TIMEOUT_WORD", "CTRL_WAITED_WORD",
++                 "CTRL_INLINE_TAIL_MAX_WORD", "DEFAULT_SINGLE_LANE_MAX_BYTES", "REMOVED_SETTINGS"}
+         body = [n for n in tree.body if isinstance(n, ast.Assign) and any(
+             isinstance(target, ast.Name) and target.id in names for target in n.targets)]
+         namespace: dict = {}
+@@ -376,12 +377,48 @@ class FailStopTest(unittest.TestCase):
+         const = self._runtime_constants()
+         proxy = (ROCE / "_roce_proxy.c").read_text()
+         self.assertIn(f"#define ROCE_CTRL_TIMEOUT_WORD {const['CTRL_TIMEOUT_WORD']}\n", proxy)
++        self.assertIn(f"#define ROCE_CTRL_INLINE_TAIL_MAX_WORD {const['CTRL_INLINE_TAIL_MAX_WORD']}\n", proxy)
+         device = (ROCE / "_device.py").read_text()
+         self.assertIn(f"#define ROCE_CTRL_TIMEOUT_US {4 * const['CTRL_TIMEOUT_WORD']}\n", device)
+         self.assertIn(f"#define ROCE_CTRL_WAITED_US {4 * const['CTRL_WAITED_WORD']}\n", device)
++        self.assertIn(f"#define ROCE_CTRL_INLINE_TAIL_MAX_BYTES {4 * const['CTRL_INLINE_TAIL_MAX_WORD']}\n", device)
+         # Words 0-6 are the doorbell's and the timeout record's; the region holds 32.
+         self.assertGreater(const["CTRL_TIMEOUT_WORD"], 6)
+-        self.assertLess(4 * (const["CTRL_WAITED_WORD"] + 1), 128 + 1)
++        self.assertLess(4 * (const["CTRL_INLINE_TAIL_MAX_WORD"] + 1), 128 + 1)
++
++    def test_inline_tail_threshold_resolution(self):
++        const = self._runtime_constants()
++        ns = _functions(ROCE / "runtime.py", {"_resolve_inline_tail_max_bytes"}, dict(
++            const, os=os,
++            ENV_INLINE_TAIL=("SPARKNET_ROCE_INLINE_TAIL",),
++            ENV_SINGLE_LANE_MAX=("SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES",),
++        ))
++        resolve = ns["_resolve_inline_tail_max_bytes"]
++        saved = {k: os.environ.pop(k, None) for k in ("SPARKNET_ROCE_INLINE_TAIL", "SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES")}
++        try:
++            self.assertEqual(resolve(2, "direct", 65536), 12288)
++            self.assertEqual(resolve(2, "direct", 4096), 4032)
++            self.assertEqual(resolve(4, "direct", 65536), 0)
++            self.assertEqual(resolve(4, "ring4", 65536), 0)
++            os.environ["SPARKNET_ROCE_INLINE_TAIL"] = "0"
++            self.assertEqual(resolve(2, "direct", 65536), 0)
++            os.environ["SPARKNET_ROCE_INLINE_TAIL"] = "1"
++            os.environ["SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES"] = "16384"
++            self.assertEqual(resolve(2, "direct", 65536), 16384)
++            os.environ["SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES"] = "0"
++            self.assertEqual(resolve(2, "direct", 65536), 0)
++            os.environ["SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES"] = "100"
++            with self.assertRaises(ValueError):
++                resolve(2, "direct", 65536)
++            os.environ["SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES"] = "32768"
++            os.environ["SPARKNET_ROCE_INLINE_TAIL"] = "maybe"
++            with self.assertRaises(ValueError):
++                resolve(2, "direct", 65536)
++        finally:
++            for k, v in saved.items():
++                os.environ.pop(k, None)
++                if v is not None:
++                    os.environ[k] = v
+ 
+     def test_timeout_is_milliseconds_within_the_record(self):
+         const = self._runtime_constants()
+-- 
+2.47.3
+

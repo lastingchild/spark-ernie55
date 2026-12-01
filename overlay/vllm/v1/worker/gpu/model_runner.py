@@ -37,6 +37,7 @@ from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.distributed.communication_op import tensor_model_parallel_all_to_all_rows
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
@@ -2925,6 +2926,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 assert output.num_sampled is not None
                 assert output.num_rejected is not None
                 return output, output.num_sampled, output.num_rejected
+            if self._verifies_controls_row_sharded(
+                sample_hidden_states, input_batch, grammar_output, sink_flags
+            ):
+                output = self._verify_controls_row_sharded(
+                    sample_hidden_states, input_batch
+                )
+                assert output.num_sampled is not None
+                assert output.num_rejected is not None
+                return output, output.num_sampled, output.num_rejected
             logits = self.model.compute_logits(sample_hidden_states)
 
         if grammar_output is not None:
@@ -3294,6 +3304,34 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         if num_draft_steps > 0
                         else (self.rejection_sampler.num_speculative_steps,)
                     )
+                ),
+                dead_rows=dead_rows,
+            )
+        if (
+            self.rejection_sampler is not None
+            and self._row_shard_ctrl_verify_available()
+        ):
+            assert head is not None and processor is not None
+            from vllm.v1.worker.gpu.spec_decode.tilelang_rejection import (
+                register_row_shard_control_verification,
+            )
+
+            register_row_shard_control_verification(
+                vocab_size=processor.org_vocab_size,
+                tp_size=get_tensor_model_parallel_world_size(),
+                num_speculative_steps=self.rejection_sampler.num_speculative_steps,
+                step_widths=tuple(
+                    dict.fromkeys(
+                        (
+                            num_draft_steps,
+                            self.rejection_sampler.num_speculative_steps,
+                        )
+                        if num_draft_steps > 0
+                        else (self.rejection_sampler.num_speculative_steps,)
+                    )
+                ),
+                has_multimax=(
+                    hasattr(head, "multimax_ranges") and hasattr(head, "multimax_ts")
                 ),
                 dead_rows=dead_rows,
             )
@@ -4023,6 +4061,219 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_nans=None,
             num_sampled=merged_num_sampled,
             num_rejected=merged_num_rejected,
+        )
+
+    _row_shard_ctrl_verify: bool | None = None
+
+    def _row_shard_ctrl_verify_available(self) -> bool:
+        if self._row_shard_ctrl_verify is None:
+            language_model = self._language_model()
+            processor = getattr(language_model, "logits_processor", None)
+            head = getattr(language_model, "lm_head", None)
+            tp_size = get_tensor_model_parallel_world_size()
+            shard_vocab = getattr(head, "num_embeddings_per_partition", 0)
+            org_vocab = getattr(processor, "org_vocab_size", 0)
+            self._row_shard_ctrl_verify = bool(
+                os.environ.get("SPARK_ERNIE_SHARD_CTRL_VERIFY", "1") == "1"
+                and tp_size >= 2
+                and type(self.rejection_sampler) is RejectionSampler
+                and self.rejection_sampler.use_block_verification
+                and self.rejection_sampler.watermark_key is None
+                and self.rejection_sampler.synthetic_conditional_rates is None
+                and getattr(self.speculator, "draft_logits", None) is None
+                and type(self.sampler) is Sampler
+                and not self.sampler.use_fp64_gumbel
+                and not self.sampler.compute_nans
+                and not self.sampler.return_sampling_mask
+                and self.sampler.trace_replay_state is None
+                and self.sampler.sink is None
+                and self.batch_sharder is None
+                and isinstance(head, VocabParallelEmbedding)
+                and isinstance(processor, LogitsProcessor)
+                and getattr(processor, "use_all_gather", False)
+                and processor.scale == 1.0
+                and processor.soft_cap is None
+                and processor.head_dtype == torch.float32
+                and shard_vocab > 0
+                and shard_vocab * tp_size == org_vocab
+                and org_vocab < (1 << 24)
+                and (shard_vocab * 4) % 16 == 0
+            )
+            logger.info(
+                "Row-sharded control verification across TP ranks: %s",
+                "on" if self._row_shard_ctrl_verify else "off",
+            )
+        return self._row_shard_ctrl_verify
+
+    def _verifies_controls_row_sharded(
+        self,
+        sample_hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        grammar_output: GrammarOutput | None,
+        sink_flags: torch.Tensor | None,
+    ) -> bool:
+        """TP row-sharded control-path verification (top_p / top_k / min_p /
+        logit_bias) using one-shot ``all_to_all_rows`` instead of full-batch
+        ``all_gather``. Works for any ``M >= tp_size`` (including C=1 spec
+        verify and adaptive-verification compacted batches)."""
+        if (
+            grammar_output is not None
+            or sink_flags is not None
+            or input_batch.num_draft_tokens <= 0
+            or input_batch.num_reqs <= 0
+            or not self._row_shard_ctrl_verify_available()
+        ):
+            return False
+        tp_size = get_tensor_model_parallel_world_size()
+        num_logits = int(sample_hidden_states.shape[0])
+        if num_logits < tp_size:
+            return False
+        assert self.sampler is not None and self.rejection_sampler is not None
+        from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
+            get_max_chunk_logits,
+        )
+
+        if num_logits > get_max_chunk_logits(self.vocab_size):
+            return False
+        idx_mapping_np = input_batch.idx_mapping_np
+        if self.sampler.get_logprobs_dims(idx_mapping_np) is not None:
+            return False
+        # Penalties, bad words, and thinking budget read across adjacent rows of
+        # a request, which may straddle the row-shard split.
+        if (
+            np.any(self.sampler.penalties_state.use_penalty[idx_mapping_np])
+            or int(self.sampler.bad_words_state.num_bad_words.np[idx_mapping_np].max())
+            > 0
+            or (
+                self.sampler.thinking_budget_state.enabled
+                and np.any(
+                    self.sampler.thinking_budget_state.use_thinking_budget[
+                        idx_mapping_np
+                    ]
+                )
+            )
+        ):
+            return False
+        return True
+
+    def _verify_controls_row_sharded(
+        self,
+        sample_hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+    ) -> SamplerOutput:
+        """Execute control-path block verification with row-sharded logits:
+        halves RoCE bytes (``all_to_all_rows``), fuses shard concat + multimax,
+        elides ``copy_logits``, halves top-p/top-k/stats/resample work, and
+        gathers only compact per-row block stats and per-request resampled pairs."""
+        from vllm.v1.worker.gpu.spec_decode.tilelang_rejection import (
+            concat_shards_fp32,
+            verify_and_resample_row_sharded,
+        )
+
+        assert self.sampler is not None and self.rejection_sampler is not None
+        lm = self._language_model()
+        head = lm.lm_head
+        processor = lm.logits_processor
+        tp_size = get_tensor_model_parallel_world_size()
+        tp_rank = get_tensor_model_parallel_rank()
+
+        total_logits = int(sample_hidden_states.shape[0])
+        row_split = (total_logits + tp_size - 1) // tp_size
+        row_start = min(tp_rank * row_split, total_logits)
+        row_end = min((tp_rank + 1) * row_split, total_logits)
+        my_rows = row_end - row_start
+
+        # 1. Local vocab-shard projection (FP32) + half-traffic RoCE all-to-all.
+        local_logits = processor(head, sample_hidden_states, skip_gather=True)
+        exchanged = tensor_model_parallel_all_to_all_rows(local_logits, row_split)
+        del local_logits
+        mm_ranges = getattr(head, "multimax_ranges", None)
+        mm_ts = getattr(head, "multimax_ts", None)
+        my_logits = concat_shards_fp32(exchanged, my_rows, mm_ranges, mm_ts)
+        del exchanged
+
+        # 2. Row-wise sampling controls (temperature, min_p, top_k, top_p,
+        # logit_bias) in place on this rank's rows only.
+        draft_sampled, pos = logits_rows(input_batch)
+        dead_row_cut = getattr(self, "_dead_row_cut", None)
+        premasked = None
+        if dead_row_cut is not None:
+            masked_exp_idx, row_top_k, row_top_p = tilelang_inputs.mask_dead_rows(
+                input_batch.expanded_idx_mapping,
+                input_batch.cu_num_logits,
+                dead_row_cut,
+                self.sampler.sampling_states.top_k.gpu,
+                self.sampler.sampling_states.top_p.gpu,
+                self.sampler.sampling_states.vocab_size,
+            )
+            premasked = (
+                masked_exp_idx[row_start:row_end],
+                row_top_k[row_start:row_end],
+                row_top_p[row_start:row_end],
+            )
+        if my_rows > 0:
+            my_logits = self.sampler.apply_sampling_params(
+                my_logits,
+                input_batch.expanded_idx_mapping[row_start:row_end],
+                input_batch.idx_mapping,
+                input_batch.idx_mapping_np,
+                pos[row_start:row_end],
+                draft_sampled[row_start:row_end],
+                input_batch.expanded_local_pos[row_start:row_end],
+                skip_temperature=False,
+                inplace_logits=True,
+                premasked=premasked,
+            )
+
+        # 3. Block verification + owning-rank resampling over row-sharded logits.
+        kernel_steps = None
+        drafts = input_batch.num_draft_tokens_per_req
+        if self.rejection_sampler.num_draft_steps < (
+            self.rejection_sampler.num_speculative_steps
+        ) and (
+            drafts is None
+            or min(int(drafts.max(initial=0)), input_batch.num_draft_tokens)
+            <= self.rejection_sampler.num_draft_steps
+        ):
+            kernel_steps = self.rejection_sampler.num_draft_steps
+
+        sampled, num_sampled = verify_and_resample_row_sharded(
+            my_logits=my_logits,
+            total_logits=total_logits,
+            row_split=row_split,
+            row_start=row_start,
+            row_end=row_end,
+            draft_sampled=draft_sampled,
+            cu_num_logits=input_batch.cu_num_logits,
+            pos=pos,
+            idx_mapping=input_batch.idx_mapping,
+            expanded_idx_mapping=input_batch.expanded_idx_mapping,
+            expanded_local_pos=input_batch.expanded_local_pos,
+            temperature=self.sampler.sampling_states.temperature.gpu,
+            seed=self.sampler.sampling_states.seeds.gpu,
+            num_speculative_steps=self.rejection_sampler.num_speculative_steps,
+            vocab_size=self.vocab_size,
+            tp_size=tp_size,
+            all_gather_dim0_fn=lambda t: tensor_model_parallel_all_gather(t, dim=0),
+            all_gather_last_fn=lambda t: tensor_model_parallel_all_gather(t, dim=-1),
+            dead_row_cut=dead_row_cut,
+            kernel_steps=kernel_steps,
+        )
+        del my_logits
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            num_sampled,
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
+            dead_row_cut=dead_row_cut,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
         )
 
     def _init_sink(self, config: SinkConfig, custom_sampler: bool) -> None:
@@ -5048,6 +5299,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         if self.copy_drafter is not None
                         else None
                     ),
+                    temperatures_np=self.sampler.sampling_states.temperature.np,
+                    idx_mapping_np=input_batch.idx_mapping_np,
+                    temperatures_gpu=self.sampler.sampling_states.temperature.gpu,
                 )
             # Let the target override the hidden state fed to the drafter
             # (_mtp_target_states).

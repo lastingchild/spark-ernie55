@@ -519,6 +519,10 @@ class DraftModelSpeculator(BaseSpeculator):
         num_rejected: torch.Tensor,
         dead_row_cut: torch.Tensor | None = None,
         copy_int_state: torch.Tensor | None = None,
+        *,
+        temperatures_np: np.ndarray | None = None,
+        idx_mapping_np: np.ndarray | None = None,
+        temperatures_gpu: torch.Tensor | None = None,
     ) -> None:
         """Fold the target's verdict on the last drafts into the estimator.
 
@@ -532,6 +536,9 @@ class DraftModelSpeculator(BaseSpeculator):
                 num_rejected,
                 dead_row_cut=dead_row_cut,
                 copy_int_state=copy_int_state,
+                temperatures_np=temperatures_np,
+                idx_mapping_np=idx_mapping_np,
+                temperatures_gpu=temperatures_gpu,
             )
 
     def prepare_watermarking(
