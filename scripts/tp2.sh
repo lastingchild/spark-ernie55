@@ -92,6 +92,7 @@ serve=(
   --compilation-config '{"max_cudagraph_capture_size": 64}'
   --kernel-config '{"linear_backend": "tilelang"}'
   --reasoning-parser ernie5 --tool-call-parser ernie5 --enable-auto-tool-choice
+  --enable-prompt-tokens-details
 )
 if [ "$ENABLE_FLASHINDEXER" = "1" ]; then
   serve+=(--hf-overrides '{"enable_flashindexer": true}')
