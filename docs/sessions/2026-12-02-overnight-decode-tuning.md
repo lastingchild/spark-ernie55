@@ -1,8 +1,8 @@
 # 2026-12-02 Overnight Lossless Decode Tuning (`v0.4.2`, `150bd89cc`)
 
-- **Date:** 2026-12-01 21:40 KST ~ 2026-12-02 08:20 KST (overnight tuning completed `02:55 KST`; serving-proxy-isolated full `sparkDash` re-run `08:00-08:19 KST`)
+- **Date:** 2026-12-01 21:40 KST ~ 2026-12-02 09:27 KST (overnight tuning completed `02:55 KST`; serving-proxy-isolated full `sparkDash` re-run `08:00-08:19 KST`; serving polish `d84ef2898` `08:35-09:27 KST`)
 - **Baseline:** `spark-ernie55:76fa03d16` (`v0.4.1`, `1M` context, `GPU_MEM_UTIL=0.90`, unlocked clocks: GPU `3,003 MHz`, CPU big cores `3.9 GHz` `performance` governor)
-- **Final Image / Rev:** `spark-ernie55:150bd89cc` (`vllm-ernie` `5d9fd0375` + `150bd89cc`, `sparknet` patches `0004` + `0005`, `DEV_TREE=0 DEV_UNFREEZE=0` after clean reboot of both nodes)
+- **Final Image / Rev:** `spark-ernie55:d84ef2898` (`vllm-ernie` `5d9fd0375` + `150bd89cc` + `d84ef2898`, `sparknet` patches `0004` + `0005`, `DEV_TREE=0 DEV_UNFREEZE=0` after clean reboot of both nodes)
 - **Plan:** [2026-12-01-overnight-decode-tuning-plan.md](../plans/2026-12-01-overnight-decode-tuning-plan.md)
 
 ## Executive Summary
@@ -125,3 +125,17 @@ Measured on clean-rebooted `head` + `worker`, pure production (`DEV_TREE=0 DEV_U
 - **`verify_c4_m64`**: `0.000000 max_dlp` across Check 1 (`M<=64`), Check 2 (`C=1..4`), Check 3 (concurrent `C=4`), Check 4 (`seq>128`), `OVERALL_M64_C4_PASS=True`.
 - **Post-startup `jit_monitor` warnings**: `0` on both `head` and `worker`.
 - **UMA `MemAvailable`**: clean-boot `head` `5.83 GiB` / `worker` `7.33 GiB`; 20-min full `DecodeBench + 128K PrefillBench` stress min `head` **`4.00-4.15 GiB`** / `worker` **`5.52-5.56 GiB`**; post-suite idle `head` **`6.01-6.12 GiB`** / `worker` **`7.48-7.54 GiB`** (`memguard=active`).
+
+## Serving Polish Addendum (`d84ef2898`, `08:35-09:27 KST`)
+
+- **Cache usage reporting (`scripts/tp2.sh`)**: Enabled `--enable-prompt-tokens-details` by default so OpenAI (`prompt_tokens_details.cached_tokens`) and Anthropic (`/v1/messages` `cache_read_input_tokens` / `cache_creation_input_tokens`) expose live GPU prefix-cache hits.
+- **Anthropic `/v1/messages` system-block separation (`vllm/entrypoints/anthropic/serving.py`)**: Changed `_convert_system_message` and `_extract_system_text` from `"".join(...)` to `"\n\n".join(...)` so multiple Anthropic `system` text blocks and merged inline `system` blocks are separated by blank lines instead of colliding without whitespace. On an isolated tool-free Korean tax prompt, fixing the missing separator alone dropped ERNIE's Token-0 empty-`</ernie:think>` probability from `26.9%` to `0.3%`.
+- **ERNIE Token-0 empty-think guard (`vllm/v1/worker/gpu/model_runner.py`, `SPARK_ERNIE_NO_EMPTY_THINK=1` default ON)**:
+  - **Root cause**: On `T=1.0, top_p=0.95` tool-calling turns, ERNIE 5.5 places up to `18-57%` Token-0 probability on `</ernie:think>` immediately after `<ernie:think>`, causing Turn 1 to emit an empty `<ernie:think></ernie:think>`. Once an empty think block enters history, Turn 2 jumps to `86.3%` `</ernie:think>`, locking multi-turn tool sessions into zero reasoning through the final answer.
+  - **Fix**: When `prefill_token_ids[-1] == <ernie:think>` (`19`) on an ERNIE 5.5 request, masks `</ernie:think>` (`20`) to `-inf` on the single prefill-completion step (Token 0 only, post-`multimax`), then clears the per-slot flag immediately. Requests with thinking disabled end with `</ernie:think>` (`20`) and are untouched; steady-state decode steps (`step >= 1`) incur `0` extra kernels and stay on all fast shard paths.
+- **Verification on clean-rebooted `spark-ernie55:d84ef2898` (`DEV_TREE=0 DEV_UNFREEZE=0`)**:
+  - Thinking guard: `20/20` (`100%`) thinking across Q1, Q2, Q2+tools, and adversarial Turn 2 after an empty Turn 1 (previously `86.3%` empty-think); `enable_thinking=False` remains `reasoning=None`; warm `/v1/messages` reports exact `cache_read_input_tokens`.
+  - `quality_gate (256)` vs `150bd89cc`: **`exact=10/10`** (`2,408/2,408` tok), `mean_ppl=1.2860` (`dPPL=-0.00%`), `KL(p50/p95)=0.00000/0.00000`, `loops=0/10`.
+  - `verify_c4_m64`: **`OVERALL_M64_C4_PASS=True`** (`0.000000 max_dlp` across Checks 1-4).
+  - Anthropic conversion sync tests (`test_anthropic_messages_conversion.py`): `61/61` passed.
+  - Post-startup `jit_monitor` warnings: `0` on both `head` (`52 -> 52`) and `worker` (`51 -> 51`); `head` `5.95 GiB` / `worker` `7.35 GiB` `MemAvailable`, `memguard=active`.

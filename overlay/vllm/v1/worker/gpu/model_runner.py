@@ -475,6 +475,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.execute_model_state: ExecuteModelState | None = None
         self._pending_post_prefill_cache_flush: bool = False
         self._last_batch_cg_mode: CUDAGraphMode = CUDAGraphMode.NONE
+        # Suppress immediate empty </ernie:think> at Token 0 when an ERNIE 5.5
+        # prompt opens a thinking block (<ernie:think>) so stochastic sampling
+        # does not collapse multi-turn tool/reasoning sessions to zero thinking.
+        self._think_start_id: int | None = None
+        self._think_end_id: int | None = None
+        self._no_empty_think_tok0 = np.zeros(self.max_num_reqs, dtype=bool)
+        if (
+            os.environ.get("SPARK_ERNIE_NO_EMPTY_THINK", "1") == "1"
+            and getattr(self.model_config.hf_config, "model_type", "") == "ernie5_5_moe"
+            and self.vllm_config.reasoning_config is not None
+        ):
+            rc = self.vllm_config.reasoning_config
+            s_ids = rc.reasoning_start_token_ids or []
+            e_ids = rc.reasoning_end_token_ids or []
+            if len(s_ids) == 1 and len(e_ids) == 1 and e_ids[0] < self.vocab_size:
+                self._think_start_id = int(s_ids[0])
+                self._think_end_id = int(e_ids[0])
+                logger.info(
+                    "ERNIE Token-0 empty-think guard active (start=%d, end=%d)",
+                    self._think_start_id,
+                    self._think_end_id,
+                )
         # Late admission: the event each step records at VLLM_LATE_ADMISSION_LAYER.
         self.layer_progress: LayerProgress | None = None
 
@@ -2225,6 +2247,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
             return False
+        self._no_empty_think_tok0[req_idx] = False
         if self.pooling_runner is not None:
             self.pooling_runner.remove_request(req_idx)
         if self.pp_handler is not None:
@@ -2291,6 +2314,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
             req_index = self.req_states.req_id_to_index[req_id]
+            if self._think_start_id is not None:
+                toks = new_req_data.prefill_token_ids
+                self._no_empty_think_tok0[req_index] = bool(
+                    toks and len(toks) == prompt_len and toks[-1] == self._think_start_id
+                )
             if self.adaptive_verification is not None:
                 self.adaptive_verification.add_request(req_index)
             if self.copy_drafter is not None:
@@ -2852,6 +2880,34 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return block_tables, slot_mappings
 
+    def _consume_no_empty_think_reqs(
+        self, input_batch: InputBatch
+    ) -> list[int] | None:
+        """Return batch-local request indices finishing prefill on this step
+        whose prompt opened ``<ernie:think>``, and clear their Token-0 guard."""
+        if (
+            self._think_end_id is None
+            or input_batch.num_reqs == 0
+            or not input_batch.has_prefill
+        ):
+            return None
+        idx_np = input_batch.idx_mapping_np
+        if not bool(self._no_empty_think_tok0[idx_np].any()):
+            return None
+        qsl = input_batch.query_start_loc_np
+        comp_pref = input_batch.num_computed_prefill_tokens_np
+        pref_lens = input_batch.prefill_len_np
+        ban_reqs: list[int] = []
+        for r in range(input_batch.num_reqs):
+            req_idx = int(idx_np[r])
+            if not self._no_empty_think_tok0[req_idx]:
+                continue
+            q_len = int(qsl[r + 1]) - int(qsl[r])
+            if int(comp_pref[r]) + q_len >= int(pref_lens[r]):
+                ban_reqs.append(r)
+                self._no_empty_think_tok0[req_idx] = False
+        return ban_reqs or None
+
     def sample(
         self,
         hidden_states: torch.Tensor,
@@ -2864,6 +2920,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         shard_metadata = None
         global_input_batch = input_batch
+        no_empty_think_reqs: list[int] | None = None
         if self.batch_sharder is not None:
             input_batch.ensure_expanded_idx_mapping(self.input_buffers)
             # Shard the inputs along the batch dimension to sample in parallel
@@ -2878,6 +2935,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             local_logits = self.model.compute_logits_local(sample_hidden_states)
             logits = all_to_all_logits(local_logits, shard_metadata)
             logits = logits[:, : self.vocab_size]
+            no_empty_think_reqs = self._consume_no_empty_think_reqs(input_batch)
         else:
             if input_batch._logits_rows_contiguous:
                 sample_hidden_states = hidden_states[
@@ -2887,7 +2945,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 sample_hidden_states = tilelang_inputs.gather_hidden_rows(
                     hidden_states, input_batch.logits_indices
                 )
-            if self._verifies_greedily(input_batch, grammar_output):
+            no_empty_think_reqs = self._consume_no_empty_think_reqs(input_batch)
+            if no_empty_think_reqs is None and self._verifies_greedily(
+                input_batch, grammar_output
+            ):
                 output = self._verify_greedily(
                     sample_hidden_states, input_batch, sink_flags
                 )
@@ -2897,27 +2958,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 assert output.num_rejected is not None
                 return output, output.num_sampled, output.num_rejected
             input_batch.ensure_expanded_idx_mapping(self.input_buffers)
-            if getattr(self, "_verifies_from_shards", lambda ib, go, sf: False)(
-                input_batch, grammar_output, sink_flags
-            ):
+            if no_empty_think_reqs is None and getattr(
+                self, "_verifies_from_shards", lambda ib, go, sf: False
+            )(input_batch, grammar_output, sink_flags):
                 output = self._verify_from_shards(sample_hidden_states, input_batch)
                 if sink_flags is not None:
                     self._apply_sink(output, input_batch, sink_flags)
                 assert output.num_sampled is not None
                 assert output.num_rejected is not None
                 return output, output.num_sampled, output.num_rejected
-            if getattr(self, "_samples_from_shards", lambda ib, go, sf: False)(
-                input_batch, grammar_output, sink_flags
-            ):
+            if no_empty_think_reqs is None and getattr(
+                self, "_samples_from_shards", lambda ib, go, sf: False
+            )(input_batch, grammar_output, sink_flags):
                 output = self._sample_from_shards(sample_hidden_states, input_batch)
                 if sink_flags is not None:
                     self._apply_sink(output, input_batch, sink_flags)
                 assert output.num_sampled is not None
                 assert output.num_rejected is not None
                 return output, output.num_sampled, output.num_rejected
-            if getattr(self, "_samples_split_from_shards", lambda ib, go, sf: False)(
-                input_batch, grammar_output, sink_flags
-            ):
+            if no_empty_think_reqs is None and getattr(
+                self, "_samples_split_from_shards", lambda ib, go, sf: False
+            )(input_batch, grammar_output, sink_flags):
                 output = self._sample_split_from_shards(
                     sample_hidden_states, input_batch
                 )
@@ -2926,7 +2987,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 assert output.num_sampled is not None
                 assert output.num_rejected is not None
                 return output, output.num_sampled, output.num_rejected
-            if self._verifies_controls_row_sharded(
+            if no_empty_think_reqs is None and self._verifies_controls_row_sharded(
                 sample_hidden_states, input_batch, grammar_output, sink_flags
             ):
                 output = self._verify_controls_row_sharded(
@@ -2936,6 +2997,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 assert output.num_rejected is not None
                 return output, output.num_sampled, output.num_rejected
             logits = self.model.compute_logits(sample_hidden_states)
+
+        if no_empty_think_reqs is not None:
+            assert self._think_end_id is not None
+            ban_req_t = torch.tensor(
+                no_empty_think_reqs, dtype=torch.int64, device=self.device
+            )
+            ban_rows = input_batch.cu_num_logits[ban_req_t].to(torch.int64)
+            logits[ban_rows, self._think_end_id] = -float("inf")
 
         if grammar_output is not None:
             # Apply grammar bitmask to the logits in-place.

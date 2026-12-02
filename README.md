@@ -11,14 +11,14 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
   - Patched TileLang 0.1.15 (SM120/SM121 MXFP8/MXFP4) + DeepSeek TileKernels 2.0.0
   - `dgx-spark-networking` (sparknet) 0.5.0 one-shot RoCE collectives (with dual-stage proxy CPU isolation + 12 KiB single-lane inline 8B tail-tag)
   - Patched FlashInfer SM120 sparse MLA (`num_splits_eff` grid launch + online-softmax FMA parity) rebuilt for `sm_121a`
-  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `150bd89cc`)
+  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `d84ef2898`)
 - **ERNIE 5.5 GB10 optimizations**:
   - TileLang MXFP4 W4A8 MoE (`prefill_block_M=96`, `num_stages=3`, `swizzle_panel=6`, prefill-only SFU `tanh.approx.f32` SiTU gated to `BLOCK_M >= 64` while keeping decode IEEE exact, cold-DRAM decode tiles, router `block_M=128/th=256`) + HCA 37-layer 12-bit `packed_bf16` + row-banded L2 prefetch (`WO=17-32=10,33-64=0`, `FFN/NEXT=33-64=0`)
   - Fused SM120 TileLang HCA+QNorm/RoPE+VHA prefill (`hca_sm120.py`: contiguous BF16 expand + 2-stage `BI=32` 1-sync with SMEM-coalesced 16B RDMA stores), Layer 42 intermediate-chunk skip & final-chunk 128-row tail trim (`SPARK_ERNIE_L42_TRIM=1`) with request-private DSpark SWA (`prefill_replay_window=128`), DSA `both_full` copy elision, zero-copy VHA recv, symmetric HCA RS overlap, direct `send_slot` DeepGEMM writes, and DSA indexer SP half-split + multi-prefill HCA A2 DBO
   - SM120 threshold-gated FlashIndexer (`flashindexer.py`, `ENABLE_FLASHINDEXER=1`, `SPARK_ERNIE_FLASHINDEXER_MIN_KV_LEN=262144`): in-kernel `8 -> 16` head zero-padding satisfies SM120 DeepGEMM `sm120_fp8_mqa_logits` (`num_heads in {16,32,64}`) for ultra-long prefill (`>= 262,144` KV tokens, `3.32x` faster `mqa_logits`), while keeping `0..262,143` tokens 100% lossless 64-head exact with zero gate GEMM or RDMA overhead
   - `~7.5 GiB`/node GB10 UMA memory reclamation (`7d591647e`): compact FULL CUDA decode graphs (`86 -> 32`, `SPARK_ERNIE_COMPACT_DECODE_GRAPHS=1`), shared PyNCCL comms + direct-RoCE NCCL buffer sizing (`-2.74 GiB` `/dev/zero`), DSpark `lane 1` workspace cap (`692.6 -> 43.7 MB`), decode-sized DSA/SWA/C128A/indexer buffers (`-1.56 GiB` @ 1M), `40 MiB`/slot 0-SM async RoCE channel (`<= 8448` tokens, `80 MiB` above), transient SP prefill scratch buffers, and `64 MiB` FlashInfer workspace, enabling default **`1M (1,048,576)` context** with **`3.445M` KV tokens (`3.29x` @ 1M / `6.57x` @ 524K)**
   - FlashInfer SM120 sparse MLA `num_splits_eff` launch + GB10 6-split wave pinning (`76fa03d16`): patches `sparse_mla_sm120_decode_{dsv4,dsv3_2}` to launch only `num_splits_eff` active split CTAs (eliminating `~568K` dead 89 KiB-SMEM early-exit blocks/step at `1M` `C=8`), pins online-softmax `global_sum` FMA contraction order for bit-exact parity with stock CUDA 13.0 cubins, scales code-pinned `cpb` via `min(num_splits, max(13, ceil(num_splits/6)))` (`13` @ 524K, `22` @ 1M -> `num_splits_eff=6`), and skips redundant cold-boot FlashInfer sparse MLA autotuning
-  - Lossless decode verification & RoCE suite (`150bd89cc`): Sun et al. Block Verification (`rejection_sample_method=block`), `inplace_logits` (`copy_logits` elision), TP row-sharded control verification (`SPARK_ERNIE_SHARD_CTRL_VERIFY=1`: `all_to_all_rows` + fused zero-spill TileLang `concat_shards_{plain,multimax}` / `resample_row_shard` / `insert_row_shard_resampled`, halving 201K-vocab FP32 RoCE bytes), DSpark L0 `mhc_pre_broadcast` hoisting, 2-bank regime-separated IRLS (`T==0` / `T>0`), and `sparknet` 12 KiB single-lane inline 8B tail-tag (`REG=40, SPILL=0 B`, `-0.90..-1.25 us`/op), lifting `structured C=8` to **`609.5 tok/s`** (`ITL 102.7 ms`), `code C=4` to **`184.7 tok/s`** (`ITL 100.8 ms`, `-3.7 ms`), and improving every `PrefillBench` length `4K..128K` (`128K 34.990 s`)
+  - Lossless decode verification & RoCE suite (`150bd89cc` / `d84ef2898`): Sun et al. Block Verification (`rejection_sample_method=block`), `inplace_logits` (`copy_logits` elision), TP row-sharded control verification (`SPARK_ERNIE_SHARD_CTRL_VERIFY=1`: `all_to_all_rows` + fused zero-spill TileLang `concat_shards_{plain,multimax}` / `resample_row_shard` / `insert_row_shard_resampled`, halving 201K-vocab FP32 RoCE bytes), DSpark L0 `mhc_pre_broadcast` hoisting, 2-bank regime-separated IRLS (`T==0` / `T>0`), `sparknet` 12 KiB single-lane inline 8B tail-tag (`REG=40, SPILL=0 B`, `-0.90..-1.25 us`/op), Anthropic `/v1/messages` `\n\n` system-block joining, ERNIE Token-0 empty-think guard (`SPARK_ERNIE_NO_EMPTY_THINK=1`), and `--enable-prompt-tokens-details` cache reporting, lifting `structured C=8` to **`609.5 tok/s`** (`ITL 102.7 ms`), `code C=4` to **`184.7 tok/s`** (`ITL 100.8 ms`, `-3.7 ms`), and improving every `PrefillBench` length `4K..128K` (`128K 34.990 s`)
   - Single-batch overlap & SP Own-Half/Peer-Half 0-SM DBO + mixed-step prefill/decode isolation & interleave (`2048` chunk, `stall=0.5 s`, `steps=3`) + `--prefill-yield short` mid-flight preemption (`18.7x` TTFT)
   - Prefill 1-CTA VHA + MoE 3-way inplace + DSA SP DBO + Decode MXFP8 cast fusion + certified unimodal multimax greedy verify + batch-invariant `M <= 64` verify (`T1`–`T6`) + opt-in `STRICT=1` `M=9..2048` full prefill invariance
   - CopyDrafter (`max_drafts=24`, `min_match=16`, `64K` dense + `64`-stride sparse middle scan) + SM120 adaptive verification (concurrency-tiered `tau` + temperature bonus, 2-bank ERNIE 7-step IRLS warm prior) + `TileLangConfidenceHead` + hybrid KV byte packing
@@ -124,7 +124,7 @@ huggingface-cli download baidu/ERNIE-5.5-Flash-Preview \
 Directly on a DGX Spark node:
 
 ```bash
-DOCKER_BUILDKIT=1 docker build -t spark-ernie55:150bd89cc --build-arg VLLM_REV=150bd89cc .
+DOCKER_BUILDKIT=1 docker build -t spark-ernie55:d84ef2898 --build-arg VLLM_REV=d84ef2898 .
 ```
 
 Or from an orchestrator host (builds on `HEAD` and streams to `WORKER`):
@@ -147,7 +147,7 @@ ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboo
 ### 4. Serve ERNIE 5.5 at TP2
 
 ```bash
-./scripts/tp2.sh up spark-ernie55:150bd89cc
+./scripts/tp2.sh up spark-ernie55:d84ef2898
 ./scripts/tp2.sh status
 ./scripts/tp2.sh logs head
 ```
@@ -156,7 +156,7 @@ ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboo
 
 ```bash
 # Create local NVMe directory on both nodes first: mkdir -p /var/tmp/ernie-kv-offload
-KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:150bd89cc
+KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:d84ef2898
 ```
 
 Default serving knobs in `scripts/tp2.sh`: `MAX_MODEL_LEN=1048576` (`1M`), `GPU_MEM_UTIL=0.90`, `ENABLE_FLASHINDEXER=1` with `FLASHINDEXER_MIN_KV_LEN=262144` (lossless exact 64-head indexing below `262,144` KV tokens; SM120 8->16 zero-padded FlashIndexer at `>= 262,144` tokens). Set `ENABLE_FLASHINDEXER=0` to disable FlashIndexer entirely, or `MAX_MODEL_LEN=524288` for a `524K` cap.
