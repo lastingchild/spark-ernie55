@@ -536,7 +536,9 @@ class DSparkSpeculator(DFlashSpeculator):
                     dtype=processor.head_dtype, output_dtype=self.draft_tokens.dtype
                 )
             return
-        if not self.model.fuses_markov_greedy:
+        if not self.model.fuses_markov_greedy and not getattr(
+            self.model, "supports_unfused_markov_greedy", False
+        ):
             raise RuntimeError(
                 "Vocabulary-parallel greedy drafts reduce each shard in the Markov "
                 "projection's epilogue, which only a TileLang packed or BF16 Markov "
@@ -714,8 +716,9 @@ class DSparkSpeculator(DFlashSpeculator):
                         pairs,
                         top2=use_top2,
                     )
-                elif not can_unfuse_markov or _use_fused_markov_greedy_step(
-                    tp_size, i, num_reqs
+                elif self.model.fuses_markov_greedy and (
+                    not can_unfuse_markov
+                    or _use_fused_markov_greedy_step(tp_size, i, num_reqs)
                 ):
                     # The Markov projection adds the base logits and reduces
                     # this rank's shard: no bias tensor.

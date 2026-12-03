@@ -5410,6 +5410,248 @@ def prepare_nvfp4_head(
     )
 
 
+def quantize_mxfp4_weight(
+    w_bf16: torch.Tensor, *, chunk_rows: int = 8192
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize BF16 ``[N, K]`` weight into SM120 MXFP4 ``(packed_u8, sf_u32)``.
+
+    Uses exact per-32-element UE8M0 power-of-two block scales and nearest E2M1
+    levels ``{0, 0.5, 1, 1.5, 2, 3, 4, 6}``, matching ``T.mma_gemm_blockscaled``
+    (``float8_e4m3fn`` activations x ``float4_e2m1fn`` weights). Processes rows
+    in chunks to keep peak load-time scratch small.
+    """
+    n, k = map(int, w_bf16.shape)
+    if k % 128 != 0:
+        raise ValueError(f"MXFP4 vocab weight requires K divisible by 128, got {k}")
+    dev = w_bf16.device
+    packed = torch.empty((n, k // 2), dtype=torch.uint8, device=dev)
+    sf_packed = torch.empty((n, k // 128), dtype=torch.uint32, device=dev)
+    e2m1_levels = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32, device=dev
+    )
+    for r0 in range(0, n, chunk_rows):
+        r1 = min(r0 + chunk_rows, n)
+        rows = r1 - r0
+        wf = w_bf16[r0:r1].float().view(rows, k // 32, 32)
+        amax = wf.abs().amax(dim=-1).clamp_min(1e-12)
+        bits = (amax * (1.0 / 6.0)).view(torch.int32)
+        exp = (((bits - 1) >> 23) + 1).clamp(1, 254).to(torch.uint8)
+        scale = torch.ldexp(
+            torch.ones_like(amax), exp.to(torch.int32) - 127
+        )
+        q = wf / scale.unsqueeze(-1)
+        sgn = (q < 0).to(torch.uint8) << 3
+        idx = (q.abs().unsqueeze(-1) - e2m1_levels).abs().argmin(dim=-1).to(torch.uint8)
+        nib = (sgn | idx).view(rows, k // 2, 2)
+        packed[r0:r1] = nib[..., 0] | (nib[..., 1] << 4)
+        sf4 = exp.view(rows, k // 128, 4)
+        sf_packed[r0:r1] = (
+            sf4[..., 0].to(torch.int64)
+            | (sf4[..., 1].to(torch.int64) << 8)
+            | (sf4[..., 2].to(torch.int64) << 16)
+            | (sf4[..., 3].to(torch.int64) << 24)
+        ).to(torch.uint32)
+    return packed, sf_packed
+
+
+@tilelang.jit(
+    pass_configs={
+        tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+        tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
+        tilelang.PassConfigKey.TL_DISABLE_SAFE_MEMORY_ACCESS: True,
+    }
+)
+def mxfp8_mxfp4_vocab_projection(
+    N: int,
+    K: int,
+    block_M: int = 16,
+    block_N: int = 64,
+    block_K: int = 128,
+    num_stages: int = 2,
+    threads: int = 128,
+    out_dtype: T.dtype = T.bfloat16,
+):
+    """``C[M, N] = (A * SFA) @ (B * SFB)^T`` using SM120 hardware TMA FP4 unpack
+    and ``mma.sync.m16n8k32.kind::mxf8f6f4`` (MXFP8 activations x MXFP4 weights).
+
+    Output stores are explicitly row-guarded by ``M`` so ``C`` can have exact
+    shape ``(M, N)`` while ``A`` and ``SFA`` carry padded ``Mp >= M`` rows.
+    """
+    from .moe import cp_async_barrier_noinc
+
+    assert N % block_N == 0 and K % block_K == 0 and block_K == 128
+    M = T.dynamic("M")
+    Mp = T.dynamic("Mp")
+    sf_words = K // 128
+    k_blocks = K // block_K
+    stages = min(num_stages, k_blocks)
+    a_segments = block_M * (block_K // 16)
+    a_copies = (a_segments + threads - 1) // threads
+    row_segments = block_K // 16
+    sfa_copies = (block_M + threads - 1) // threads
+    sfb_copies = (block_N + threads - 1) // threads
+
+    @T.macro
+    def load_stage(A, B, SFA, SFB, A_s, B_s, SFA_s, SFB_s, loaded, bx, by, tx, ko, s):
+        T.tma_copy(
+            B[
+                bx * block_N : bx * block_N + block_N,
+                ko * block_K : ko * block_K + block_K,
+            ],
+            B_s[s, :, :],
+            barrier=loaded[s],
+        )
+        for c in T.unroll(a_copies):
+            e = c * threads + tx
+            if e < a_segments:
+                r = e // row_segments
+                col16 = (e % row_segments) * 16
+                T.ptx_cp_async(
+                    T.access_ptr(A_s[s, r, col16], "w", 16),
+                    T.access_ptr(
+                        A[T.min(by * block_M + r, M - 1), ko * block_K + col16],
+                        "r",
+                        16,
+                    ),
+                    16,
+                )
+        for c in T.unroll(sfa_copies):
+            r = c * threads + tx
+            if r < block_M:
+                T.ptx_cp_async(
+                    T.access_ptr(SFA_s[s, r, 0], "w", 1),
+                    T.access_ptr(SFA[T.min(by * block_M + r, M - 1), ko], "r", 1),
+                    1,
+                )
+        for c in T.unroll(sfb_copies):
+            j = c * threads + tx
+            if j < block_N:
+                T.ptx_cp_async(
+                    T.access_ptr(SFB_s[s, j, 0], "w", 1),
+                    T.access_ptr(SFB[bx * block_N + j, ko], "r", 1),
+                    1,
+                )
+        cp_async_barrier_noinc(loaded[s])
+
+    @T.prim_func
+    def vocab_mxfp8_mxfp4_projection(
+        A: T.Tensor((Mp, K), T.float8_e4m3fn),
+        B: T.Tensor((N, K), T.float4_e2m1fn),
+        SFA: T.Tensor((Mp, sf_words), T.uint32),
+        SFB: T.Tensor((N, sf_words), T.uint32),
+        C: T.Tensor((M, N), out_dtype),
+    ):
+        with T.Kernel(
+            T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads
+        ) as (bx, by):
+            pdl.chain()
+            A_s = T.alloc_shared((stages, block_M, block_K), T.float8_e4m3fn)
+            B_s = T.alloc_shared((stages, block_N, block_K), T.float4_e2m1_unpacked)
+            SFA_s = T.alloc_shared((stages, block_M, 1), T.uint32)
+            SFB_s = T.alloc_shared((stages, block_N, 1), T.uint32)
+            C_l = T.alloc_fragment((block_M, block_N), T.float32)
+            loaded = T.alloc_barrier([threads] * stages)
+            tx = T.get_thread_binding()
+            T.clear(C_l)
+            T.sync_threads()
+            for s in T.unroll(stages - 1):
+                load_stage(
+                    A, B, SFA, SFB, A_s, B_s, SFA_s, SFB_s, loaded, bx, by, tx, s, s
+                )
+            for ko in T.serial(k_blocks):
+                # Wait for every warp to finish reading stage (nxt % stages)
+                # from the previous iteration before overwriting it.
+                T.sync_threads()
+                s = ko % stages
+                phase = (ko // stages) % 2
+                nxt = ko + stages - 1
+                if nxt < k_blocks:
+                    load_stage(
+                        A,
+                        B,
+                        SFA,
+                        SFB,
+                        A_s,
+                        B_s,
+                        SFA_s,
+                        SFB_s,
+                        loaded,
+                        bx,
+                        by,
+                        tx,
+                        nxt,
+                        nxt % stages,
+                    )
+                T.barrier_wait(loaded[s], phase)
+                T.mma_gemm_blockscaled(
+                    A_s[s, :, :],
+                    B_s[s, :, :],
+                    C_l,
+                    SFA_s[s, :, :],
+                    SFB_s[s, :, :],
+                    transpose_B=True,
+                    k_start=0,
+                    sf_a_granularity_k=32,
+                    sf_b_granularity_k=32,
+                )
+            for i, j in T.Parallel(block_M, block_N):
+                if by * block_M + i < M:
+                    C[by * block_M + i, bx * block_N + j] = T.Cast(out_dtype, C_l[i, j])
+
+    return vocab_mxfp8_mxfp4_projection
+
+
+def _mxfp4_head_tile_config(block_M: int, n: int, k: int) -> dict:
+    """SM121 tuned tile config for ``mxfp8_mxfp4_vocab_projection``."""
+    if k <= 256:
+        return dict(block_N=64, block_K=128, num_stages=2, threads=128)
+    if block_M == 16 and n % 128 == 0:
+        return dict(block_N=128, block_K=128, num_stages=3, threads=128)
+    if block_M >= 128:
+        return dict(block_N=64, block_K=128, num_stages=2, threads=256)
+    return dict(block_N=64, block_K=128, num_stages=3, threads=128)
+
+
+def _mxfp4_head_kernels(layer: nn.Module, out_dtype: torch.dtype) -> dict:
+    n = int(layer.weight.shape[0])
+    k = int(layer.mxfp4_in_features)
+    return {
+        block_M: prepare.call(
+            mxfp8_mxfp4_vocab_projection,
+            n,
+            k,
+            block_M=block_M,
+            out_dtype=_OUT[out_dtype],
+            **_mxfp4_head_tile_config(block_M, n, k),
+        )
+        for block_M in _head_row_tiles(layer)
+    }
+
+
+def prepare_mxfp4_head(
+    layer: nn.Module, out_dtype: torch.dtype = torch.bfloat16
+) -> None:
+    """Declare an online MXFP4 head's hardware-MMA projection and warm activation cast."""
+    from .linear import _warm_cast
+
+    if not hasattr(layer, "mxfp4_in_features"):
+        layer.mxfp4_in_features = int(layer.weight.shape[1]) * 2
+    k = int(layer.mxfp4_in_features)
+    kernels = _mxfp4_head_kernels(layer, out_dtype)
+
+    def bind() -> None:
+        layer.tilelang_vocab = {
+            block_M: prepare.launch(c) for block_M, c in kernels.items()
+        }
+        layer.tilelang_vocab_dtype = out_dtype
+
+    prepare.declare(
+        lambda: list(kernels.values()),
+        bind=bind,
+        warm=lambda: _warm_cast(k, 1),
+    )
+
+
 def prepare_bf16_head(
     layer: nn.Module, out_dtype: torch.dtype = torch.bfloat16
 ) -> None:
@@ -5443,6 +5685,33 @@ def project_head(
             layer.weight_row_offsets,
             out,
         )
+    elif hasattr(layer, "mxfp4_in_features"):
+        k = int(layer.mxfp4_in_features)
+        sf_cols = k // 32
+        scratch = getattr(layer, "_mxfp4_act_scratch", None)
+        need = max(64, rows)
+        if (
+            scratch is None
+            or scratch[0].device != x.device
+            or scratch[0].shape[0] < need
+            or scratch[0].shape[1] != k
+        ):
+            cap = max(need, getattr(layer, "tilelang_max_rows", need) or need)
+            scratch = (
+                torch.empty((cap, k), dtype=torch.float8_e4m3fn, device=x.device),
+                torch.empty((cap, sf_cols), dtype=torch.uint8, device=x.device),
+            )
+            layer._mxfp4_act_scratch = scratch
+        xq, sf = scratch
+        pdl.per_token_cast(
+            x,
+            "e4m3",
+            32,
+            round_sf=True,
+            use_packed_ue8m0=True,
+            out=(xq[:rows], sf[:rows]),
+        )
+        kernel(xq[:need], layer.weight, sf[:need].view(torch.uint32), layer.weight_scale, out)
     elif hasattr(layer, "nvfp4_in_features"):
         kernel(
             x,
@@ -6269,6 +6538,7 @@ __all__ = [
     "WINDOW",
     "bf16_vocab_markov_greedy_partials",
     "finish_vocab_greedy_pairs",
+    "mxfp8_mxfp4_vocab_projection",
     "nvfp4_shared_memory_bytes",
     "nvfp4_vocab_greedy_partials",
     "nvfp4_vocab_projection",
@@ -6281,12 +6551,14 @@ __all__ = [
     "packed_vocab_markov_greedy_partials",
     "packed_vocab_projection",
     "prepare_bf16_head",
+    "prepare_mxfp4_head",
     "prepare_nvfp4_head",
     "prepare_packed_head",
     "project_head",
     "project_head_greedy_pairs",
     "project_head_markov_greedy_pairs",
     "project_head_screened_markov_greedy_pairs",
+    "quantize_mxfp4_weight",
     "screen_head_base",
     "row_tile",
     "shared_memory_bytes",

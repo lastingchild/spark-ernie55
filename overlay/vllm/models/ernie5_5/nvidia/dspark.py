@@ -20,9 +20,14 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.base_config import (
+    QuantizationConfig,
+    QuantizeMethodBase,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.model_executor.models.qwen3_dspark import (
     DSparkConfidenceHead,
     DSparkMarkovHead,
@@ -58,12 +63,119 @@ _TARGET_OWNED = ("lm_head.", "model.embed_tokens.", "model.lm_head.")
 _BUNDLED_PREFIX = "model.mtp."
 
 
+class _Mxfp4VocabLinearMethod(QuantizeMethodBase):
+    """Streaming load-time MXFP4 quantization for DSpark's dedicated draft lm_head.
+
+    Allocates only the final MXFP4 weight ``[N_shard, K // 2]`` uint8 and
+    UE8M0 scales ``[N_shard, K // 128]`` uint32 (~209 MiB/rank), quantizing
+    the BF16 checkpoint shard in 8192-row chunks so the full ~786 MiB BF16
+    head is never allocated on GPU.
+    """
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        del input_size, output_size, params_dtype, extra_weight_attrs
+        n_shard = sum(output_partition_sizes)
+        k = input_size_per_partition
+        assert k % 128 == 0
+        weight = nn.Parameter(
+            torch.zeros((n_shard, k // 2), dtype=torch.uint8),
+            requires_grad=False,
+        )
+        weight_scale = nn.Parameter(
+            torch.zeros((n_shard, k // 128), dtype=torch.uint32),
+            requires_grad=False,
+        )
+        layer.register_parameter("weight", weight)
+        layer.register_parameter("weight_scale", weight_scale)
+        layer.mxfp4_in_features = k
+
+        def _streaming_loader(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+            from vllm.models.deepseek_v4_1.tilelang.vocab import quantize_mxfp4_weight
+
+            idx = layer.shard_indices
+            src0 = idx.org_vocab_start_index
+            src1 = idx.org_vocab_end_index
+            n_org = src1 - src0
+            dev = param.device
+            chunk = 8192
+            for off in range(0, n_org, chunk):
+                rows = min(chunk, n_org - off)
+                w_chunk = materialize_weight(
+                    loaded_weight[src0 + off : src0 + off + rows]
+                ).to(device=dev, dtype=torch.bfloat16)
+                p_chunk, sf_chunk = quantize_mxfp4_weight(w_chunk, chunk_rows=rows)
+                param.data[off : off + rows].copy_(p_chunk)
+                layer.weight_scale.data[off : off + rows].copy_(sf_chunk)
+                del w_chunk, p_chunk, sf_chunk
+
+        set_weight_attrs(
+            weight, {"input_dim": 1, "output_dim": 0, "weight_loader": _streaming_loader}
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        pass
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from vllm.models.deepseek_v4_1.tilelang.vocab import project_head
+
+        out = project_head(layer, x.reshape(-1, x.shape[-1]))
+        if bias is not None:
+            out = out + bias
+        return out.view(*x.shape[:-1], layer.weight.shape[0])
+
+
+class _Mxfp4VocabQuantConfig(QuantizationConfig):
+    """Minimal quant config attaching ``_Mxfp4VocabLinearMethod`` to a draft head."""
+
+    def get_name(self) -> str:
+        return "ernie_mxfp4_vocab"
+
+    def get_supported_act_dtypes(self) -> list[torch.dtype]:
+        return [torch.bfloat16]
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 120
+
+    @staticmethod
+    def get_config_filenames() -> list[str]:
+        return []
+
+    @classmethod
+    def from_config(cls, config: dict) -> "_Mxfp4VocabQuantConfig":
+        del config
+        return cls()
+
+    def get_quant_method(self, layer: torch.nn.Module, prefix: str):
+        del layer, prefix
+        return _Mxfp4VocabLinearMethod()
+
+
 def _unbundle_dspark_weights(
     weights: Iterable[tuple[str, torch.Tensor]],
+    *,
+    keep_lm_head: bool = False,
 ) -> Iterable[tuple[str, torch.Tensor]]:
     """Rename a draft bundled under `model.mtp.*` to the standalone export
     layout and drop the target's weights, whose names would clash."""
     for name, loaded_weight in weights:
+        if keep_lm_head and name.startswith(("lm_head.", "model.lm_head.")):
+            yield name.removeprefix("model."), loaded_weight
+            continue
         rest = name.removeprefix(_BUNDLED_PREFIX)
         if rest == name:
             continue
@@ -157,15 +269,28 @@ class Ernie5_5DSparkModel(nn.Module):
         )
 
         use_tl = vllm_config.kernel_config.linear_backend == "tilelang"
+        markov_quant_env = (
+            os.environ.get("SPARK_ERNIE_MARKOV_HEAD_QUANT", "mxfp4").strip().lower()
+        )
+        markov_mxfp4 = (
+            use_tl
+            and markov_quant_env == "mxfp4"
+            and config.dspark_markov_rank % 128 == 0
+            and torch.get_default_dtype() == torch.bfloat16
+        )
         markov_quantization = (
-            "packed_bf16"
-            if (
-                use_tl
-                and packed_bf16_supported(
-                    config.dspark_markov_rank, torch.get_default_dtype()
+            None
+            if markov_mxfp4
+            else (
+                "packed_bf16"
+                if (
+                    use_tl
+                    and packed_bf16_supported(
+                        config.dspark_markov_rank, torch.get_default_dtype()
+                    )
                 )
+                else None
             )
-            else None
         )
         self.markov_head = DSparkMarkovHead(
             config.vocab_size,
@@ -176,10 +301,12 @@ class Ernie5_5DSparkModel(nn.Module):
             vocab_parallel=use_tl,
         )
         if use_tl:
-            self.markov_head.markov_w2.tilelang_max_rows = (
-                vllm_config.scheduler_config.max_num_seqs
-            )
-            self.markov_head.markov_w2.tilelang_markov_head = True
+            w2 = self.markov_head.markov_w2
+            w2.tilelang_max_rows = vllm_config.scheduler_config.max_num_seqs
+            if markov_mxfp4 and w2.num_embeddings_per_partition % 64 == 0:
+                w2.tilelang_mxfp4_head = True
+            else:
+                w2.tilelang_markov_head = True
         self.confidence_head: DSparkConfidenceHead | None = None
         if getattr(config, "enable_confidence_head", False):
             if use_tl:
@@ -538,10 +665,42 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
         self.model = Ernie5_5DSparkModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        if getattr(self.config, "dspark_bundled_in_target", False):
-            self.checkpoint_weight_name_prefixes = (_BUNDLED_PREFIX,)
-        # Replaced by the target's lm_head after loading (has_own_lm_head = False).
+        use_tl = vllm_config.kernel_config.linear_backend == "tilelang"
+        draft_head_env = (
+            os.environ.get("SPARK_ERNIE_DRAFT_HEAD_QUANT", "mxfp4").strip().lower()
+        )
+        draft_head_mxfp4 = (
+            use_tl
+            and draft_head_env == "mxfp4"
+            and self.config.hidden_size % 128 == 0
+            and vllm_config.model_config.dtype == torch.bfloat16
+        )
+        # Replaced by the target's lm_head after loading unless draft_head_mxfp4
+        # creates a dedicated MXFP4 proposal head (leaving target.lm_head untouched).
         self.lm_head: Ernie5_5ParallelLMHead | None = None
+        if draft_head_mxfp4:
+            cand_head = Ernie5_5ParallelLMHead(
+                self.config.vocab_size,
+                self.config.hidden_size,
+                quant_config=_Mxfp4VocabQuantConfig(),
+                prefix=maybe_prefix(prefix, "lm_head"),
+                lm_head_quantization=None,
+            )
+            if cand_head.num_embeddings_per_partition % 64 == 0:
+                self.has_own_lm_head = True
+                cand_head.tilelang_mxfp4_head = True
+                cand_head.tilelang_max_rows = max(
+                    64,
+                    vllm_config.scheduler_config.max_num_seqs
+                    * vllm_config.speculative_config.num_speculative_tokens,
+                )
+                self.lm_head = cand_head
+        if getattr(self.config, "dspark_bundled_in_target", False):
+            self.checkpoint_weight_name_prefixes = (
+                (_BUNDLED_PREFIX, "lm_head.", "model.lm_head.")
+                if self.has_own_lm_head
+                else (_BUNDLED_PREFIX,)
+            )
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -675,7 +834,19 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
             processor.use_tilelang_vocab_projection
             and processor.scale == 1.0
             and processor.soft_cap is None
+            and not hasattr(w2, "mxfp4_in_features")
             and (_is_packed_head(w2) or _is_plain_bf16_head(w2))
+        )
+
+    @property
+    def supports_unfused_markov_greedy(self) -> bool:
+        w2 = self.model.markov_head.markov_w2
+        processor = self.logits_processor
+        return (
+            processor.use_tilelang_vocab_projection
+            and processor.scale == 1.0
+            and processor.soft_cap is None
+            and hasattr(w2, "mxfp4_in_features")
         )
 
     def markov_greedy_pairs_local(
@@ -849,6 +1020,21 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
     ) -> Iterable[tuple[str, torch.Tensor]]:
         for name, loaded_weight in weights:
             if name.startswith(_TARGET_OWNED):
+                if self.has_own_lm_head and name.startswith(
+                    ("lm_head.", "model.lm_head.")
+                ):
+                    norm_name = name.removeprefix("model.")
+                    if norm_name in (
+                        "lm_head.multimax_ranges",
+                        "lm_head.multimax_ts",
+                    ):
+                        assert self.lm_head is not None
+                        leaf = norm_name.partition(".")[2]
+                        getattr(self.lm_head, leaf).copy_(
+                            materialize_weight(loaded_weight)
+                        )
+                        continue
+                    yield norm_name, loaded_weight
                 continue
             if name in _DSPARK_RENAMES:
                 name = _DSPARK_RENAMES[name]
@@ -882,11 +1068,19 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         # Lets the loader skip the bundling target's shards without draft weights.
         bundled = getattr(self.config, "dspark_bundled_in_target", False)
-        return bundled and not name.startswith(_BUNDLED_PREFIX)
+        if not bundled:
+            return False
+        if name.startswith(_BUNDLED_PREFIX):
+            return False
+        if self.has_own_lm_head and name.startswith(("lm_head.", "model.lm_head.")):
+            return False
+        return True
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if getattr(self.config, "dspark_bundled_in_target", False):
-            weights = _unbundle_dspark_weights(weights)
+            weights = _unbundle_dspark_weights(
+                weights, keep_lm_head=self.has_own_lm_head
+            )
         loaded_params = load_ernie5_5_weights(
             self,
             self._map_weights(weights),
@@ -897,17 +1091,89 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
         ):
             self.model.confidence_head = None
         # Replaced by the target's modules, so nothing to load for them.
+        # When `has_own_lm_head` uses streaming MXFP4, `lm_head.weight_scale` is
+        # populated alongside `lm_head.weight` by the streaming weight loader.
+        shared_prefixes = (
+            ("model.embed_tokens.", "lm_head.weight_scale")
+            if self.has_own_lm_head
+            else ("lm_head.", "model.embed_tokens.")
+        )
         loaded_params.update(
             name
             for name, _ in self.named_parameters()
-            if name.startswith(("lm_head.", "model.embed_tokens."))
+            if name.startswith(shared_prefixes)
         )
+        if self.has_own_lm_head and self.lm_head is not None and hasattr(
+            self.lm_head, "mxfp4_in_features"
+        ):
+            self.lm_head.tilelang_vocab_dtype = (
+                self.logits_processor.head_dtype or torch.bfloat16
+            )
+            logger.info_once(
+                "Stream-quantized DSpark draft.lm_head (%d x %d) to SM120 MXFP4 (%.2f MiB).",
+                int(self.lm_head.weight.shape[0]),
+                int(self.lm_head.mxfp4_in_features),
+                (self.lm_head.weight.nbytes + self.lm_head.weight_scale.nbytes)
+                / (1024 * 1024),
+            )
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
         return loaded_params
+
+    def declare_kernels(self) -> None:
+        from vllm.models.deepseek_v4_1.tilelang.vocab import prepare_mxfp4_head
+
+        w2 = self.model.markov_head.markov_w2
+        if hasattr(w2, "mxfp4_in_features"):
+            prepare_mxfp4_head(
+                w2, getattr(w2, "tilelang_vocab_dtype", torch.bfloat16)
+            )
+        if self.has_own_lm_head and self.lm_head is not None and hasattr(
+            self.lm_head, "mxfp4_in_features"
+        ):
+            prepare_mxfp4_head(
+                self.lm_head,
+                getattr(self.lm_head, "tilelang_vocab_dtype", torch.bfloat16),
+            )
+
+    def _quantize_mxfp4_head(self, head: nn.Module, label: str) -> None:
+        from vllm.model_executor.utils import replace_parameter
+        from vllm.models.deepseek_v4_1.tilelang.vocab import quantize_mxfp4_weight
+
+        w = head.weight.contiguous()
+        n, k = int(w.shape[0]), int(w.shape[1])
+        packed, sf_packed = quantize_mxfp4_weight(w)
+        replace_parameter(head, "weight", packed)
+        replace_parameter(head, "weight_scale", sf_packed)
+        head.mxfp4_in_features = k
+        head.tilelang_vocab_dtype = self.logits_processor.head_dtype or torch.bfloat16
+        logger.info_once(
+            "Quantized DSpark %s (%d x %d) to SM120 MXFP4 (%.2f MiB).",
+            label,
+            n,
+            k,
+            (packed.nbytes + sf_packed.nbytes) / (1024 * 1024),
+        )
 
     def process_weights_after_loading(self) -> None:
         fold_vha(self)
         self.model.finalize_mhc_broadcast_weights()
+        w2 = self.model.markov_head.markov_w2
+        quantized_any = False
+        if getattr(w2, "tilelang_mxfp4_head", False) and not hasattr(
+            w2, "mxfp4_in_features"
+        ):
+            self._quantize_mxfp4_head(w2, "markov_w2")
+            quantized_any = True
+        if (
+            self.has_own_lm_head
+            and self.lm_head is not None
+            and getattr(self.lm_head, "tilelang_mxfp4_head", False)
+            and not hasattr(self.lm_head, "mxfp4_in_features")
+        ):
+            self._quantize_mxfp4_head(self.lm_head, "draft.lm_head")
+            quantized_any = True
+        if quantized_any:
+            torch.cuda.empty_cache()
         from .moe import Ernie5_5MoE
 
         packed_gates = sum(
