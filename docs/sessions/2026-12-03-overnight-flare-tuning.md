@@ -76,7 +76,25 @@ Both GB10 nodes were cleanly rebooted after building and streaming `spark-ernie5
 | `decode-en T=0` | `52.8 tok/s` (`step=49.3 ms`, `acc=2.61`) | `52.4 tok/s` (`step=48.2 ms`, `acc=2.51`) | `-0.8%` (`-1.1 ms/step`) |
 | `prefill-4k` decode step | `40.9 tok/s` (`step=57.1 ms`) | **`43.1 tok/s`** (`step=54.1 ms`) | **`+5.4%`** (`-3.0 ms`) |
 
-### `sparkDash DecodeBench` (`max_tokens=1024`, `thinking=false`, `T=1.0`, `top_p=0.95`, `n=2`, Unlocked Clocks, Thermal-Gated)
+### `sparkDash DecodeBench` (Standard `README.md` Protocol: `max_tokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, `n=3` Median, Unlocked Clocks, Thermal-Gated, `v0.4.2` README Baseline vs `v0.4.3`)
+
+| Prompt Type | `C` | `v0.4.2` (`150bd89cc`) Agg | `v0.4.3` (`fb5d12968`) Agg | Agg Delta | `v0.4.2` ITL `p50` | `v0.4.3` ITL `p50` / `p95` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`structured`** | `1` | `142.2` | **`148.1 tok/s`** | **`+4.17%`** | `55.1 ms` | **`54.0`** / `60.5 ms` |
+| **`structured`** | `2` | `232.1` | **`257.9 tok/s`** | **`+11.12%`** | — | **`61.1`** / `74.0 ms` |
+| **`structured`** | `4` | `378.5` | **`392.9 tok/s`** | **`+3.79%`** | — | **`78.1`** / `94.9 ms` |
+| **`structured`** | `8` | `609.5` | **`628.4 tok/s`** | **`+3.10%`** | `102.7 ms` | **`99.8`** / `114.7 ms` |
+| **`code`** | `1` | `91.5` | **`95.0 tok/s`** | **`+3.87%`** | `59.5 ms` | **`58.2`** / `97.6 ms` |
+| **`code`** | `2` | `131.5` | **`138.6 tok/s`** | **`+5.38%`** | `74.7 ms` | **`72.8`** / `87.1 ms` |
+| **`code`** | `4` | `184.7` | **`195.0 tok/s`** | **`+5.56%`** | `100.8 ms` | `101.4` / `120.3 ms` |
+| **`code`** | `8` | `267.9` | **`270.8 tok/s`** | **`+1.09%`** | `142.6 ms` | **`139.1`** / `164.2 ms` |
+| **`prose`** | `1` | `45.5` | **`45.9 tok/s`** | **`+0.77%`** | `48.0 ms` | **`45.8`** / `54.1 ms` |
+| **`prose`** | `2` | `70.1` | `67.7 tok/s` (`ps 38.6` vs `37.7`) | `-3.42%` | — | **`52.4`** / `104.0 ms` |
+| **`prose`** | `4` | `112.1` | **`119.1 tok/s`** | **`+6.23%`** | — | **`66.4`** / `76.8 ms` |
+| **`prose`** | `8` | `169.2` | **`171.5 tok/s`** | **`+1.35%`** | `88.7 ms` | **`85.6`** / `96.6 ms` |
+| **12-Cell Mean** | — | — | — | **`+3.58%`** (`11/12` wins) | — | **`C=8 -2.9..-3.5 ms`** |
+
+### `sparkDash DecodeBench` (Paired `max_tokens=1024, n=2` Sweep vs Isolated `d84ef2898` Baseline)
 
 | Prompt Type | `C` | `v0.4.2` Agg | `v0.4.3` Agg | Agg Delta | `v0.4.2` ITL `p50` | `v0.4.3` ITL `p50` | ITL Delta |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
