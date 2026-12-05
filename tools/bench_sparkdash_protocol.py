@@ -21,6 +21,7 @@ import argparse
 import concurrent.futures
 from dataclasses import dataclass, field
 import json
+import math
 import statistics
 import subprocess
 import time
@@ -368,6 +369,9 @@ def run_decode_bench(
     temperature: float,
     top_p: float = 0.95,
     decode_repeats: int = 3,
+    min_decode_samples: int = 10,
+    concurrencies: list[int] | None = None,
+    prompts: list[str] | None = None,
     cooldown: CooldownConfig | None = None,
 ) -> list[dict[str, Any]]:
     print("\n=== DecodeBench (sparkDash protocol) ===", flush=True)
@@ -382,11 +386,9 @@ def run_decode_bench(
         thinking=False,
     )
 
-    plan = [
-        ("structured", [1, 2, 4, 8]),
-        ("code", [1, 2, 4, 8]),
-        ("prose", [1, 2, 4, 8]),
-    ]
+    conc_list = concurrencies or [1, 2, 4, 8]
+    prompt_list = prompts or ["structured", "code", "prose"]
+    plan = [(ptype, conc_list) for ptype in prompt_list]
     blocks = [
         (thinking, ptype, c)
         for thinking in thinking_modes
@@ -404,7 +406,8 @@ def run_decode_bench(
                 flush=True,
             )
         base_prompt = DECODE_PROMPTS[ptype]
-        reps = max(1, decode_repeats)
+        min_reps = math.ceil(min_decode_samples / c) if min_decode_samples > 0 else 1
+        reps = max(1, decode_repeats, min_reps)
         run_mean_tps: list[float] = []
         run_agg_tps: list[float] = []
         all_ttfts: list[float] = []
@@ -453,8 +456,14 @@ def run_decode_bench(
             "prompt_type": ptype,
             "concurrency": c,
             "repeats": reps,
-            "mean_per_stream_tps": round(statistics.median(run_mean_tps), 2),
-            "aggregate_tps": round(statistics.median(run_agg_tps), 2),
+            "stream_samples": reps * c,
+            "mean_per_stream_tps": round(statistics.mean(run_mean_tps), 2),
+            "aggregate_tps": round(statistics.mean(run_agg_tps), 2),
+            "median_per_stream_tps": round(statistics.median(run_mean_tps), 2),
+            "median_agg_tps": round(statistics.median(run_agg_tps), 2),
+            "stdev_per_stream_tps": round(statistics.stdev(run_mean_tps), 2) if len(run_mean_tps) > 1 else 0.0,
+            "stdev_agg_tps": round(statistics.stdev(run_agg_tps), 2) if len(run_agg_tps) > 1 else 0.0,
+            "mean_ttft_ms": round(statistics.mean(all_ttfts), 2),
             "median_ttft_ms": round(statistics.median(all_ttfts), 2),
             "ttft_p50_ms": round(percentile(all_ttfts, 0.50), 2),
             "ttft_p95_ms": round(percentile(all_ttfts, 0.95), 2),
@@ -466,7 +475,7 @@ def run_decode_bench(
         }
         out_rows.append(row)
         print(
-            f"  {ptype:10s} C={c} (n={reps}) | per-stream={row['mean_per_stream_tps']:6.1f} tok/s | "
+            f"  {ptype:10s} C={c} (n={reps}, samples={reps * c}) | per-stream={row['mean_per_stream_tps']:6.1f} tok/s | "
             f"agg={row['aggregate_tps']:6.1f} tok/s | "
             f"ttft(p50/p95)={row['ttft_p50_ms']:5.1f}/{row['ttft_p95_ms']:5.1f} ms | "
             f"itl(p50/p95)={row['itl_p50_ms']:5.1f}/{row['itl_p95_ms']:5.1f} ms",
@@ -490,7 +499,23 @@ def main() -> None:
         "--decode-repeats",
         type=int,
         default=3,
-        help="Repeats per decode concurrency (median reported; default 3)",
+        help="Repeats per decode concurrency (average reported; default 3, raised by --min-decode-samples)",
+    )
+    ap.add_argument(
+        "--min-decode-samples",
+        type=int,
+        default=10,
+        help="Minimum total stream samples per decode cell via ceil(min_samples / C) floor (0 to disable; default 10)",
+    )
+    ap.add_argument(
+        "--concurrencies",
+        default="1,2,4,8",
+        help="Comma-separated decode concurrencies (default 1,2,4,8)",
+    )
+    ap.add_argument(
+        "--prompts",
+        default="structured,code,prose",
+        help="Comma-separated decode prompt types (default structured,code,prose)",
     )
     ap.add_argument(
         "--sizes",
@@ -521,6 +546,7 @@ def main() -> None:
     summary: dict[str, Any] = {
         "url": args.url,
         "model": args.model,
+        "min_decode_samples": args.min_decode_samples,
         "cooldown": {
             "cooldown_s": args.cooldown_s,
             "phase_cooldown_s": args.phase_cooldown_s,
@@ -531,6 +557,8 @@ def main() -> None:
     }
     if args.mode in ("all", "decode"):
         modes = [False, True] if args.thinking == "both" else [args.thinking == "true"]
+        concurrencies = [int(x.strip()) for x in args.concurrencies.split(",") if x.strip()]
+        prompts = [x.strip() for x in args.prompts.split(",") if x.strip()]
         summary["decode"] = run_decode_bench(
             args.url,
             args.model,
@@ -539,6 +567,9 @@ def main() -> None:
             args.temperature,
             args.top_p,
             args.decode_repeats,
+            min_decode_samples=args.min_decode_samples,
+            concurrencies=concurrencies,
+            prompts=prompts,
             cooldown=cooldown,
         )
         if args.mode == "all":

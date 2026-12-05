@@ -26,7 +26,7 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
 
 ## Verified TP2 Benchmarks (2× DGX Spark GB10)
 
-The **sparkDash** full-suite numbers below were measured on `48e146bc1` (`v0.4.4`, `2026-12-05`, default `1M` context, clean reboot, clocks unlocked: GPU `3,003 MHz`, CPU big cores `3.9 GHz`, `performance` governor, thermally gated `GPU <= 60°C, CPU <= 70°C`) using `tools/bench_sparkdash_protocol.py --mode all` (`maxTokens=2048`, `n=3` median for decode; `n=3/3/3/3/2/2` for prefill) with `scripts/tp2.sh` defaults (`--load-format direct --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 1048576 --max-num-batched-tokens 8448 --max-num-seqs 8 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true,"rejection_sample_method":"block"}'`).
+The **sparkDash** full-suite numbers below were measured on `48e146bc1` (`v0.4.4`, `2026-12-05`, default `1M` context, clean reboot, clocks unlocked: GPU `3,003 MHz`, CPU big cores `3.9 GHz`, `performance` governor, thermally gated `GPU <= 60°C, CPU <= 70°C`) using `tools/bench_sparkdash_protocol.py` (`maxTokens=2048`, `--min-decode-samples 10`: `C=1` `n=10` avg, `C=2` `n=5` / `10`-stream avg, `C=4, 8` `n=3`; `n=3/3/3/3/2/2` for prefill) with `scripts/tp2.sh` defaults (`--load-format direct --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 1048576 --max-num-batched-tokens 8448 --max-num-seqs 8 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true,"rejection_sample_method":"block"}'`).
 
 ### Prefill Throughput (`sparkDash PrefillBench`, uncalibrated `prompt_tokens / TTFT`, `48e146bc1`, `1M` context)
 
@@ -39,15 +39,15 @@ The **sparkDash** full-suite numbers below were measured on `48e146bc1` (`v0.4.4
 | **64K** | `62,836` | `16.148 s` | **`3,891.2`** / `3,921.8 tok/s` | `3,915.7` / `3,959.6 tok/s` | 2 |
 | **128K** | `125,649` | `34.727 s` | **`3,618.2`** / `3,631.4 tok/s` | `3,633.8` / `3,652.6 tok/s` | 2 |
 
-### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, `n=3` median, DSpark `k=7`, `48e146bc1`, `1M` context)
+### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, `C=1/2 n=10/5 avg · C=4/8 n=3`, DSpark `k=7`, `48e146bc1`, `1M` context)
 
 | Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT (`p50`/`p95`) · ITL (`p50`/`p95`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **`structured`** (`count 1->200`) | **`147.9 tok/s`** | `127.4` / **`254.6 tok/s`** | `99.5` / **`395.3 tok/s`** | `78.9` / **`631.0 tok/s`** (`8/8`) | `170.7 / 173.4 ms` · `53.4 / 59.2 ms` |
-| **`code`** | **`88.2 tok/s`** | `70.5` / **`134.9 tok/s`** | `51.4` / **`194.4 tok/s`** | `38.4` / **`276.5 tok/s`** (`8/8`) | `184.5 / 184.6 ms` · `57.1 / 64.9 ms` |
-| **`prose`** | **`45.1 tok/s`** | `39.1` / **`73.7 tok/s`** | `32.1` / **`122.1 tok/s`** | `24.7` / **`176.6 tok/s`** (`8/8`) | `181.6 / 182.4 ms` · `45.7 / 57.4 ms` |
+| **`structured`** (`count 1->200`) | **`145.5 tok/s`** | `127.5` / **`250.8 tok/s`** | `99.5` / **`395.3 tok/s`** | `78.9` / **`631.0 tok/s`** (`8/8`) | `172.8 / 177.8 ms` · `54.4 / 60.5 ms` |
+| **`code`** | **`92.5 tok/s`** | `68.1` / **`132.8 tok/s`** | `51.4` / **`194.4 tok/s`** | `38.4` / **`276.5 tok/s`** (`8/8`) | `183.6 / 188.1 ms` · `59.3 / 70.2 ms` |
+| **`prose`** | **`45.2 tok/s`** | `37.8` / **`69.4 tok/s`** | `32.1` / **`122.1 tok/s`** | `24.7` / **`176.6 tok/s`** (`8/8`) | `182.1 / 187.6 ms` · `46.7 / 55.5 ms` |
 
-> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). Under `T=1.0, top_p=0.95` sampling, single-stream `code C=1` step latency improved (`58.2 -> 57.1 ms` p50, `p95` `97.6 -> 64.9 ms`; prior identical `n=3` draw measured `94.2 tok/s`, and deterministic `T=0.0` `bench_ernie` `code` hits `73.3 tok/s`), while `code C=8` (`276.5 tok/s`), `structured C=8` (`631.0 tok/s`), `prose C=2/4/8` (`73.7 / 122.1 / 176.6 tok/s`), and all 6 `PrefillBench` sizes (`4K..128K`) improved vs `v0.4.3`. Full `v0.4.4` qualification and rejected tracks are recorded in [docs/sessions/2026-12-05-v044-copy31-bugfixes.md](docs/sessions/2026-12-05-v044-copy31-bugfixes.md).*
+> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). Under `T=1.0, top_p=0.95` with `--min-decode-samples 10`, `C=1` (`n=10` avg: `code` `92.5 tok/s`, `σ=5.0`, `p50=92.9`; `structured` `145.5 tok/s`; `prose` `45.2 tok/s`) and `C=2` (`n=5`, `10` streams avg: `132.8 / 250.8 / 69.4 tok/s`) replace the noisy `n=3` draws, while `C=4/8` (`n=3`, `12/24` streams), `code C=8` (`276.5 tok/s`), `structured C=8` (`631.0 tok/s`), `prose C=2/4/8` (`69.4 / 122.1 / 176.6 tok/s`), and all 6 `PrefillBench` sizes (`4K..128K`) improve or match `v0.4.3`. Full `v0.4.4` qualification and rejected tracks are recorded in [docs/sessions/2026-12-05-v044-copy31-bugfixes.md](docs/sessions/2026-12-05-v044-copy31-bugfixes.md).*
 
 ### Memory & Integrity Verification
 
