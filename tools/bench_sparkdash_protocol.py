@@ -3,10 +3,11 @@
 
 Measures:
   1. PrefillBench: sequential unique-prefix prompts (4K..128K) with 16-token
-     fixed-overhead calibration and median throughput across repeats.
+     fixed-overhead calibration and both average and median throughput across repeats.
   2. DecodeBench: concurrent streaming decode throughput for `structured`,
-     `code`, and `prose` prompts with `thinking=false` and/or `thinking=true`
-     (decode tok/s = (completion_tokens - 1) / (t_last - t_first)).
+     `code`, and `prose` prompts with `thinking=false` and/or `thinking=true`,
+     reporting both average and median across repeats (`--min-decode-samples 10`
+     by default; decode tok/s = (completion_tokens - 1) / (t_last - t_first)).
 
 Usage:
   python3 tools/bench_sparkdash_protocol.py --url http://127.0.0.1:8100 --mode all
@@ -342,18 +343,23 @@ def run_prefill_bench(
         row = {
             "target_tokens": target,
             "prompt_tokens": int(statistics.median(pts)),
+            "mean_ttft_ms": round(statistics.mean(ttfts), 2),
             "median_ttft_ms": round(statistics.median(ttfts), 2),
             "ttft_p50_ms": round(percentile(ttfts, 0.50), 2),
             "ttft_p95_ms": round(percentile(ttfts, 0.95), 2),
+            "mean_uncalibrated_tps": round(statistics.mean(raw_tps_list), 2),
             "uncalibrated_tps": round(statistics.median(raw_tps_list), 2),
+            "mean_tps": round(statistics.mean(tps_list), 2),
             "median_tps": round(statistics.median(tps_list), 2),
             "repeats": repeats,
         }
         rows.append(row)
         print(
             f"  {target:>6d} tok | pt={row['prompt_tokens']:>6d} | "
-            f"ttft p50={row['ttft_p50_ms']/1000:6.3f}s p95={row['ttft_p95_ms']/1000:6.3f}s | "
-            f"raw={row['uncalibrated_tps']:7.1f} cal={row['median_tps']:7.1f} tok/s (n={repeats})",
+            f"ttft avg/med={row['mean_ttft_ms']/1000:6.3f}/{row['median_ttft_ms']/1000:6.3f}s "
+            f"(p95={row['ttft_p95_ms']/1000:6.3f}s) | "
+            f"raw avg/med={row['mean_uncalibrated_tps']:7.1f}/{row['uncalibrated_tps']:7.1f} | "
+            f"cal avg/med={row['mean_tps']:7.1f}/{row['median_tps']:7.1f} tok/s (n={repeats})",
             flush=True,
         )
         if s_idx + 1 < len(sizes):
@@ -459,6 +465,7 @@ def run_decode_bench(
             "stream_samples": reps * c,
             "mean_per_stream_tps": round(statistics.mean(run_mean_tps), 2),
             "aggregate_tps": round(statistics.mean(run_agg_tps), 2),
+            "mean_agg_tps": round(statistics.mean(run_agg_tps), 2),
             "median_per_stream_tps": round(statistics.median(run_mean_tps), 2),
             "median_agg_tps": round(statistics.median(run_agg_tps), 2),
             "stdev_per_stream_tps": round(statistics.stdev(run_mean_tps), 2) if len(run_mean_tps) > 1 else 0.0,
@@ -475,8 +482,9 @@ def run_decode_bench(
         }
         out_rows.append(row)
         print(
-            f"  {ptype:10s} C={c} (n={reps}, samples={reps * c}) | per-stream={row['mean_per_stream_tps']:6.1f} tok/s | "
-            f"agg={row['aggregate_tps']:6.1f} tok/s | "
+            f"  {ptype:10s} C={c} (n={reps}, samples={reps * c}) | "
+            f"per-stream avg/med={row['mean_per_stream_tps']:6.1f}/{row['median_per_stream_tps']:6.1f} tok/s | "
+            f"agg avg/med={row['aggregate_tps']:6.1f}/{row['median_agg_tps']:6.1f} tok/s (sd={row['stdev_agg_tps']:4.1f}) | "
             f"ttft(p50/p95)={row['ttft_p50_ms']:5.1f}/{row['ttft_p95_ms']:5.1f} ms | "
             f"itl(p50/p95)={row['itl_p50_ms']:5.1f}/{row['itl_p95_ms']:5.1f} ms",
             flush=True,
@@ -499,7 +507,7 @@ def main() -> None:
         "--decode-repeats",
         type=int,
         default=3,
-        help="Repeats per decode concurrency (average reported; default 3, raised by --min-decode-samples)",
+        help="Repeats per decode concurrency (both average and median reported; default 3, raised by --min-decode-samples)",
     )
     ap.add_argument(
         "--min-decode-samples",
