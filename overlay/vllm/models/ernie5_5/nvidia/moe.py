@@ -392,6 +392,11 @@ def _ernie5_5_routing_kernel(
     kofs = tl.arange(0, TOPK_PAD)
     scores = tl.load(scores_ptr + row * stride + offs).to(tl.float32)
     sel = scores + tl.load(bias_ptr + offs)
+    sel = tl.where(
+        (sel == sel) & (sel > -3.4028234663852886e38),
+        sel,
+        -3.4028234663852886e38,
+    )
     ids = tl.full((TOPK_PAD,), E, dtype=tl.int32)
     vals = tl.zeros((TOPK_PAD,), dtype=tl.float32)
     weights = tl.zeros((TOPK_PAD,), dtype=tl.float32)

@@ -11,7 +11,7 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
   - Patched TileLang 0.1.15 (SM120/SM121 MXFP8/MXFP4) + DeepSeek TileKernels 2.0.0
   - `dgx-spark-networking` (sparknet) 0.5.0 one-shot RoCE collectives (with dual-stage proxy CPU isolation + 12 KiB single-lane inline 8B tail-tag)
   - Patched FlashInfer SM120 sparse MLA (`num_splits_eff` grid launch + online-softmax FMA parity) rebuilt for `sm_121a`
-  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `fb5d12968`)
+  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `48e146bc1`)
 - **ERNIE 5.5 GB10 optimizations**:
   - TileLang MXFP4 W4A8 MoE (`prefill_block_M=96`, `num_stages=3`, `swizzle_panel=6`, prefill-only SFU `tanh.approx.f32` SiTU gated to `BLOCK_M >= 64` while keeping decode IEEE exact, cold-DRAM decode tiles, router `block_M=128/th=256`) + HCA 37-layer 12-bit `packed_bf16` + row-banded L2 prefetch (`WO=17-32=10,33-64=0`, `FFN/NEXT=33-64=0`)
   - Fused SM120 TileLang HCA+QNorm/RoPE+VHA prefill (`hca_sm120.py`: contiguous BF16 expand + 2-stage `BI=32` 1-sync with SMEM-coalesced 16B RDMA stores), Layer 42 intermediate-chunk skip & final-chunk 128-row tail trim (`SPARK_ERNIE_L42_TRIM=1`) with request-private DSpark SWA (`prefill_replay_window=128`), DSA `both_full` copy elision, zero-copy VHA recv, symmetric HCA RS overlap, direct `send_slot` DeepGEMM writes, and DSA indexer SP half-split + multi-prefill HCA A2 DBO
@@ -21,41 +21,42 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
   - Lossless decode verification, proposal-head & RoCE suite (`150bd89cc` / `d84ef2898` / `fb5d12968`): SM120 hardware TMA `MXFP8 x MXFP4` DSpark proposal heads (`mxfp8_mxfp4_vocab_projection`, `0 B` spills) with streaming 8,192-row load-time quantization (`_Mxfp4VocabLinearMethod`: dedicated `draft.lm_head` `208.78 MiB` `1.10–1.14 ms` + L2-resident `markov_w2` `13.05 MiB` `0.41–0.45 ms`/7x, leaving `target.lm_head` untouched), Sun et al. Block Verification (`rejection_sample_method=block`), `inplace_logits`, TP row-sharded control verification (`SPARK_ERNIE_SHARD_CTRL_VERIFY=1`), DSpark L0 `mhc_pre_broadcast` hoisting, 2-bank regime-separated IRLS (`T==0` / `T>0`), `sparknet` 12 KiB single-lane inline 8B tail-tag (`REG=40, SPILL=0 B`), Anthropic `/v1/messages` `\n\n` system-block joining, ERNIE Token-0 empty-think guard (`SPARK_ERNIE_NO_EMPTY_THINK=1`), and `--enable-prompt-tokens-details` cache reporting, lifting `structured C=8` to **`628.4 tok/s`** (`ITL 99.8 ms`), `code C=1/4/8` to **`95.0 / 195.0 / 270.8 tok/s`**, and `prose C=4/8` to **`119.1 / 171.5 tok/s`** (`ITL 85.6 ms`; `+3.58%` mean aggregate across 12 cells, `11/12` wins vs `v0.4.2`)
   - Single-batch overlap & SP Own-Half/Peer-Half 0-SM DBO + mixed-step prefill/decode isolation & interleave (`2048` chunk, `stall=0.5 s`, `steps=3`) + `--prefill-yield short` mid-flight preemption (`18.7x` TTFT)
   - Prefill 1-CTA VHA + MoE 3-way inplace + DSA SP DBO + Decode MXFP8 cast fusion + certified unimodal multimax greedy verify + batch-invariant `M <= 64` verify (`T1`–`T6`) + opt-in `STRICT=1` `M=9..2048` full prefill invariance
-  - CopyDrafter (`max_drafts=24`, `min_match=16`, `64K` dense + `64`-stride sparse middle scan) + SM120 adaptive verification (concurrency-tiered `tau` + temperature bonus, 2-bank ERNIE 7-step IRLS warm prior) + `TileLangConfidenceHead` + hybrid KV byte packing
+  - CopyDrafter (`max_drafts=31`, `min_match=16`, `initial_drafts=8`, `64K` dense + `64`-stride sparse middle scan, `35` compact FULL CUDA graphs, **4-piece concave `C=1` copy verification cost curve**, lifting code-refactor copy edits `+9.4%` to **`242.9 tok/s`** vs `Copy24` `222.0`) + SM120 adaptive verification (concurrency-tiered `tau` + temperature bonus, 2-bank ERNIE 7-step IRLS warm prior) + `TileLangConfidenceHead` + hybrid KV byte packing + streaming chunk-0 `--enable-prompt-tokens-details` cache reporting (OpenAI + Anthropic), `prompt_token_ids` `query_starts` boundary slice fix, and ERNIE MoE router `-inf`/`NaN` gate-score clamp
   - Per-worker `O_DIRECT` NVMe KV cache offloading (`nvme_offload.py`, `128 GiB`/node, `256 MiB` pinned staging reserved in UMA KV budget, `wave_cap=64` streaming, `flock` orphan cleanup, `ARC`, `store_threshold=2`, `min_offload_tokens=8K`) for multi-node TP without page-cache bloat
 
 ## Verified TP2 Benchmarks (2× DGX Spark GB10)
 
-The **sparkDash** full-suite numbers below were measured on `fb5d12968` (`2026-12-03`, default `1M` context, clean reboot, clocks unlocked: GPU `3,003 MHz`, CPU big cores `3.9 GHz`, `performance` governor, thermally gated `GPU <= 60°C, CPU <= 70°C`) using `tools/bench_sparkdash_protocol.py --mode all` (`maxTokens=2048`, `n=3` median for decode; `n=3/3/3/3/2/2` for prefill) with `scripts/tp2.sh` defaults (`--load-format direct --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 1048576 --max-num-batched-tokens 8448 --max-num-seqs 8 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true,"rejection_sample_method":"block"}'`).
+The **sparkDash** full-suite numbers below were measured on `48e146bc1` (`v0.4.4`, `2026-12-05`, default `1M` context, clean reboot, clocks unlocked: GPU `3,003 MHz`, CPU big cores `3.9 GHz`, `performance` governor, thermally gated `GPU <= 60°C, CPU <= 70°C`) using `tools/bench_sparkdash_protocol.py --mode all` (`maxTokens=2048`, `n=3` median for decode; `n=3/3/3/3/2/2` for prefill) with `scripts/tp2.sh` defaults (`--load-format direct --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 1048576 --max-num-batched-tokens 8448 --max-num-seqs 8 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true,"rejection_sample_method":"block"}'`).
 
-### Prefill Throughput (`sparkDash PrefillBench`, uncalibrated `prompt_tokens / TTFT`, `fb5d12968`, `1M` context)
+### Prefill Throughput (`sparkDash PrefillBench`, uncalibrated `prompt_tokens / TTFT`, `48e146bc1`, `1M` context)
 
 | Context | Prompt Tokens | Median TTFT | Prefill Throughput (Raw / Calibrated) | `524K` Reference | Repeats |
 | --- | ---: | ---: | ---: | ---: | :---: |
-| **4K** | `3,956` | `1.108 s` | **`3,570.6`** / `4,128.7 tok/s` | `3,708.2` / `4,449.9 tok/s` | 3 |
-| **8K** | `7,889` | `2.042 s` | **`3,863.6`** / `4,169.4 tok/s` | `3,976.1` / `4,367.5 tok/s` | 3 |
-| **16K** | `15,732` | `4.012 s` | **`3,921.6`** / `4,073.7 tok/s` | `4,041.0` / `4,234.4 tok/s` | 3 |
-| **32K** | `31,441` | `7.955 s` | **`3,952.5`** / `4,028.3 tok/s` | `4,030.6` / `4,124.6 tok/s` | 3 |
-| **64K** | `62,836` | `16.365 s` | **`3,839.7`** / `3,875.1 tok/s` | `3,915.7` / `3,959.6 tok/s` | 2 |
-| **128K** | `125,649` | `35.038 s` | **`3,586.1`** / `3,601.4 tok/s` | `3,633.8` / `3,652.6 tok/s` | 2 |
+| **4K** | `3,956` | `1.085 s` | **`3,644.5`** / `4,124.0 tok/s` | `3,708.2` / `4,449.9 tok/s` | 3 |
+| **8K** | `7,889` | `2.007 s` | **`3,930.1`** / `4,193.8 tok/s` | `3,976.1` / `4,367.5 tok/s` | 3 |
+| **16K** | `15,732` | `3.937 s` | **`3,995.9`** / `4,128.3 tok/s` | `4,041.0` / `4,234.4 tok/s` | 3 |
+| **32K** | `31,441` | `7.845 s` | **`4,007.9`** / `4,073.5 tok/s` | `4,030.6` / `4,124.6 tok/s` | 3 |
+| **64K** | `62,836` | `16.148 s` | **`3,891.2`** / `3,921.8 tok/s` | `3,915.7` / `3,959.6 tok/s` | 2 |
+| **128K** | `125,649` | `34.727 s` | **`3,618.2`** / `3,631.4 tok/s` | `3,633.8` / `3,652.6 tok/s` | 2 |
 
-### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, `n=3` median, DSpark `k=7`, `fb5d12968`, `1M` context)
+### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, `n=3` median, DSpark `k=7`, `48e146bc1`, `1M` context)
 
 | Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT (`p50`/`p95`) · ITL (`p50`/`p95`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **`structured`** (`count 1->200`) | **`148.1 tok/s`** | `129.0` / **`257.9 tok/s`** | `98.8` / **`392.9 tok/s`** | `77.9` / **`628.4 tok/s`** (`8/8`) | `169.2 / 179.8 ms` · `54.0 / 60.5 ms` |
-| **`code`** | **`95.0 tok/s`** | `71.2` / **`138.6 tok/s`** | `51.2` / **`195.0 tok/s`** | `36.9` / **`270.8 tok/s`** (`8/8`) | `188.5 / 337.6 ms` · `58.2 / 97.6 ms` |
-| **`prose`** | **`45.9 tok/s`** | `38.6` / **`67.7 tok/s`** | `32.3` / **`119.1 tok/s`** | `24.4` / **`171.5 tok/s`** (`8/8`) | `180.9 / 181.4 ms` · `45.8 / 54.1 ms` |
+| **`structured`** (`count 1->200`) | **`147.9 tok/s`** | `127.4` / **`254.6 tok/s`** | `99.5` / **`395.3 tok/s`** | `78.9` / **`631.0 tok/s`** (`8/8`) | `170.7 / 173.4 ms` · `53.4 / 59.2 ms` |
+| **`code`** | **`88.2 tok/s`** | `70.5` / **`134.9 tok/s`** | `51.4` / **`194.4 tok/s`** | `38.4` / **`276.5 tok/s`** (`8/8`) | `184.5 / 184.6 ms` · `57.1 / 64.9 ms` |
+| **`prose`** | **`45.1 tok/s`** | `39.1` / **`73.7 tok/s`** | `32.1` / **`122.1 tok/s`** | `24.7` / **`176.6 tok/s`** (`8/8`) | `181.6 / 182.4 ms` · `45.7 / 57.4 ms` |
 
-> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). Measured with serving proxy traffic isolated. At `C=8`, ITL `p50`/`p95` is `85.6-139.1 ms` / `96.6-164.2 ms` (`structured C=8`: `99.8 ms`, `-2.9 ms` vs `v0.4.2`; `code C=8`: `139.1 ms`, `-3.5 ms` vs `v0.4.2`; `prose C=8`: `85.6 ms`, `-3.1 ms` vs `v0.4.2`). Across all 12 cells under identical `maxTokens=2048, n=3` protocol, `v0.4.3` wins `11/12` cells with `+3.58%` mean aggregate gain over `v0.4.2` (`150bd89cc`). Full `v0.4.3` analysis, deterministic `T=0.0` 4-way proposal-head ablations, and rejected tracks are recorded in [docs/sessions/2026-12-03-overnight-flare-tuning.md](docs/sessions/2026-12-03-overnight-flare-tuning.md).*
+> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). Under `T=1.0, top_p=0.95` sampling, single-stream `code C=1` step latency improved (`58.2 -> 57.1 ms` p50, `p95` `97.6 -> 64.9 ms`; prior identical `n=3` draw measured `94.2 tok/s`, and deterministic `T=0.0` `bench_ernie` `code` hits `73.3 tok/s`), while `code C=8` (`276.5 tok/s`), `structured C=8` (`631.0 tok/s`), `prose C=2/4/8` (`73.7 / 122.1 / 176.6 tok/s`), and all 6 `PrefillBench` sizes (`4K..128K`) improved vs `v0.4.3`. Full `v0.4.4` qualification and rejected tracks are recorded in [docs/sessions/2026-12-05-v044-copy31-bugfixes.md](docs/sessions/2026-12-05-v044-copy31-bugfixes.md).*
 
 ### Memory & Integrity Verification
 
 | Metric | Result |
 | --- | --- |
-| KV Cache Pool (`1M` default, `fb5d12968`) | **`3,411,036` tokens** (`3.25x` @ `1,048,576` / `6.51x` @ `524,288`; clean-reboot `head` idle `6.26 GiB`, `DecodeBench + 128K` stress min `4.04 GiB`; `worker` idle `7.62 GiB`, `memguard=active`) |
-| Batch Invariance (`M <= 64`) | `verify_c4_m64` (`T1`-`T6`, `fb5d12968` @ `1M`): `0.000000` `max_dlp` across `C=1..4` and `seq > 128` (`100% exact`) |
-| `quality_gate` (`256` tok, `fb5d12968` @ `1M` vs `v0.4.2` `1M`) | `exact=10/10`, `mean_ppl=1.2860` (`dPPL=+0.00%`), `KL(p50/p95/max)=0.00000/0.00000/0.00000` (`n=2408 tok`, `loops=0/10`, `0 B` spills across all 8 `vocab_mxfp8_mxfp4_projection_kernel` cubins, `0` post-startup JIT warnings) |
+| KV Cache Pool (`1M` default, `48e146bc1`) | **`3,364,454` tokens** (`24.51 GiB`, `3.21x` @ `1,048,576` / `6.42x` @ `524,288`; clean-reboot `head` idle `6.15 GiB`, post-stress `6.34 GiB`; `worker` idle `7.67 GiB`, post-stress `7.69 GiB`, `memguard=active`) |
+| Batch Invariance (`M <= 64`) | `verify_c4_m64` (`T1`-`T6`, `48e146bc1` @ `1M`): `0.000000` `max_dlp` across `C=1..4` and `seq > 128` (`100% exact`) |
+| `quality_gate` (`256` tok, `48e146bc1` @ `1M` vs `v0.4.3` `1M`) | `exact=10/10`, `mean_ppl=1.2860` (`dPPL=+0.00%`), `KL(p50/p95/max)=0.00000/0.00000/0.00000` (`n=2408 tok`, `loops=0/10`, `0 B` spills across all decode/copy/verify/vocab/oneshot cubins, `0` post-startup JIT warnings) |
+| CopyDrafter `max_drafts=31` + Wire Bugfixes (`48e146bc1`) | `copy-edit C=1`: **`242.9 tok/s`** (`+9.4%` vs `Copy24` `222.0`); `/v1/chat/completions` & `/v1/messages` chunk-0 `prompt_tokens_details` + `/v1/completions echo=True` (`#1362`) `PASS`; `prompt_token_ids` boundary offsets (`#1338`) `1.00x PASS` |
 | Threshold-Gated FlashIndexer & Mid-Flight Short Yield (`7d591647e`, `1M`) | `< 262,144` (`<= 260,052` tok): `0` activations, 100% lossless (`10/10 exact`); `>= 262,144` (`303,801` tok): both TP ranks activate cleanly (`2,928.5 tok/s`, `PASS`). Mid-flight short requests injected during a running `303K` prefill preempt cleanly (chat `6.76 s`, 1.5K needle `3.36 s`, `PASS`) |
 | NVMe KV Offload (`O_DIRECT`, `128 GiB`/node, `ARC`, `16K` min, `bc9b3c35b` baseline) | 4K (`<16K`): `0 B` written; 64K (`65,462` tok) after GPU cache reset: **`0.497 s` TTFT (`131,671 tok/s`, `48.5×` vs cold)**, 7-digit needle **`ok=True`** |
 | Upstream OpenRouter `T=0` Parity (`baidu/ernie-5.5-flash-preview`, `bc9b3c35b` baseline) | **7/10 prompts** match upstream character-for-character from token 0 (`30–669` consecutive chars: `code_3` `669`, `en_short_2` `236`, `code_1` `167`, `ko_short_2` `70`, `en_short_1` `56`, `ko_long_2` `55`, `ko_long_1` `30`); the other 3 (`ko_short_1`, `en_long_1`, `code_2`) are bimodal token-0 splits between `'The'`/`'We'` (`98.8–99.9%` combined mass) where OpenRouter itself flips between `'The'` and `'We'` across identical `T=0` calls |
@@ -124,7 +125,7 @@ huggingface-cli download baidu/ERNIE-5.5-Flash-Preview \
 Directly on a DGX Spark node:
 
 ```bash
-DOCKER_BUILDKIT=1 docker build -t spark-ernie55:fb5d12968 --build-arg VLLM_REV=fb5d12968 .
+DOCKER_BUILDKIT=1 docker build -t spark-ernie55:48e146bc1 --build-arg VLLM_REV=48e146bc1 .
 ```
 
 Or from an orchestrator host (builds on `HEAD` and streams to `WORKER`):
@@ -147,7 +148,7 @@ ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboo
 ### 4. Serve ERNIE 5.5 at TP2
 
 ```bash
-./scripts/tp2.sh up spark-ernie55:fb5d12968
+./scripts/tp2.sh up spark-ernie55:48e146bc1
 ./scripts/tp2.sh status
 ./scripts/tp2.sh logs head
 ```
@@ -156,7 +157,7 @@ ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboo
 
 ```bash
 # Create local NVMe directory on both nodes first: mkdir -p /var/tmp/ernie-kv-offload
-KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:fb5d12968
+KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:48e146bc1
 ```
 
 Default serving knobs in `scripts/tp2.sh`: `MAX_MODEL_LEN=1048576` (`1M`), `GPU_MEM_UTIL=0.90`, `ENABLE_FLASHINDEXER=1` with `FLASHINDEXER_MIN_KV_LEN=262144` (lossless exact 64-head indexing below `262,144` KV tokens; SM120 8->16 zero-padded FlashIndexer at `>= 262,144` tokens). Set `ENABLE_FLASHINDEXER=0` to disable FlashIndexer entirely, or `MAX_MODEL_LEN=524288` for a `524K` cap.

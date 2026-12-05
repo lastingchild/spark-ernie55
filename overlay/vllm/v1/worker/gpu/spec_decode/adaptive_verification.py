@@ -78,6 +78,7 @@ _CALIBRATED_INIT_PROBS: tuple[float, ...] = (0.68, 0.55, 0.50, 0.48, 0.46)
 DEFAULT_TAU_C2_4 = 0.11
 DEFAULT_TAU_C5_8 = 0.14
 DEFAULT_TEMP_TAU_BONUS = 0.03
+_C1_CONCAVE_COPY = os.environ.get("SPARK_ERNIE_C1_CONCAVE_COPY", "1") == "1"
 
 
 def _env_opt_float(name: str, default: float | None = None) -> float | None:
@@ -447,6 +448,34 @@ class AdaptiveVerificationManager:
                     )
                 )
                 r1 = np.minimum(rows, base_block)
+                if _C1_CONCAVE_COPY:
+                    hi_s = float(
+                        getattr(
+                            self,
+                            "calibrated_high_row_cost_scale",
+                            CALIBRATED_HIGH_ROW_COST_SCALE,
+                        )
+                    )
+                    w_knee = int(
+                        getattr(self, "wide_row_cost_knee", WIDE_ROW_COST_KNEE)
+                    )
+                    w_s = float(
+                        getattr(
+                            self,
+                            "calibrated_wide_row_cost_scale",
+                            CALIBRATED_WIDE_ROW_COST_SCALE,
+                        )
+                    )
+                    r2 = np.maximum(np.minimum(rows, knee) - base_block, 0)
+                    r3 = np.maximum(np.minimum(rows, w_knee) - knee, 0)
+                    r4 = np.maximum(rows - w_knee, 0)
+                    return (
+                        1.0
+                        + c1_rc * r1
+                        + self.row_cost * r2
+                        + (self.row_cost * hi_s) * r3
+                        + (self.row_cost * w_s) * r4
+                    )
                 if knee > base_block:
                     r2 = np.maximum(np.minimum(rows, knee) - base_block, 0)
                     r3 = np.maximum(rows - knee, 0)

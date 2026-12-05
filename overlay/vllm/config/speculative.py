@@ -1850,10 +1850,16 @@ class SpeculativeConfig:
             # verifies; copy drafts are one-hot proposals, as greedy DSpark
             # drafts are, so no draft logits exist for them. The lookahead is at
             # least DSpark's block.
+            import os as _os
+
+            _c_min = int(_os.environ.get("SPARK_ERNIE_COPY_MIN_MATCH", "16"))
+            _c_max = int(_os.environ.get("SPARK_ERNIE_COPY_MAX_DRAFTS", "31"))
+            _c_init = int(_os.environ.get("SPARK_ERNIE_COPY_INITIAL_DRAFTS", "8"))
+            _eff_max = max(_c_max, self.num_speculative_tokens)
             self.copy_drafts = CopyDraftsConfig(
-                max_drafts=max(
-                    CopyDraftsConfig().max_drafts, self.num_speculative_tokens
-                )
+                min_match=_c_min,
+                max_drafts=_eff_max,
+                initial_drafts=min(_c_init, _eff_max),
             )
 
         if (
