@@ -269,6 +269,7 @@ def _prepare_index_provenance(cache_dir: str) -> str:
         Path(__file__).resolve().parent,
         vllm_models_dir / "ernie5_5" / "mhc_kernels.py",
         vllm_models_dir / "ernie5_5" / "nvidia" / "dsa_sm120.py",
+        vllm_models_dir / "ernie5_5" / "nvidia" / "dspark_kernels.py",
         vllm_models_dir / "ernie5_5" / "nvidia" / "mhc_prefill.py",
         vllm_models_dir / "ernie5_5" / "nvidia" / "sp_prefill.py",
     ]

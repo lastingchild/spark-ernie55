@@ -1208,10 +1208,35 @@ class MoERunner(MoERunnerInterface):
                             fused_output, shared_output
                         )
             else:
-                cat_buf = torch.cat((fused_output, shared_output), dim=-1)
-                packed = tensor_model_parallel_all_reduce(cat_buf)
-                fused_output = packed[..., :r_dim].contiguous()
-                shared_output = packed[..., r_dim:]
+                if (
+                    getattr(self.routed_output_transform, "_ernie_tl_epilogue", False)
+                    and fused_output.is_cuda
+                    and fused_output.dtype == torch.bfloat16
+                    and fused_output.is_contiguous()
+                    and shared_output.is_contiguous()
+                    and fused_output.numel() % 8 == 0
+                    and shared_output.numel() % 8 == 0
+                    and fused_output.shape[0] <= 64
+                ):
+                    from vllm.models.ernie5_5.nvidia.dspark_kernels import (
+                        pack_pair_flat_bf16,
+                    )
+
+                    orig_r_shape = fused_output.shape
+                    orig_s_shape = shared_output.shape
+                    r_numel = fused_output.numel()
+                    cat_flat = pack_pair_flat_bf16(
+                        fused_output.view(orig_r_shape[0], -1),
+                        shared_output.view(orig_s_shape[0], -1),
+                    )
+                    packed_1d = tensor_model_parallel_all_reduce(cat_flat).view(-1)
+                    fused_output = packed_1d[:r_numel].view(orig_r_shape)
+                    shared_output = packed_1d[r_numel:].view(orig_s_shape)
+                else:
+                    cat_buf = torch.cat((fused_output, shared_output), dim=-1)
+                    packed = tensor_model_parallel_all_reduce(cat_buf)
+                    fused_output = packed[..., :r_dim].contiguous()
+                    shared_output = packed[..., r_dim:]
             fused_output_is_reduced = True
         else:
             # Latent routed output has to be reduced before output transform,
@@ -1275,11 +1300,29 @@ class MoERunner(MoERunnerInterface):
             sp.finish_stashed_shared_rs_into(fused_output)
             result = fused_output
         elif shared_output is not None:
-            result = (
-                fused_output.add_(shared_output)
-                if reuse_output
-                else shared_output + fused_output
-            )
+            if (
+                getattr(self.routed_output_transform, "_ernie_tl_epilogue", False)
+                and fused_output.is_cuda
+                and fused_output.dtype == torch.bfloat16
+                and shared_output.dtype == torch.bfloat16
+                and fused_output.is_contiguous()
+                and shared_output.is_contiguous()
+                and fused_output.numel() % 8 == 0
+                and fused_output.shape[0] <= 64
+            ):
+                from vllm.models.ernie5_5.nvidia.dspark_kernels import add_pair_bf16
+
+                result = add_pair_bf16(
+                    shared_output,
+                    fused_output,
+                    out=fused_output if reuse_output else None,
+                )
+            else:
+                result = (
+                    fused_output.add_(shared_output)
+                    if reuse_output
+                    else shared_output + fused_output
+                )
         else:
             result = fused_output
         if result.dtype != self.moe_config.in_dtype and not fused_output_is_reduced:

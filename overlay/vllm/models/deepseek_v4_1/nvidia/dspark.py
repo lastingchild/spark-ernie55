@@ -313,6 +313,8 @@ class DSparkDeepseekV4Model(nn.Module):
             )
         else:
             self.embed_tokens = None
+        self._cached_mask_token_id: int | None = None
+        self._cached_mask_embed: torch.Tensor | None = None
 
         # Column-shard the projection of the target's auxiliary hidden states when
         # TP > 1 and gather the output: same arithmetic.
@@ -427,6 +429,51 @@ class DSparkDeepseekV4Model(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         assert self.embed_tokens is not None
         return self.embed_tokens(input_ids)
+
+    def cache_mask_embed(self, mask_token_id: int) -> None:
+        if self.embed_tokens is None:
+            return
+        weight = getattr(self.embed_tokens, "weight", None)
+        if weight is None or weight.device.type == "meta":
+            return
+        mask_id = torch.tensor(
+            [int(mask_token_id)], dtype=torch.int32, device=weight.device
+        )
+        with torch.no_grad():
+            self._cached_mask_token_id = int(mask_token_id)
+            self._cached_mask_embed = self.embed_tokens(mask_id).detach().clone()
+
+    def embed_query_block(
+        self,
+        input_ids: torch.Tensor,
+        block_size: int,
+        mask_token_id: int | None = None,
+    ) -> torch.Tensor:
+        cached = self._cached_mask_embed
+        if (
+            cached is None
+            or block_size <= 1
+            or input_ids.numel() == 0
+            or input_ids.numel() % block_size != 0
+            or (
+                mask_token_id is not None
+                and self._cached_mask_token_id != int(mask_token_id)
+            )
+        ):
+            return self.embed_input_ids(input_ids)
+        num_reqs = input_ids.numel() // block_size
+        anchor_ids = input_ids.view(num_reqs, block_size)[:, 0].contiguous()
+        anchor_embeds = self.embed_input_ids(anchor_ids)
+        if cached.device != anchor_embeds.device or cached.dtype != anchor_embeds.dtype:
+            cached = cached.to(device=anchor_embeds.device, dtype=anchor_embeds.dtype)
+        out = torch.empty(
+            (num_reqs, block_size, anchor_embeds.shape[-1]),
+            dtype=anchor_embeds.dtype,
+            device=anchor_embeds.device,
+        )
+        out[:, 0].copy_(anchor_embeds)
+        out[:, 1:].copy_(cached.view(1, 1, -1))
+        return out.view(num_reqs * block_size, anchor_embeds.shape[-1])
 
     def combine_hidden_states(
         self, aux_hidden_states: torch.Tensor, out: torch.Tensor | None = None
@@ -680,6 +727,17 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    def cache_mask_embed(self, mask_token_id: int) -> None:
+        self.model.cache_mask_embed(mask_token_id)
+
+    def embed_query_block(
+        self,
+        input_ids: torch.Tensor,
+        block_size: int,
+        mask_token_id: int | None = None,
+    ) -> torch.Tensor:
+        return self.model.embed_query_block(input_ids, block_size, mask_token_id)
 
     def combine_hidden_states(
         self, aux_hidden_states: torch.Tensor, out: torch.Tensor | None = None

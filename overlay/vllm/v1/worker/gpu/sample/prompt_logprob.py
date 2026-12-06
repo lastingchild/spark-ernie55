@@ -175,7 +175,11 @@ def get_prompt_logprobs_token_ids(
 ) -> torch.Tensor:
     token_ids = torch.empty(num_tokens, dtype=torch.int64, device=idx_mapping.device)
     tilelang_auxiliary.prompt_token_ids(
-        token_ids, query_start_loc, idx_mapping, num_computed_tokens, all_token_ids
+        token_ids,
+        query_start_loc[: idx_mapping.shape[0] + 1],
+        idx_mapping,
+        num_computed_tokens,
+        all_token_ids,
     )
     return token_ids
 
@@ -187,8 +191,11 @@ def compute_prompt_logprobs_with_chunking(
     num_prompt_logprobs: int,
     logprobs_mode: LogprobsMode = "raw_logprobs",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # Bound the logits workspace while writing every chunk into its final rows.
-    CHUNK_SIZE = 1024
+    # Project in fixed 128-row (ROW_TILES[-1]) chunks, padding any tail chunk
+    # to 128 rows so variable-length prompt_logprobs requests reuse a single
+    # [128, vocab] FP32 allocator block (~96 MiB) instead of stranding
+    # multi-GiB per-length cached segments on unified memory.
+    CHUNK_SIZE = 128
     if not 0 <= num_prompt_logprobs <= tilelang_topk_ids.TOPK_IDS_MAX:
         raise ValueError("prompt logprobs exceed the configured top-k range")
     rows = prompt_token_ids.shape[0]
@@ -201,9 +208,23 @@ def compute_prompt_logprobs_with_chunking(
     scores = torch.empty(shape, dtype=torch.float32, device=prompt_token_ids.device)
     ranks = torch.empty(rows, dtype=torch.int64, device=prompt_token_ids.device)
     logits_mode = logprobs_mode in ("raw_logits", "processed_logits")
+    chunk_hidden: torch.Tensor | None = None
+    if rows > 0 and rows % CHUNK_SIZE != 0:
+        chunk_hidden = torch.empty(
+            (CHUNK_SIZE, *prompt_hidden_states.shape[1:]),
+            dtype=prompt_hidden_states.dtype,
+            device=prompt_hidden_states.device,
+        )
     for start in range(0, rows, CHUNK_SIZE):
         end = min(start + CHUNK_SIZE, rows)
-        logits = logits_fn(prompt_hidden_states[start:end])
+        n = end - start
+        if n == CHUNK_SIZE:
+            logits = logits_fn(prompt_hidden_states[start:end])
+        else:
+            assert chunk_hidden is not None
+            chunk_hidden[:n].copy_(prompt_hidden_states[start:end])
+            chunk_hidden[n:].zero_()
+            logits = logits_fn(chunk_hidden)[:n]
         selected = token_ids[start:end]
         sampled = prompt_token_ids[start:end]
         if num_prompt_logprobs:
@@ -217,6 +238,7 @@ def compute_prompt_logprobs_with_chunking(
             ranks[start:end],
             logits_mode=logits_mode,
         )
+        del logits
 
     return token_ids, scores, ranks
 

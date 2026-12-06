@@ -207,6 +207,9 @@ def _compute_confidence_probs(
 class DSparkSpeculator(DFlashSpeculator):
     _speculator_name = "DSpark"
 
+    def _can_replay_truncated_graph(self) -> bool:
+        return self.draft_logits is None and not _needs_logits_for_acceptance(self)
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
@@ -338,6 +341,9 @@ class DSparkSpeculator(DFlashSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = load_dspark_model(target_model, self.vllm_config)
+        cache_mask = getattr(model, "cache_mask_embed", None)
+        if callable(cache_mask):
+            cache_mask(self.parallel_drafting_token_id)
         bind_auxiliary_stream = getattr(model, "bind_target_auxiliary_stream", None)
         if callable(bind_auxiliary_stream):
             bind_auxiliary_stream(target_model, self.hidden_states)

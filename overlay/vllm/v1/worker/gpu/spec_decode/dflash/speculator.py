@@ -508,6 +508,13 @@ class DFlashSpeculator(DraftModelSpeculator):
         super().reset_attn()
 
     @torch.inference_mode()
+    def _can_replay_truncated_graph(self) -> bool:
+        """Whether a captured full-depth CUDA graph can safely replay when
+        ``0 < active_spec < self.num_speculative_steps`` by masking tail
+        calibration slots before replay and zeroing tail confidence outputs."""
+        return False
+
+    @torch.inference_mode()
     def _run_model(
         self,
         num_tokens: int,
@@ -527,10 +534,21 @@ class DFlashSpeculator(DraftModelSpeculator):
             batch_descriptor=batch_descriptor,
             is_padding=self._is_padding[:num_tokens],
         ):
+            query_ids = self.input_buffers.input_ids[:num_tokens]
+            embed_block = getattr(self.model, "embed_query_block", None)
+            inputs_embeds = (
+                embed_block(
+                    query_ids,
+                    self.num_query_per_req,
+                    self.parallel_drafting_token_id,
+                )
+                if callable(embed_block) and self.num_query_per_req > 1
+                else None
+            )
             last_hidden_states = self.model(
-                input_ids=self.input_buffers.input_ids[:num_tokens],
+                input_ids=query_ids,
                 positions=self.input_buffers.positions[:num_tokens],
-                inputs_embeds=None,
+                inputs_embeds=inputs_embeds,
             )
         return last_hidden_states
 
@@ -874,7 +892,9 @@ class DFlashSpeculator(DraftModelSpeculator):
             if num_speculative_tokens is None
             else int(num_speculative_tokens)
         )
-        need_eager = is_profile or (0 < active_spec < self.num_speculative_steps)
+        is_truncated = 0 < active_spec < self.num_speculative_steps
+        truncated_graph = is_truncated and self._can_replay_truncated_graph()
+        need_eager = is_profile or (is_truncated and not truncated_graph)
         # Every DFlash step has exactly num_query_per_req tokens, so we can use FULL CGs
         batch_desc, batch_sync = dispatch_cg_and_sync_dp(
             self.query_cudagraph_manager,
@@ -920,7 +940,16 @@ class DFlashSpeculator(DraftModelSpeculator):
                     causal=self._group_causal,
                 )
             assert self.query_cudagraph_manager is not None
+            if truncated_graph:
+                n_spec = self.num_speculative_steps
+                self.sample_idx_mapping[: num_reqs * n_spec].view(
+                    num_reqs, n_spec
+                )[:, active_spec:].fill_(-1)
             self.query_cudagraph_manager.run_fullgraph(batch_desc)
+            if truncated_graph:
+                conf = getattr(self, "draft_token_confidence_probs", None)
+                if conf is not None:
+                    conf[:num_reqs, active_spec:].zero_()
         else:
             max_seq_len = int(input_batch.seq_lens_cpu_upper_bound[:num_reqs].max())
             self.draft_max_seq_len = min(

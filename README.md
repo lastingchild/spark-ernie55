@@ -11,8 +11,9 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
   - Patched TileLang 0.1.15 (SM120/SM121 MXFP8/MXFP4) + DeepSeek TileKernels 2.0.0
   - `dgx-spark-networking` (sparknet) 0.5.0 one-shot RoCE collectives (with dual-stage proxy CPU isolation + 12 KiB single-lane inline 8B tail-tag)
   - Patched FlashInfer SM120 sparse MLA (`num_splits_eff` grid launch + online-softmax FMA parity) rebuilt for `sm_121a`
-  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `48e146bc1`)
+  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `2d5a07220`, `v0.4.5`)
 - **ERNIE 5.5 GB10 optimizations**:
+  - Lossless `v0.4.5` decode & UMA suite (`2d5a07220`): fused 3-layer DSpark context KV front (`ernie_ctx_kv_3layer` over strided grouped KV pools, `REG=47..48`, `0 B` spills, `0.214 -> 0.056 ms`), fused DSpark `join_columns_and_cast_mxfp8` + `expand_anchor_and_mask_bf16` + `pack_pair_flat_bf16` + `add_pair_bf16`, `(2048, 12288)` `block_K=256, ns=4/3` `main_proj` (`-9.2 us`), `mhc_fused_bm_decode` (`block_m=2`, `REG=79`, `0 B` spills, `40.5` vs `64.0 us` cold at `M=40`), fixed `128`-row (`ROW_TILES[-1]`) padded `prompt_logprobs` chunking (`~96 MiB` bounded UMA footprint vs `3.5+ GiB` multi-segment stranding), and `0871`/`0874`/`#1342`/`#1356` wire/spec fixes, achieving **`98.2 / 100.0` SparkIndex** on [SparkModelBench](https://github.com/Enntity/sparkmodelbench) (`TP=2 · 256 GB Class`, `ENABLE_FLASHINDEXER=0` lossless mode)
   - TileLang MXFP4 W4A8 MoE (`prefill_block_M=96`, `num_stages=3`, `swizzle_panel=6`, prefill-only SFU `tanh.approx.f32` SiTU gated to `BLOCK_M >= 64` while keeping decode IEEE exact, cold-DRAM decode tiles, router `block_M=128/th=256`) + HCA 37-layer 12-bit `packed_bf16` + row-banded L2 prefetch (`WO=17-32=10,33-64=0`, `FFN/NEXT=33-64=0`)
   - Fused SM120 TileLang HCA+QNorm/RoPE+VHA prefill (`hca_sm120.py`: contiguous BF16 expand + 2-stage `BI=32` 1-sync with SMEM-coalesced 16B RDMA stores), Layer 42 intermediate-chunk skip & final-chunk 128-row tail trim (`SPARK_ERNIE_L42_TRIM=1`) with request-private DSpark SWA (`prefill_replay_window=128`), DSA `both_full` copy elision, zero-copy VHA recv, symmetric HCA RS overlap, direct `send_slot` DeepGEMM writes, and DSA indexer SP half-split + multi-prefill HCA A2 DBO
   - SM120 threshold-gated FlashIndexer (`flashindexer.py`, `ENABLE_FLASHINDEXER=1`, `SPARK_ERNIE_FLASHINDEXER_MIN_KV_LEN=262144`): in-kernel `8 -> 16` head zero-padding satisfies SM120 DeepGEMM `sm120_fp8_mqa_logits` (`num_heads in {16,32,64}`) for ultra-long prefill (`>= 262,144` KV tokens, `3.32x` faster `mqa_logits`), while keeping `0..262,143` tokens 100% lossless 64-head exact with zero gate GEMM or RDMA overhead
@@ -25,6 +26,23 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
   - Per-worker `O_DIRECT` NVMe KV cache offloading (`nvme_offload.py`, `128 GiB`/node, `256 MiB` pinned staging reserved in UMA KV budget, `wave_cap=64` streaming, `flock` orphan cleanup, `ARC`, `store_threshold=2`, `min_offload_tokens=8K`) for multi-node TP without page-cache bloat
 
 ## Verified TP2 Benchmarks (2× DGX Spark GB10)
+
+### SparkModelBench v2 Suite (`2d5a07220`, `v0.4.5`, `ENABLE_FLASHINDEXER=0` Lossless, `1M` Context)
+
+Measured on standalone `spark-ernie55:2d5a07220` (`DEV_TREE=0 DEV_UNFREEZE=0 ENABLE_FLASHINDEXER=0`, clean reboot, clocks unlocked: GPU `3,003 MHz`, CPU `performance` governor, remote Docker client) using [`Enntity/sparkmodelbench`](https://github.com/Enntity/sparkmodelbench) (`3d80dc355413`, `protocol v2`, `TP=2 · 256 GB Class`):
+
+- **SparkIndex Composite**: **`98.2 / 100.0`** (`quality 23.3/25` · `fidelity 20.0/20` · `c4 20.0/20` · `prefill 14.9/15` · `decode 12.0/12` · `concurrency 8.0/8`)
+- **RigMark Quality (12 agentic tasks)**: **`11 / 12` passed** in `327.2 s` (`4/4` coding incl. both Go `-race` & `gofmt`, `3/3` stateful tools, `3/3` evidence incl. Korean/Italian, and `security-boundary`; exploratory `statement-redact` passed public test)
+- **2-Hop Long-Context Needles (`16K-128K`)**: **`24 / 24` (`100%`)** in `112.87 s` (`6/6` at `16K`, `32K`, `64K`, `128K`)
+- **Prompt-Logprob Distribution Fidelity (`echo=true, logprobs=1`)**: **`0.94334` nats overall** (`PPL 2.57`, `51,278` tok: `1.36826` short mix, `0.61846` 32K doc, **`0` non-finite**)
+- **RigMark Single-Stream Decode (`T=0, effort=low`)**: **`99.78` `code`** · **`47.27` `prose`** · **`120.00 tok/s` `structured`** (**`15 / 15` output gates passed**)
+- **RigMark Exact-Depth Prefill & Prefix Replay (`ENABLE_FLASHINDEXER=0` exact 64-head DSA, `0` cached tokens verified)**:
+  - Cold: `8K` **`4,046.5`** · `32K` **`4,092.7`** · `64K` **`3,957.0`** · `128K` **`3,652.7`** · `256K` **`3,123.5 tok/s`**
+  - Immediate replay: `8K` `28,935.8` (`0.28 s`) · `32K` `113,913.5` (`0.29 s`, `27.8x`) · `64K` `204,854.4` (`0.32 s`) · `128K` `318,659.5` (`0.41 s`) · `256K` `435,528.2 tok/s` (`0.60 s`)
+- **Staggered C4 (`4x16K`, `400` tok, `1 s` stagger)**: **`32.81 s` median wall**, **`0.94 s` max visible gap**, `100%` complete across all rounds
+- **RigMark Concurrency (`C=1, 2, 4, 8` `code`, `256` tok/stream)**: **`66.29` / `93.77` / `142.02` / `224.01 tok/s`** aggregate (`0.24-0.75 s` stream TTFT)
+
+---
 
 The **sparkDash** full-suite numbers below were measured on `48e146bc1` (`v0.4.4`, `2026-12-05`, default `1M` context, clean reboot, clocks unlocked: GPU `3,003 MHz`, CPU big cores `3.9 GHz`, `performance` governor, thermally gated `GPU <= 60°C, CPU <= 70°C`) using `tools/bench_sparkdash_protocol.py` (`maxTokens=2048`, `--min-decode-samples 10` reporting both `avg/med`: `C=1` `n=10` avg, `C=2` `n=5` / `10`-stream avg, `C=4, 8` `n=3`; `n=3/3/3/3/2/2` for prefill) with `scripts/tp2.sh` defaults (`--load-format direct --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 1048576 --max-num-batched-tokens 8448 --max-num-seqs 8 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true,"rejection_sample_method":"block"}'`).
 
@@ -125,7 +143,7 @@ huggingface-cli download baidu/ERNIE-5.5-Flash-Preview \
 Directly on a DGX Spark node:
 
 ```bash
-DOCKER_BUILDKIT=1 docker build -t spark-ernie55:48e146bc1 --build-arg VLLM_REV=48e146bc1 .
+DOCKER_BUILDKIT=1 docker build -t spark-ernie55:2d5a07220 --build-arg VLLM_REV=2d5a07220 .
 ```
 
 Or from an orchestrator host (builds on `HEAD` and streams to `WORKER`):
@@ -148,7 +166,7 @@ ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboo
 ### 4. Serve ERNIE 5.5 at TP2
 
 ```bash
-./scripts/tp2.sh up spark-ernie55:48e146bc1
+./scripts/tp2.sh up spark-ernie55:2d5a07220
 ./scripts/tp2.sh status
 ./scripts/tp2.sh logs head
 ```
@@ -157,7 +175,7 @@ ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboo
 
 ```bash
 # Create local NVMe directory on both nodes first: mkdir -p /var/tmp/ernie-kv-offload
-KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:48e146bc1
+KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:2d5a07220
 ```
 
 Default serving knobs in `scripts/tp2.sh`: `MAX_MODEL_LEN=1048576` (`1M`), `GPU_MEM_UTIL=0.90`, `ENABLE_FLASHINDEXER=1` with `FLASHINDEXER_MIN_KV_LEN=262144` (lossless exact 64-head indexing below `262,144` KV tokens; SM120 8->16 zero-padded FlashIndexer at `>= 262,144` tokens). Set `ENABLE_FLASHINDEXER=0` to disable FlashIndexer entirely, or `MAX_MODEL_LEN=524288` for a `524K` cap.
@@ -185,7 +203,7 @@ spark-ernie55/
 ├── NOTICE                  # Upstream attributions
 ├── requirements/           # Hash-locked CUDA 13.5 SBSA debs & CuTe DSL 4.7.1 wheels
 ├── patches/                # Minimal patch series for nccl, tilelang, tile_kernels, sparknet, flashinfer
-├── overlay/                # vLLM Python overlay (348 files; see docs/overlay.md for upstream diff breakdown)
+├── overlay/                # vLLM Python overlay (350 files; see docs/overlay.md for upstream diff breakdown)
 ├── scripts/                # host-prep.sh, build.sh, tp2.sh, dev-sync.sh, sync-overlay.sh, sync-plugin.sh
 └── tools/                  # Benchmarks, quality gate, refdump, op/trace profilers, kernel checks
 ```

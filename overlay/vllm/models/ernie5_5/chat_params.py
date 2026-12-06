@@ -36,8 +36,10 @@ def without_injected_enable_thinking(request, params):
     The renderer and the reasoning parser read these same kwargs.
     """
     template_kwargs = params.chat_template_kwargs
-    if "enable_thinking" not in template_kwargs or "enable_thinking" in (
-        request.chat_template_kwargs or {}
+    if (
+        "enable_thinking" not in template_kwargs
+        or "enable_thinking" in (request.chat_template_kwargs or {})
+        or getattr(request, "thinking", None) is not None
     ):
         return params
     return dataclasses.replace(

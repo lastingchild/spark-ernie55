@@ -2969,6 +2969,19 @@ DECODE_FP8_CONFIGS: dict[tuple[int, ...], dict[int, dict]] = {
         48: dict(block_N=32, block_K=256, num_stages=4, threads=128),
         64: dict(block_N=128, block_K=128, num_stages=2, threads=256),
     },
+    # ERNIE 5.5 DSpark main_proj TP2 shard (2048 x 12288) and full (4096 x 12288).
+    (2048, 12288): {
+        16: dict(block_N=32, block_K=256, num_stages=4, threads=128),
+        32: dict(block_N=32, block_K=256, num_stages=4, threads=128),
+        48: dict(block_N=32, block_K=256, num_stages=4, threads=128),
+        64: dict(block_N=32, block_K=256, num_stages=3, threads=128),
+    },
+    (4096, 12288): {
+        16: dict(block_N=32, block_K=256, num_stages=4, threads=128),
+        32: dict(block_N=32, block_K=256, num_stages=4, threads=128),
+        48: dict(block_N=32, block_K=256, num_stages=4, threads=128),
+        64: dict(block_N=32, block_K=256, num_stages=3, threads=128),
+    },
 }
 
 

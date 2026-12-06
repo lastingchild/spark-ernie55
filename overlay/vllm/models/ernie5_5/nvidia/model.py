@@ -133,6 +133,13 @@ class Ernie5_5ParallelLMHead(ParallelLMHead):
         r, t = self.multimax_ranges, self.multimax_ts
         if (
             logits.is_cuda
+            and logits.dtype in (torch.float16, torch.bfloat16)
+            and logits.dim() == 2
+            and logits.stride(1) == 1
+        ):
+            logits = logits.to(torch.float32)
+        if (
+            logits.is_cuda
             and logits.dtype == torch.float32
             and logits.dim() == 2
             and logits.stride(1) == 1
@@ -1027,9 +1034,22 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
 
                 hca_bind = _bind_hca
 
+        from .dspark_kernels import declare_ernie_decode_kernels
+        from .moe import Ernie5_5MoE
+
+        dec_calls, dec_bind = declare_ernie_decode_kernels(h)
+        extra_calls.extend(dec_calls)
+        for lyr in islice(self.layers, self.start_layer, self.end_layer):
+            ffn = getattr(lyr, "ffn", None)
+            if isinstance(ffn, Ernie5_5MoE):
+                xform = getattr(ffn.experts, "routed_output_transform", None)
+                if xform is not None:
+                    xform._ernie_tl_epilogue = True
+
         def _bind() -> None:
             _get_kernel(h)
             _get_kernel(h, extra_pair=True)
+            dec_bind()
             if dsa_bind is not None:
                 dsa_bind()
             if hca_bind is not None:

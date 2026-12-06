@@ -283,6 +283,16 @@ def declare(hidden: int, rank: int, steps: int = 5) -> None:
     )
 
 
+def _configured_steps() -> int:
+    """The draft depth every calibrated launch asks for: the acceptance estimator
+    sizes its intercepts with the speculative config's num_speculative_tokens, so
+    the head is declared at that depth and no other. 5 outside an engine."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    spec = getattr(get_current_vllm_config_or_none(), "speculative_config", None)
+    return spec.num_speculative_tokens if spec is not None else 5
+
+
 def dspark_confidence(
     hidden: torch.Tensor,
     markov_embed: torch.Tensor,
@@ -405,7 +415,7 @@ class TileLangConfidenceHead(DSparkConfidenceHead):
         hidden_size: int,
         markov_rank: int,
         prefix: str = "",
-        steps: int = 5,
+        steps: int | None = None,
     ):
         super().__init__(hidden_size + markov_rank, prefix=prefix)
         self.hidden_size = hidden_size
@@ -413,7 +423,12 @@ class TileLangConfidenceHead(DSparkConfidenceHead):
         self.steps = steps
 
     def declare_kernels(self) -> None:
-        declare(self.hidden_size, self.markov_rank, steps=self.steps)
+        steps = getattr(self, "steps", None)
+        declare(
+            self.hidden_size,
+            self.markov_rank,
+            steps=_configured_steps() if steps is None else int(steps),
+        )
 
     def forward(self, hidden: torch.Tensor, markov_embed: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError(

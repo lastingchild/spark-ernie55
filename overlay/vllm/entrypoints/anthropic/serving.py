@@ -41,6 +41,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatCompletionStreamResponse,
+    ChatCompletionThinkingParam,
     ChatCompletionToolsParam,
 )
 from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
@@ -540,6 +541,17 @@ class AnthropicServingMessages(OpenAIServingChat):
                 }
             )
 
+    @staticmethod
+    def _convert_thinking(
+        anthropic_request: AnthropicMessagesRequest | AnthropicCountTokensRequest,
+    ) -> ChatCompletionThinkingParam | None:
+        """Convert Anthropic thinking config to OpenAI/DeepSeek thinking param."""
+        thinking = anthropic_request.thinking
+        if thinking is None:
+            return None
+        mapped_type = "disabled" if thinking.type == "disabled" else "enabled"
+        return ChatCompletionThinkingParam(type=mapped_type)
+
     @classmethod
     def _build_base_request(
         cls,
@@ -547,10 +559,12 @@ class AnthropicServingMessages(OpenAIServingChat):
         openai_messages: list[dict[str, Any]],
     ) -> ChatCompletionRequest:
         """Build base ChatCompletionRequest"""
+        thinking = cls._convert_thinking(anthropic_request)
         if isinstance(anthropic_request, AnthropicCountTokensRequest):
             return ChatCompletionRequest(
                 model=anthropic_request.model,
                 messages=openai_messages,
+                thinking=thinking,
                 chat_template_kwargs=anthropic_request.chat_template_kwargs,
             )
 
@@ -561,6 +575,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             max_completion_tokens=anthropic_request.max_tokens,
             stop=anthropic_request.stop_sequences,
             temperature=anthropic_request.temperature,
+            thinking=thinking,
             top_p=anthropic_request.top_p,
             top_k=anthropic_request.top_k,
             cache_salt=anthropic_request.cache_salt,

@@ -171,6 +171,15 @@ class Ernie5_5TileLangFP8LinearMethod(LinearMethodBase):
             )
         tl_scales = to_block32_e8m0(layer.weight_scale_inv.data, n, k)
         layer.tilelang_weight_sf = pack_scale_words(tl_scales.view(torch.uint8))
+        if (
+            getattr(layer, "tp_size", 1) > 1
+            and getattr(layer, "part_output_size", 0) > 0
+        ):
+            part_n = layer.part_output_size
+            r0 = layer.tp_rank * part_n
+            r1 = r0 + part_n
+            layer.shard_weight = layer.weight[r0:r1]
+            layer.shard_weight_sf = layer.tilelang_weight_sf[r0 // 32 : r1 // 32]
         self.prefill_fp8.process_weights_after_loading(layer)
         # Share the row-major [N, K] FP8 weight with DeepGEMM (zero duplicate VRAM).
         layer.tilelang_weight = layer.weight

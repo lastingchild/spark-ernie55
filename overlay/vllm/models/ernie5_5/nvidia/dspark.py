@@ -202,6 +202,12 @@ class Ernie5_5DSparkModel(nn.Module):
 
         # Bound from the loaded target model after loading (has_own_embed_tokens = False).
         self.embed_tokens: nn.Module | None = None
+        self._cached_mask_token_id: int | None = None
+        self._cached_mask_embed: torch.Tensor | None = None
+        self._tl_dspark_ready: bool = False
+        self._ctx_block_sizes: tuple[int, ...] = (64, 256)
+        n_spec = int(vllm_config.speculative_config.num_speculative_tokens)
+        self._query_block_sizes: tuple[int, ...] = tuple(sorted({n_spec, n_spec + 1}))
         self.main_proj = ReplicatedLinear(
             config.hidden_size * len(self.target_layer_ids),
             config.hidden_size,
@@ -210,6 +216,21 @@ class Ernie5_5DSparkModel(nn.Module):
             quant_config=vllm_config.quant_config,
             prefix=maybe_prefix(prefix, "main_proj"),
         )
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+
+        tp_ws = get_tensor_model_parallel_world_size()
+        if (
+            tp_ws > 1
+            and config.hidden_size % tp_ws == 0
+            and (config.hidden_size // tp_ws) % 32 == 0
+        ):
+            self.main_proj.tp_size = tp_ws
+            self.main_proj.tp_rank = get_tensor_model_parallel_rank()
+            self.main_proj.logical_output_size = int(config.hidden_size)
+            self.main_proj.part_output_size = int(config.hidden_size) // tp_ws
         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         # After all target layers: unique names, uncompressed SWA attention.
@@ -330,20 +351,123 @@ class Ernie5_5DSparkModel(nn.Module):
         assert self.embed_tokens is not None
         return self.embed_tokens(input_ids)
 
+    def cache_mask_embed(self, mask_token_id: int) -> None:
+        if self.embed_tokens is None:
+            return
+        weight = getattr(self.embed_tokens, "weight", None)
+        if weight is None or weight.device.type == "meta":
+            return
+        mask_id = torch.tensor(
+            [int(mask_token_id)], dtype=torch.int32, device=weight.device
+        )
+        with torch.no_grad():
+            self._cached_mask_token_id = int(mask_token_id)
+            self._cached_mask_embed = self.embed_tokens(mask_id).detach().clone()
+
+    def embed_query_block(
+        self,
+        input_ids: torch.Tensor,
+        block_size: int,
+        mask_token_id: int | None = None,
+    ) -> torch.Tensor:
+        cached = self._cached_mask_embed
+        if (
+            cached is None
+            or block_size <= 1
+            or input_ids.numel() == 0
+            or input_ids.numel() % block_size != 0
+            or (
+                mask_token_id is not None
+                and self._cached_mask_token_id != int(mask_token_id)
+            )
+        ):
+            return self.embed_input_ids(input_ids)
+        if (
+            self._tl_dspark_ready
+            and input_ids.is_cuda
+            and input_ids.is_contiguous()
+            and input_ids.dtype in (torch.int32, torch.int64)
+            and block_size in self._query_block_sizes
+            and cached.dtype == torch.bfloat16
+            and self.hidden_size % 8 == 0
+        ):
+            from .dspark_kernels import (
+                expand_anchor_and_mask_bf16,
+                gather_block_anchors,
+            )
+
+            anchor_ids = gather_block_anchors(input_ids, block_size)
+            anchor_embeds = self.embed_input_ids(anchor_ids)
+            if cached.device != anchor_embeds.device:
+                cached = cached.to(device=anchor_embeds.device)
+            return expand_anchor_and_mask_bf16(anchor_embeds, cached, block_size)
+        num_reqs = input_ids.numel() // block_size
+        anchor_ids = input_ids.view(num_reqs, block_size)[:, 0].contiguous()
+        anchor_embeds = self.embed_input_ids(anchor_ids)
+        if cached.device != anchor_embeds.device or cached.dtype != anchor_embeds.dtype:
+            cached = cached.to(device=anchor_embeds.device, dtype=anchor_embeds.dtype)
+        out = torch.empty(
+            (num_reqs, block_size, anchor_embeds.shape[-1]),
+            dtype=anchor_embeds.dtype,
+            device=anchor_embeds.device,
+        )
+        out[:, 0].copy_(anchor_embeds)
+        out[:, 1:].copy_(cached.view(1, 1, -1))
+        return out.view(num_reqs * block_size, anchor_embeds.shape[-1])
+
     def declare_kernels(self) -> None:
         from vllm.models.deepseek_v4_1.tilelang import collectives, columns, prepare
 
+        from .dspark_kernels import declare_ernie_dspark_kernels
         from .mhc_prefill import _build_mhc_post_project_prefill, _get_kernel
+        from .moe import Ernie5_5MoE
 
         h = int(self.hidden_size)
+        blk_sizes = {64, 256}
+        for lyr in self.layers:
+            swa = getattr(lyr.attn, "swa_cache_layer", None)
+            if swa is not None and getattr(swa, "block_size", 0) > 0:
+                blk_sizes.add(int(swa.block_size))
+        self._ctx_block_sizes = tuple(sorted(blk_sizes))
+        dsp_calls, dsp_bind = declare_ernie_dspark_kernels(
+            h, self._ctx_block_sizes, self._query_block_sizes
+        )
+        for lyr in self.layers:
+            ffn = getattr(lyr, "ffn", None)
+            if isinstance(ffn, Ernie5_5MoE):
+                xform = getattr(ffn.experts, "routed_output_transform", None)
+                if xform is not None:
+                    xform._ernie_tl_epilogue = True
+        join_calls = (
+            [
+                prepare.call(
+                    columns.join_columns_and_cast_mxfp8_kernel,
+                    *columns.join_columns_and_cast_mxfp8_key((h, h, h)),
+                )
+            ]
+            if h % 128 == 0 and len(self.target_layer_ids) == 3
+            else []
+        )
+
+        def _bind() -> None:
+            _get_kernel(h)
+            dsp_bind()
+            if join_calls:
+                columns._bound_join_cast(
+                    *columns.join_columns_and_cast_mxfp8_key((h, h, h))
+                )
+            self._tl_dspark_ready = True
+
         prepare.declare(
             lambda: [
                 *collectives.rank_order_sum_calls(),
                 *collectives.rank_rows_calls(),
                 prepare.call(columns.zero_packs_kernel),
                 prepare.call(_build_mhc_post_project_prefill, h),
+                *join_calls,
+                *dsp_calls,
             ],
-            bind=lambda: _get_kernel(h),
+            bind=_bind,
         )
 
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
@@ -495,6 +619,41 @@ class Ernie5_5DSparkModel(nn.Module):
                 out, proj, self.main_norm.weight, self.main_norm.variance_epsilon
             )
             return
+        if (
+            self._tl_dspark_ready
+            and rows <= 64
+            and len(aux_hidden_states) == 3
+            and out.is_cuda
+            and aux_hidden_states[0].dtype == torch.bfloat16
+            and self.hidden_size % 128 == 0
+        ):
+            from vllm.distributed import tensor_model_parallel_all_gather
+            from vllm.models.deepseek_v4_1.tilelang import columns
+            from vllm.models.deepseek_v4_1.tilelang.linear import (
+                _apply_block32,
+                provide_mxfp8,
+            )
+
+            parts = [
+                h[:rows] if h[:rows].is_contiguous() else h[:rows].contiguous()
+                for h in aux_hidden_states
+            ]
+            joined = out.new_empty((rows, 3 * self.hidden_size))
+            joined_cast = columns.join_columns_and_cast_mxfp8(parts, joined)
+            shard_dec = getattr(self.main_proj, "tilelang_shard_decode", None)
+            part_n = getattr(self.main_proj, "part_output_size", 0)
+            with provide_mxfp8(joined_cast):
+                if shard_dec is not None and part_n > 0:
+                    proj_local = _apply_block32(
+                        self.main_proj, joined, out_cols=part_n
+                    )
+                    proj = tensor_model_parallel_all_gather(proj_local, dim=-1)
+                else:
+                    proj = self.main_proj(joined)
+            ops.rms_norm(
+                out, proj, self.main_norm.weight, self.main_norm.variance_epsilon
+            )
+            return
         joined = torch.cat([h[:rows] for h in aux_hidden_states], dim=-1)
         proj = self.main_proj(joined)
         if out.is_cuda and proj.dtype == torch.bfloat16:
@@ -571,6 +730,56 @@ class Ernie5_5DSparkModel(nn.Module):
         all_kv = self.context_wkv_proj(main_x).view(
             main_x.shape[0], self.num_dspark_layers, self.config.head_dim
         )
+        if (
+            self._tl_dspark_ready
+            and len(self.layers) == 3
+            and all_kv.is_cuda
+            and all_kv.dtype == torch.bfloat16
+            and all_kv.is_contiguous()
+            and context_slot_mappings is not None
+            and len(context_slot_mappings) == 3
+            and all(
+                s is not None
+                and s.is_contiguous()
+                and s.dtype in (torch.int32, torch.int64)
+                and s.dtype == context_slot_mappings[0].dtype
+                for s in context_slot_mappings
+            )
+        ):
+            a0, a1, a2 = (lyr.attn for lyr in self.layers)
+            c0 = a0.swa_cache_layer.kv_cache
+            c1 = a1.swa_cache_layer.kv_cache
+            c2 = a2.swa_cache_layer.kv_cache
+            bsize = int(a0.swa_cache_layer.block_size)
+            if (
+                c0.dtype == torch.uint8
+                and c1.dtype == torch.uint8
+                and c2.dtype == torch.uint8
+                and c0.stride(-1) == 1
+                and c1.stride(-1) == 1
+                and c2.stride(-1) == 1
+                and a0.head_dim == 512
+                and a0.nope_head_dim == 448
+                and a0.rope_head_dim == 64
+                and bsize in self._ctx_block_sizes
+                and bsize == a1.swa_cache_layer.block_size == a2.swa_cache_layer.block_size
+                and a0.kv_norm.variance_epsilon
+                == a1.kv_norm.variance_epsilon
+                == a2.kv_norm.variance_epsilon
+            ):
+                from .dspark_kernels import ernie_context_kv_front_3layer
+
+                ernie_context_kv_front_3layer(
+                    all_kv,
+                    [a0.kv_norm.weight, a1.kv_norm.weight, a2.kv_norm.weight],
+                    float(a0.kv_norm.variance_epsilon),
+                    context_positions,
+                    a0.rotary_emb.cos_sin_cache,
+                    [c0, c1, c2],
+                    context_slot_mappings,  # type: ignore[arg-type]
+                    bsize,
+                )
+                return
         for i, (layer, kv) in enumerate(
             zip(self.layers, all_kv.unbind(1), strict=True)
         ):
@@ -705,6 +914,17 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    def cache_mask_embed(self, mask_token_id: int) -> None:
+        self.model.cache_mask_embed(mask_token_id)
+
+    def embed_query_block(
+        self,
+        input_ids: torch.Tensor,
+        block_size: int,
+        mask_token_id: int | None = None,
+    ) -> torch.Tensor:
+        return self.model.embed_query_block(input_ids, block_size, mask_token_id)
 
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.combine_hidden_states(aux_hidden_states)

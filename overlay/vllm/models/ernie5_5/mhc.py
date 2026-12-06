@@ -454,18 +454,47 @@ def mhc_fused_post_pre_tilelang(
     )
 
     if fused_config is not None:
-        gemm_out_mul, gemm_out_sqrsum, residual_cur = _MHC_FUSED_TILELANG_KERNEL(
-            comb_res_mix_flat,
-            residual_flat,
-            post_layer_mix_flat,
-            ((extra_pair[0].view(num_tokens, hidden_size) + extra_pair[1].view(num_tokens, hidden_size)) + x_flat)
+        x_fused = (
+            (
+                extra_pair[0].view(num_tokens, hidden_size)
+                + extra_pair[1].view(num_tokens, hidden_size)
+            )
+            + x_flat
             if extra_pair is not None
-            else x_flat,
-            fn.view(hc_mult3, hc_mult, hidden_size),
-            hc_mult,
-            hidden_size,
-            hc_mult3,
+            else x_flat
         )
+        from vllm.models.ernie5_5.nvidia import dspark_kernels as _dk
+
+        if (
+            _dk._MHC_BM_READY
+            and 4 <= num_tokens <= 64
+            and hc_mult == 4
+            and hidden_size == 4096
+            and residual_flat.is_cuda
+            and residual_flat.is_contiguous()
+            and comb_res_mix_flat.is_contiguous()
+            and post_layer_mix_flat.is_contiguous()
+            and x_fused.is_contiguous()
+            and fn.is_contiguous()
+        ):
+            gemm_out_mul, gemm_out_sqrsum, residual_cur = _dk.mhc_fused_bm_decode(
+                comb_res_mix_flat,
+                residual_flat,
+                post_layer_mix_flat,
+                x_fused,
+                fn.view(hc_mult3, hc_mult, hidden_size),
+            )
+        else:
+            gemm_out_mul, gemm_out_sqrsum, residual_cur = _MHC_FUSED_TILELANG_KERNEL(
+                comb_res_mix_flat,
+                residual_flat,
+                post_layer_mix_flat,
+                x_fused,
+                fn.view(hc_mult3, hc_mult, hidden_size),
+                hc_mult,
+                hidden_size,
+                hc_mult3,
+            )
         _MHC_PRE_BIG_FUSE_TILELANG_KERNEL(
             gemm_out_mul,
             gemm_out_sqrsum,
