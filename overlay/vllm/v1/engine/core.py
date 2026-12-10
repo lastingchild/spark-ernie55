@@ -42,6 +42,7 @@ from vllm.utils.gc_utils import (
     maybe_attach_gc_debug_callback,
 )
 from vllm.utils.hashing import get_hash_fn_by_name
+from vllm.utils.mem_utils import trim_host_heap
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
@@ -276,6 +277,14 @@ class EngineCore:
         self.aborts_queue = queue.Queue[list[str]]()
 
         self._idle_state_callbacks: list[Callable] = []
+        self._host_heap_dirty: bool = False
+        self._last_host_heap_trim: float = time.monotonic()
+        try:
+            self._host_heap_trim_interval: float = float(
+                os.environ.get("SPARK_ERNIE_HOST_HEAP_TRIM_INTERVAL", "60")
+            )
+        except ValueError:
+            self._host_heap_trim_interval = 60.0
 
         # Mark the startup heap as static so that it's ignored by GC.
         # Reduces pause times of oldest generation collections.
@@ -1726,10 +1735,12 @@ class EngineCoreProc(EngineCore):
         while not self.has_work() and self.is_running():
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
+            idle_trim_timeout: float | None = None
             if self.input_queue.empty():
                 # Drain aborts queue; all aborts are also processed via input_queue.
                 with self.aborts_queue.mutex:
                     self.aborts_queue.queue.clear()
+                idle_trim_timeout = self._maybe_trim_idle_host_heap()
                 if logger.isEnabledFor(DEBUG):
                     logger.debug("EngineCore waiting for work.")
                     waited = True
@@ -1737,9 +1748,14 @@ class EngineCoreProc(EngineCore):
             if block and self._loop_watchdog is not None:
                 self._loop_watchdog.idle()
             try:
-                req = self.input_queue.get(block=block)
+                if block and idle_trim_timeout is not None:
+                    req = self.input_queue.get(block=True, timeout=idle_trim_timeout)
+                else:
+                    req = self.input_queue.get(block=block)
                 self._handle_client_request(*req)
             except queue.Empty:
+                if block and idle_trim_timeout is not None:
+                    continue
                 break
             if not block:
                 break
@@ -1762,6 +1778,7 @@ class EngineCoreProc(EngineCore):
         if self._loop_watchdog is not None:
             self._loop_watchdog.busy("engine step")
         # Step the engine core.
+        self._host_heap_dirty = True
         outputs, model_executed = self.step_fn()
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
@@ -1776,6 +1793,19 @@ class EngineCoreProc(EngineCore):
             time.sleep(0.001)
 
         return model_executed
+
+    def _maybe_trim_idle_host_heap(self) -> float | None:
+        if not self._host_heap_dirty or self._host_heap_trim_interval <= 0:
+            return None
+        now = time.monotonic()
+        elapsed = now - self._last_host_heap_trim
+        if elapsed >= self._host_heap_trim_interval:
+            self._host_heap_dirty = False
+            self._last_host_heap_trim = now
+            gc.collect()
+            trim_host_heap()
+            return None
+        return max(2.0, self._host_heap_trim_interval - elapsed)
 
     def _notify_idle_state_callbacks(self) -> None:
         while self._idle_state_callbacks:

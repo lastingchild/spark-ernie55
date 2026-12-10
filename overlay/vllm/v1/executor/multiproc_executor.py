@@ -1218,8 +1218,33 @@ class WorkerProc:
     def worker_busy_loop(self):
         """Main busy loop for Multiprocessing Workers"""
         assert self.rpc_broadcast_mq is not None
+        try:
+            trim_interval = float(
+                os.environ.get("SPARK_ERNIE_HOST_HEAP_TRIM_INTERVAL", "60")
+            )
+        except ValueError:
+            trim_interval = 60.0
+        heap_dirty = False
+        last_trim = time.monotonic()
         while True:
+            if (
+                heap_dirty
+                and trim_interval > 0
+                and not self.rpc_broadcast_mq.ready()
+            ):
+                wait_s = max(2.0, trim_interval - (time.monotonic() - last_trim))
+                self.rpc_broadcast_mq.wait_for_message(
+                    timeout_ms=int(wait_s * 1000)
+                )
+                if not self.rpc_broadcast_mq.ready() and (
+                    not self.use_async_scheduling
+                    or self.async_output_queue.empty()
+                ):
+                    _trim_host_heap()
+                    heap_dirty = False
+                    last_trim = time.monotonic()
             self._execute_worker_rpc(self.rpc_broadcast_mq.dequeue(indefinite=True))
+            heap_dirty = True
 
     def _execute_worker_rpc(
         self,

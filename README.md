@@ -11,7 +11,7 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
   - Patched TileLang 0.1.15 (SM120/SM121 MXFP8/MXFP4) + DeepSeek TileKernels 2.0.0
   - `dgx-spark-networking` (sparknet) 0.5.0 one-shot RoCE collectives (with dual-stage proxy CPU isolation + 12 KiB single-lane inline 8B tail-tag)
   - Patched FlashInfer SM120 sparse MLA (`num_splits_eff` grid launch + online-softmax FMA parity) rebuilt for `sm_121a`
-  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `2d5a07220`, `v0.4.5`)
+  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `da5bdc7c6`)
 - **ERNIE 5.5 GB10 optimizations**:
   - Lossless `v0.4.5` decode & UMA suite (`2d5a07220`): fused 3-layer DSpark context KV front (`ernie_ctx_kv_3layer` over strided grouped KV pools, `REG=47..48`, `0 B` spills, `0.214 -> 0.056 ms`), fused DSpark `join_columns_and_cast_mxfp8` + `expand_anchor_and_mask_bf16` + `pack_pair_flat_bf16` + `add_pair_bf16`, `(2048, 12288)` `block_K=256, ns=4/3` `main_proj` (`-9.2 us`), `mhc_fused_bm_decode` (`block_m=2`, `REG=79`, `0 B` spills, `40.5` vs `64.0 us` cold at `M=40`), fixed `128`-row (`ROW_TILES[-1]`) padded `prompt_logprobs` chunking (`~96 MiB` bounded UMA footprint vs `3.5+ GiB` multi-segment stranding), and `0871`/`0874`/`#1342`/`#1356` wire/spec fixes, achieving **`98.2 / 100.0` SparkIndex** on [SparkModelBench](https://github.com/Enntity/sparkmodelbench) (`TP=2 · 256 GB Class`, `ENABLE_FLASHINDEXER=0` lossless mode)
   - TileLang MXFP4 W4A8 MoE (`prefill_block_M=96`, `num_stages=3`, `swizzle_panel=6`, prefill-only SFU `tanh.approx.f32` SiTU gated to `BLOCK_M >= 64` while keeping decode IEEE exact, cold-DRAM decode tiles, router `block_M=128/th=256`) + HCA 37-layer 12-bit `packed_bf16` + row-banded L2 prefetch (`WO=17-32=10,33-64=0`, `FFN/NEXT=33-64=0`)
@@ -97,7 +97,7 @@ Measured on `90cfef373` (`overlay/VLLM_REV=90cfef373`, `2026-11-30`, clocks unlo
 
 ### Prerequisites (both DGX Spark nodes)
 
-- **UEFI Display Reserved Memory = `0.5 GB` (required for default `--gpu-memory-utilization 0.90`)**:
+- **UEFI Display Reserved Memory = `0.5 GB` (required for default `--gpu-memory-utilization 0.89`)**:
   - ERNIE 5.5 Flash TP2 loads `77.6 GiB` of weights per node alongside FP8 KV cache, `32` compact FULL CUDA graphs, and optional NVMe offload staging on GB10's shared UMA pool. The stock `4 GB` display carveout reduces OS-visible RAM by `3.5 GiB` and leaves insufficient headroom for `MEMGUARD_STARTUP_GIB=4`.
   - Enter UEFI setup (`sudo systemctl reboot --firmware-setup` with HDMI/KVM attached) and set **Advanced -> Advanced Menu -> Platform Configuration -> Display Reserved Memory** to **`0.5 GB`** on both nodes.
   - Verify after reboot:
@@ -143,7 +143,7 @@ huggingface-cli download baidu/ERNIE-5.5-Flash-Preview \
 Directly on a DGX Spark node:
 
 ```bash
-DOCKER_BUILDKIT=1 docker build -t spark-ernie55:2d5a07220 --build-arg VLLM_REV=2d5a07220 .
+DOCKER_BUILDKIT=1 docker build -t spark-ernie55:da5bdc7c6 --build-arg VLLM_REV=da5bdc7c6 .
 ```
 
 Or from an orchestrator host (builds on `HEAD` and streams to `WORKER`):
@@ -157,7 +157,7 @@ cp .env.local.example .env.local   # fill in your SSH hosts, CX7 IP, and model p
 
 ### 3. Reboot both nodes (recommended before serving)
 
-Building and streaming a ~27 GiB Docker image leaves fragmented UMA pages, BuildKit/Docker daemon RSS, and swap usage behind. Reboot both nodes once after `host-prep.sh apply` and `build.sh` so both nodes boot cleanly into `multi-user.target` with `0 B` swap and unfragmented physical memory before launching with the default `MAX_MODEL_LEN=1048576` and `GPU_MEM_UTIL=0.90`:
+Building and streaming a ~27 GiB Docker image leaves fragmented UMA pages, BuildKit/Docker daemon RSS, and swap usage behind. Reboot both nodes once after `host-prep.sh apply` and `build.sh` so both nodes boot cleanly into `multi-user.target` with `0 B` swap and unfragmented physical memory before launching with the default `MAX_MODEL_LEN=1048576` and `GPU_MEM_UTIL=0.89`:
 
 ```bash
 ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboot'
@@ -166,7 +166,7 @@ ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboo
 ### 4. Serve ERNIE 5.5 at TP2
 
 ```bash
-./scripts/tp2.sh up spark-ernie55:2d5a07220
+./scripts/tp2.sh up spark-ernie55:da5bdc7c6
 ./scripts/tp2.sh status
 ./scripts/tp2.sh logs head
 ```
@@ -175,10 +175,10 @@ ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboo
 
 ```bash
 # Create local NVMe directory on both nodes first: mkdir -p /var/tmp/ernie-kv-offload
-KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:2d5a07220
+KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:da5bdc7c6
 ```
 
-Default serving knobs in `scripts/tp2.sh`: `MAX_MODEL_LEN=1048576` (`1M`), `GPU_MEM_UTIL=0.90`, `ENABLE_FLASHINDEXER=1` with `FLASHINDEXER_MIN_KV_LEN=262144` (lossless exact 64-head indexing below `262,144` KV tokens; SM120 8->16 zero-padded FlashIndexer at `>= 262,144` tokens). Set `ENABLE_FLASHINDEXER=0` to disable FlashIndexer entirely, or `MAX_MODEL_LEN=524288` for a `524K` cap.
+Default serving knobs in `scripts/tp2.sh`: `MAX_MODEL_LEN=1048576` (`1M`), `GPU_MEM_UTIL=0.89`, `ENABLE_FLASHINDEXER=1` with `FLASHINDEXER_MIN_KV_LEN=262144` (lossless exact 64-head indexing below `262,144` KV tokens; SM120 8->16 zero-padded FlashIndexer at `>= 262,144` tokens). Set `ENABLE_FLASHINDEXER=0` to disable FlashIndexer entirely, or `MAX_MODEL_LEN=524288` for a `524K` cap.
 
 Defaults when `KV_OFFLOAD_DIR` is set: `128 GiB` NVMe pool per node (`KV_OFFLOAD_NVME_BYTES`), `256 MiB` CUDA-pinned 4 KiB-aligned staging buffer (`KV_OFFLOAD_STAGING_BYTES`, `789` slots, auto-reserved from the UMA KV budget), `wave_cap=64` async streaming, `O_DIRECT` I/O (zero page-cache bloat), `flock`-guarded stale pool cleanup on startup, `ARC` eviction (`KV_OFFLOAD_POLICY=arc`), `store_threshold=2` (`KV_OFFLOAD_STORE_THRESHOLD`), and `min_offload_tokens=8192` (`KV_OFFLOAD_MIN_TOKENS`). Startup memguard defaults to `4 GiB` (`MEMGUARD_STARTUP_GIB=4`) and steady memguard to `3 GiB`.
 
