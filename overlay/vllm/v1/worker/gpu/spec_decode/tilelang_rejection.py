@@ -3068,3 +3068,930 @@ def register_row_shard_control_verification(
             vocab_size, tp_size, widths, has_multimax=has_multimax, cuts=cuts
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# 1-Split Y-Tree Row-Sharded Block + Residual Verification (SPARK_ERNIE_SHARD_CTRL_VERIFY=1)
+# ---------------------------------------------------------------------------
+
+
+@tilelang.jit(pass_configs=_PASS)
+def local_stats_tree_row_shard_kernel(
+    logits_dtype: str,
+    drafts_dtype: str,
+    idx_dtype: str,
+    run: int,
+):
+    """Full-vocab row-shard local stats with dual-branch (primary + alt) logit pickup.
+
+    - blk == 0, cols [2, 3]: (has_primary, primary_logit) from next_primary[row_start + t]
+    - blk == 1, cols [6, 7]: (has_alt, alt_logit) from next_alt[row_start + t]
+    Zero extra bytes in local_stats ([my_rows, 4 * blocks]).
+    """
+    rows, vocab, blocks = T.dynamic("rows, vocab, blocks")
+    meta_len, idx_len, temp_len = T.dynamic("meta_len, idx_len, temp_len")
+    logits_stride, stats_stride = T.dynamic("logits_stride, stats_stride", "int64")
+
+    @T.prim_func
+    def local_stats_tree_row_shard(
+        local_stats: T.StridedTensor(
+            (rows, 4 * blocks), (stats_stride, 1), T.float32
+        ),
+        logits: T.StridedTensor((rows, vocab), (logits_stride, 1), logits_dtype),
+        next_primary: T.Tensor((meta_len,), drafts_dtype),
+        next_alt: T.Tensor((meta_len,), drafts_dtype),
+        expanded_idx_mapping: T.Tensor((idx_len,), idx_dtype),
+        temperature: T.Tensor((temp_len,), T.float32),
+        row_start: T.int32,
+    ):
+        with T.Kernel(rows, blocks, threads=_THREADS) as (t, blk):
+            T.import_source(_HEADER)
+            tx = T.get_thread_binding()
+            raw = T.alloc_local((_STATS_PER_THREAD,), logits_dtype)
+            values = T.alloc_local((_STATS_PER_THREAD,), T.float32)
+            best = T.alloc_local((1,), T.float32)
+            best_index = T.alloc_local((1,), T.int32)
+            other = T.alloc_local((1,), T.float32)
+            other_index = T.alloc_local((1,), T.int32)
+            total = T.alloc_local((1,), T.float32)
+            ties = T.alloc_local((1,), T.float32)
+            partial = T.alloc_shared((_WARPS,), T.float32)
+            partial_index = T.alloc_shared((_WARPS,), T.int32)
+            partial_sum = T.alloc_shared((_WARPS,), T.float32)
+            partial_ties = T.alloc_shared((_WARPS,), T.float32)
+            maximum = T.alloc_shared((1,), T.float32)
+            if run > 1:
+                T.assume(logits_stride % 16 == 0)
+
+            g_row = T.alloc_var(T.int32, init=row_start + t)
+            state = T.alloc_var(
+                T.int64, init=T.cast(expanded_idx_mapping[g_row], T.int64)
+            )
+            for r in T.unroll(_STATS_PER_THREAD // run):
+                col0 = blk * STATS_BLOCK + r * (_THREADS * run) + run * tx
+                _load_run_at(logits, raw, r * run, t, col0, vocab, run)
+            temp = T.alloc_var(T.float32, init=temperature[state])
+            for j in T.unroll(_STATS_PER_THREAD):
+                values[j] = T.if_then_else(
+                    blk * STATS_BLOCK + _element(j, tx, run) < vocab,
+                    T.cast(raw[j], T.float32),
+                    -T.infinity(T.float32),
+                )
+
+            if temp == T.float32(0):
+                best[0] = values[0]
+                best_index[0] = _element(0, tx, run)
+                for j in T.unroll(1, _STATS_PER_THREAD):
+                    _keep_or_take(best, best_index, values[j], _element(j, tx, run))
+                _block_argmax(
+                    best, best_index, other, other_index, partial, partial_index, tx
+                )
+                if tx == 0:
+                    local_stats[t, blk * 4 + 0] = best[0]
+                    local_stats[t, blk * 4 + 1] = T.float32(0)
+                    local_stats[t, blk * 4 + 2] = T.cast(
+                        blk * STATS_BLOCK + best_index[0], T.float32
+                    )
+                    local_stats[t, blk * 4 + 3] = T.float32(0)
+            else:
+                best[0] = values[0]
+                for j in T.unroll(1, _STATS_PER_THREAD):
+                    best[0] = T.call_extern("float32", "vllm_max", best[0], values[j])
+                _block_reduce(best, partial, tx, "vllm_max")
+                if tx == 0:
+                    maximum[0] = best[0]
+                T.sync_threads()
+                best[0] = maximum[0]
+                total[0] = T.call_extern(
+                    "float32", "vllm_other_exp", values[0], best[0]
+                )
+                ties[0] = T.call_extern("float32", "vllm_tie", values[0], best[0])
+                for j in T.unroll(1, _STATS_PER_THREAD):
+                    total[0] = T.call_extern(
+                        "float32",
+                        "vllm_add",
+                        total[0],
+                        T.call_extern("float32", "vllm_other_exp", values[j], best[0]),
+                    )
+                    ties[0] = T.call_extern(
+                        "float32",
+                        "vllm_add",
+                        ties[0],
+                        T.call_extern("float32", "vllm_tie", values[j], best[0]),
+                    )
+                _block_reduce(total, partial_sum, tx, "vllm_add")
+                _block_reduce(ties, partial_ties, tx, "vllm_add")
+                if tx == 0:
+                    local_stats[t, blk * 4 + 0] = best[0]
+                    local_stats[t, blk * 4 + 1] = T.call_extern(
+                        "float32",
+                        "vllm_live_sum",
+                        best[0],
+                        T.call_extern(
+                            "float32", "vllm_others", total[0], ties[0], best[0]
+                        ),
+                    )
+                    if blk == 0:
+                        p_tok = T.alloc_var(
+                            T.int32, init=T.cast(next_primary[g_row], T.int32)
+                        )
+                        has_p = (p_tok >= 0) & (p_tok < vocab)
+                        local_stats[t, 2] = T.if_then_else(
+                            has_p, T.float32(1), T.float32(0)
+                        )
+                        local_stats[t, 3] = T.if_then_else(
+                            has_p,
+                            T.cast(
+                                logits[t, T.min(T.max(p_tok, 0), vocab - 1)],
+                                T.float32,
+                            ),
+                            T.float32(0),
+                        )
+                    elif blk == 1:
+                        a_tok = T.alloc_var(
+                            T.int32, init=T.cast(next_alt[g_row], T.int32)
+                        )
+                        p_tok_chk = T.alloc_var(
+                            T.int32, init=T.cast(next_primary[g_row], T.int32)
+                        )
+                        has_a = (a_tok >= 0) & (a_tok < vocab) & (a_tok != p_tok_chk)
+                        local_stats[t, 6] = T.if_then_else(
+                            has_a, T.float32(1), T.float32(0)
+                        )
+                        local_stats[t, 7] = T.if_then_else(
+                            has_a,
+                            T.cast(
+                                logits[t, T.min(T.max(a_tok, 0), vocab - 1)],
+                                T.float32,
+                            ),
+                            T.float32(0),
+                        )
+                    else:
+                        local_stats[t, blk * 4 + 2] = T.float32(0)
+                        local_stats[t, blk * 4 + 3] = T.float32(0)
+
+    return local_stats_tree_row_shard
+
+
+@tilelang.jit(pass_configs=_PASS)
+def verify_tree_shard_kernel(
+    drafts_dtype: str,
+    idx_dtype: str,
+    pos_dtype: str,
+    lanes: int,
+    max_nodes: int,
+    max_depth: int,
+):
+    """1-Split Y-Tree block + residual verification over gathered_stats."""
+    threads = max(32, -(-max(max_nodes, 1) * lanes // 32) * 32)
+    groups = threads // lanes
+    reqs, num_logits, blocks = T.dynamic("reqs, num_logits, blocks")
+    idx_len, temp_len, seed_len, pos_len = T.dynamic(
+        "idx_len, temp_len, seed_len, pos_len"
+    )
+    sampled_stride, nodes_stride, stats_stride = T.dynamic(
+        "sampled_stride, nodes_stride, stats_stride", "int64"
+    )
+
+    @T.prim_func
+    def verify_tree_shard(
+        sampled: T.StridedTensor((reqs, max_depth + 1), (sampled_stride, 1), T.int64),
+        num_sampled: T.Tensor((reqs,), T.int32),
+        accepted_nodes: T.StridedTensor(
+            (reqs, max_depth + 1), (nodes_stride, 1), T.int32
+        ),
+        alt_branch_won: T.Tensor((reqs,), T.int32),
+        terminal_row: T.Tensor((reqs,), T.int32),
+        rej_tok0: T.Tensor((reqs,), T.int64),
+        rej_tok1: T.Tensor((reqs,), T.int64),
+        gathered_stats: T.StridedTensor(
+            (num_logits, 4 * blocks), (stats_stride, 1), T.float32
+        ),
+        next_primary: T.Tensor((num_logits,), drafts_dtype),
+        next_primary_row: T.Tensor((num_logits,), T.int32),
+        next_alt: T.Tensor((num_logits,), drafts_dtype),
+        next_alt_row: T.Tensor((num_logits,), T.int32),
+        cu_num_logits: T.Tensor((reqs + 1,), T.int32),
+        idx_mapping: T.Tensor((idx_len,), idx_dtype),
+        temperature: T.Tensor((temp_len,), T.float32),
+        seeds: T.Tensor((seed_len,), T.int64),
+        pos: T.Tensor((pos_len,), pos_dtype),
+        vocab: T.int32,
+    ):
+        with T.Kernel(reqs, threads=threads) as req:
+            T.import_source(_HEADER)
+            tx = T.get_thread_binding()
+            node = tx // lanes
+            block = tx % lanes
+
+            row_max = T.alloc_local((1,), T.float32)
+            first = T.alloc_local((1,), T.int32)
+            total = T.alloc_local((1,), T.float32)
+            best = T.alloc_local((1,), T.float32)
+            best_index = T.alloc_local((1,), T.int32)
+            other = T.alloc_local((1,), T.float32)
+            other_index = T.alloc_local((1,), T.int32)
+
+            log_p1_s = T.alloc_shared((groups,), T.float32)
+            log_p2_s = T.alloc_shared((groups,), T.float32)
+            uniform_s = T.alloc_shared((groups,), T.float32)
+            target_s = T.alloc_shared((groups,), T.int64)
+            chain_nodes_s = T.alloc_shared((max_depth,), T.int32)
+            chain_toks_s = T.alloc_shared((max_depth,), T.int64)
+            chain_lp_s = T.alloc_shared((max_depth,), T.float32)
+
+            start = T.alloc_var(T.int32, init=cu_num_logits[req])
+            end = T.alloc_var(T.int32, init=cu_num_logits[req + 1])
+            n_nodes = end - start
+            live = (node < max_nodes) & (node < n_nodes)
+            row = T.alloc_var(T.int32, init=start + T.min(node, T.max(n_nodes - 1, 0)))
+
+            state = T.alloc_var(T.int64, init=T.cast(idx_mapping[req], T.int64))
+            temp = T.alloc_var(T.float32, init=temperature[state])
+            seed = T.alloc_var(T.int64, init=seeds[state])
+            position = T.alloc_var(pos_dtype, init=pos[row])
+
+            b_clamped = T.min(block, blocks - 1)
+            in_row = live & (block < blocks)
+            maximum = T.alloc_var(
+                T.float32,
+                init=T.if_then_else(
+                    in_row,
+                    gathered_stats[row, b_clamped * 4 + 0],
+                    -T.infinity(T.float32),
+                ),
+            )
+            sumexp = T.alloc_var(
+                T.float32,
+                init=T.if_then_else(
+                    in_row & (temp != T.float32(0)),
+                    gathered_stats[row, b_clamped * 4 + 1],
+                    T.float32(0),
+                ),
+            )
+
+            row_max[0] = maximum
+            for distance in _distances(lanes):
+                row_max[0] = T.call_extern(
+                    "float32", "vllm_max", row_max[0], T.shfl_xor(row_max[0], distance)
+                )
+            first[0] = T.if_then_else(
+                T.call_extern("int32", "vllm_is_max", maximum, row_max[0]) != 0,
+                block,
+                lanes,
+            )
+            for distance in _distances(lanes):
+                first[0] = T.min(first[0], T.shfl_xor(first[0], distance))
+            total[0] = T.if_then_else(
+                block == first[0],
+                sumexp,
+                T.call_extern(
+                    "float32",
+                    "vllm_mul",
+                    T.call_extern("float32", "vllm_exp_from", maximum, row_max[0]),
+                    T.call_extern("float32", "vllm_add", T.float32(1), sumexp),
+                ),
+            )
+            for distance in _distances(lanes):
+                total[0] = T.call_extern(
+                    "float32", "vllm_add", total[0], T.shfl_xor(total[0], distance)
+                )
+            softplus = T.alloc_var(
+                T.float32,
+                init=T.call_extern(
+                    "float32",
+                    "vllm_softplus",
+                    T.call_extern(
+                        "float32", "vllm_row_others", total[0], row_max[0], vocab
+                    ),
+                ),
+            )
+
+            best[0] = T.if_then_else(T.isnan(maximum), -T.infinity(T.float32), maximum)
+            best_index[0] = block
+            for distance in _distances(lanes):
+                _exchange(best, best_index, other, other_index, distance)
+
+            # Offset node by +1 so node == 0's uniform acceptance draw never reuses
+            # resample_tree_row_shard_kernel's base Gumbel key (seed ^ 0).
+            word = _randint_at(
+                seed ^ T.shift_left(T.cast(node + 1, T.int64), T.int64(32)),
+                position,
+                pos_dtype,
+                False,
+            )
+            if block == 0:
+                if live & (temp == T.float32(0)):
+                    target_s[node] = T.cast(
+                        gathered_stats[row, T.min(best_index[0], blocks - 1) * 4 + 2],
+                        T.int64,
+                    )
+                else:
+                    target_s[node] = T.int64(0)
+                has1 = live & (gathered_stats[row, 2] != T.float32(0))
+                z1 = gathered_stats[row, 3]
+                log_p1_s[node] = T.if_then_else(
+                    has1,
+                    T.call_extern(
+                        "float32",
+                        "vllm_sub",
+                        T.call_extern("float32", "vllm_shifted", z1, row_max[0]),
+                        softplus,
+                    ),
+                    -T.infinity(T.float32),
+                )
+                has2 = live & (blocks > 1) & (gathered_stats[row, 6] != T.float32(0))
+                z2 = gathered_stats[row, T.min(6 + 1, 4 * blocks - 1)]
+                log_p2_s[node] = T.if_then_else(
+                    has2,
+                    T.call_extern(
+                        "float32",
+                        "vllm_sub",
+                        T.call_extern("float32", "vllm_shifted", z2, row_max[0]),
+                        softplus,
+                    ),
+                    -T.infinity(T.float32),
+                )
+                uniform_s[node] = T.call_extern("float32", "vllm_uniform", word)
+            T.sync_threads()
+
+            if tx == 0:
+                greedy = T.alloc_var(
+                    T.int32, init=T.cast(temp == T.float32(0), T.int32)
+                )
+                cur = T.alloc_var(T.int32, init=0)
+                acc = T.alloc_var(T.int32, init=0)
+                took_alt = T.alloc_var(T.int32, init=0)
+                r0 = T.alloc_var(T.int64, init=T.int64(-1))
+                r1 = T.alloc_var(T.int64, init=T.int64(-1))
+                alive = T.alloc_var(T.int32, init=T.cast(n_nodes > 0, T.int32))
+                accepted_nodes[req, 0] = 0
+
+                if greedy != 0:
+                    for d in tuple(range(max_depth)):
+                        if alive != 0:
+                            g_cur = start + cur
+                            p_tok = T.cast(next_primary[g_cur], T.int64)
+                            p_row = next_primary_row[g_cur]
+                            a_tok = T.cast(next_alt[g_cur], T.int64)
+                            a_row = next_alt_row[g_cur]
+                            tgt = target_s[cur]
+                            if (p_tok >= 0) & (p_row > cur) & (tgt == p_tok):
+                                sampled[req, acc] = p_tok
+                                acc = acc + 1
+                                cur = p_row
+                                accepted_nodes[req, acc] = cur
+                            elif (
+                                (a_tok >= 0)
+                                & (a_row > cur)
+                                & (a_tok != p_tok)
+                                & (tgt == a_tok)
+                            ):
+                                sampled[req, acc] = a_tok
+                                acc = acc + 1
+                                cur = a_row
+                                took_alt = 1
+                                accepted_nodes[req, acc] = cur
+                            else:
+                                sampled[req, acc] = tgt
+                                alive = 0
+                    if alive != 0:
+                        sampled[req, acc] = target_s[cur]
+                else:
+                    pre_len = T.alloc_var(T.int32, init=0)
+                    scan = T.alloc_var(T.int32, init=0)
+                    scanning_pre = T.alloc_var(T.int32, init=1)
+                    for d in tuple(range(max_depth)):
+                        if scanning_pre != 0:
+                            g_scan = start + scan
+                            p_tok = T.cast(next_primary[g_scan], T.int64)
+                            p_row = next_primary_row[g_scan]
+                            a_tok = T.cast(next_alt[g_scan], T.int64)
+                            if (p_tok < 0) | (p_row <= scan) | (a_tok >= 0):
+                                scanning_pre = 0
+                            else:
+                                chain_nodes_s[pre_len] = scan
+                                chain_toks_s[pre_len] = p_tok
+                                chain_lp_s[pre_len] = log_p1_s[scan]
+                                scan = p_row
+                                pre_len = pre_len + 1
+
+                    if pre_len > 0:
+                        pre_acc = T.alloc_var(T.int32, init=0)
+                        lp_cum = T.alloc_var(T.float32, init=T.float32(0))
+                        for i in tuple(range(max_depth)):
+                            if i < pre_len:
+                                lp_cum = T.call_extern(
+                                    "float32", "vllm_log_ratio", lp_cum, chain_lp_s[i]
+                                )
+                                th = T.if_then_else(
+                                    i + 1 < pre_len,
+                                    T.call_extern(
+                                        "float32",
+                                        "vllm_block_threshold",
+                                        lp_cum,
+                                        chain_lp_s[T.min(i + 1, max_depth - 1)],
+                                    ),
+                                    T.call_extern("float32", "vllm_exp", lp_cum),
+                                )
+                                nd_i = chain_nodes_s[i]
+                                if (
+                                    T.call_extern(
+                                        "int32", "vllm_at_most", uniform_s[nd_i], th
+                                    )
+                                    != 0
+                                ):
+                                    pre_acc = i + 1
+                        for i in tuple(range(max_depth)):
+                            if i < pre_acc:
+                                sampled[req, acc] = chain_toks_s[i]
+                                acc = acc + 1
+                                cur = next_primary_row[start + chain_nodes_s[i]]
+                                accepted_nodes[req, acc] = cur
+                        if pre_acc < pre_len:
+                            cur = chain_nodes_s[pre_acc]
+                            r0 = chain_toks_s[pre_acc]
+                            alive = 0
+
+                    if alive != 0:
+                        g_cur = start + cur
+                        p_tok = T.cast(next_primary[g_cur], T.int64)
+                        p_row = next_primary_row[g_cur]
+                        a_tok = T.cast(next_alt[g_cur], T.int64)
+                        a_row = next_alt_row[g_cur]
+                        if (a_tok >= 0) & (p_tok >= 0) & (a_tok != p_tok):
+                            u_draw = uniform_s[cur]
+                            p1 = T.call_extern("float32", "vllm_exp", log_p1_s[cur])
+                            p2 = T.call_extern("float32", "vllm_exp", log_p2_s[cur])
+                            if (
+                                T.call_extern("int32", "vllm_at_most", u_draw, p1) != 0
+                            ) & (p_row > cur):
+                                sampled[req, acc] = p_tok
+                                acc = acc + 1
+                                cur = p_row
+                                accepted_nodes[req, acc] = cur
+                            elif (
+                                T.call_extern(
+                                    "int32",
+                                    "vllm_at_most",
+                                    T.call_extern("float32", "vllm_sub", u_draw, p1),
+                                    p2,
+                                )
+                                != 0
+                            ) & (a_row > cur):
+                                sampled[req, acc] = a_tok
+                                acc = acc + 1
+                                cur = a_row
+                                took_alt = 1
+                                accepted_nodes[req, acc] = cur
+                            else:
+                                r0 = p_tok
+                                r1 = a_tok
+                                alive = 0
+
+                    if alive != 0:
+                        suf_len = T.alloc_var(T.int32, init=0)
+                        scan_s = T.alloc_var(T.int32, init=cur)
+                        scanning_suf = T.alloc_var(T.int32, init=1)
+                        for d in tuple(range(max_depth)):
+                            if scanning_suf != 0:
+                                g_s = start + scan_s
+                                p_tok = T.cast(next_primary[g_s], T.int64)
+                                p_row = next_primary_row[g_s]
+                                if (
+                                    (p_tok < 0)
+                                    | (p_row <= scan_s)
+                                    | (acc + suf_len >= max_depth)
+                                ):
+                                    scanning_suf = 0
+                                else:
+                                    chain_nodes_s[suf_len] = scan_s
+                                    chain_toks_s[suf_len] = p_tok
+                                    chain_lp_s[suf_len] = log_p1_s[scan_s]
+                                    scan_s = p_row
+                                    suf_len = suf_len + 1
+                        if suf_len > 0:
+                            suf_acc = T.alloc_var(T.int32, init=0)
+                            lp_suf = T.alloc_var(T.float32, init=T.float32(0))
+                            for i in tuple(range(max_depth)):
+                                if i < suf_len:
+                                    lp_suf = T.call_extern(
+                                        "float32",
+                                        "vllm_log_ratio",
+                                        lp_suf,
+                                        chain_lp_s[i],
+                                    )
+                                    th_s = T.if_then_else(
+                                        i + 1 < suf_len,
+                                        T.call_extern(
+                                            "float32",
+                                            "vllm_block_threshold",
+                                            lp_suf,
+                                            chain_lp_s[T.min(i + 1, max_depth - 1)],
+                                        ),
+                                        T.call_extern("float32", "vllm_exp", lp_suf),
+                                    )
+                                    nd_s = chain_nodes_s[i]
+                                    if (
+                                        T.call_extern(
+                                            "int32",
+                                            "vllm_at_most",
+                                            uniform_s[nd_s],
+                                            th_s,
+                                        )
+                                        != 0
+                                    ):
+                                        suf_acc = i + 1
+                            for i in tuple(range(max_depth)):
+                                if i < suf_acc:
+                                    sampled[req, acc] = chain_toks_s[i]
+                                    acc = acc + 1
+                                    cur = next_primary_row[start + chain_nodes_s[i]]
+                                    accepted_nodes[req, acc] = cur
+                            if suf_acc < suf_len:
+                                cur = chain_nodes_s[suf_acc]
+                                r0 = chain_toks_s[suf_acc]
+
+                for k in tuple(range(max_depth + 1)):
+                    if k <= acc:
+                        if accepted_nodes[req, k] > k:
+                            took_alt = 1
+
+                num_sampled[req] = acc
+                alt_branch_won[req] = took_alt
+                terminal_row[req] = start + cur
+                rej_tok0[req] = r0
+                rej_tok1[req] = r1
+
+    return verify_tree_shard
+
+
+@tilelang.jit(pass_configs=_PASS)
+def resample_tree_row_shard_kernel(
+    logits_dtype: str,
+    idx_dtype: str,
+    pos_dtype: str,
+    run: int,
+):
+    """Row-sharded Gumbel-Max resampler supporting terminal_row & dual rejected tokens."""
+    reqs, my_logits_rows, vocab, blocks = T.dynamic(
+        "reqs, my_logits_rows, vocab, blocks"
+    )
+    idx_len, temp_len, seed_len, pos_len = T.dynamic(
+        "idx_len, temp_len, seed_len, pos_len"
+    )
+    logits_stride, argmax_stride, max_stride = T.dynamic(
+        "logits_stride, argmax_stride, max_stride", "int64"
+    )
+
+    @T.macro
+    def passes(logits, raw, score, best, best_index, local_row, rej0, rej1,
+               word_seed, temp, apply_temperature, blk, tx, noisy):  # fmt: skip
+        for r in T.unroll(_PASSES // run):
+            col0 = blk * RESAMPLE_BLOCK + r * (_THREADS * run) + run * tx
+            _load_run(logits, raw, local_row, col0, vocab, run)
+            for k in T.unroll(run):
+                local = r * (_THREADS * run) + run * tx + k
+                index = col0 + k
+                if noisy:
+                    word = T.alloc_var(
+                        T.uint32,
+                        init=T.call_extern(
+                            "uint32", "vllm_randint32", word_seed[0], index
+                        ),
+                    )
+                score[0] = -T.infinity(T.float32)
+                if index < vocab:
+                    score[0] = T.cast(raw[k], T.float32)
+                    if noisy:
+                        if (apply_temperature != 0) & (temp != T.float32(1)):
+                            score[0] = T.call_extern(
+                                "float32", "vllm_div_full", score[0], temp
+                            )
+                    idx64 = T.cast(index, T.int64)
+                    score[0] = T.if_then_else(
+                        (idx64 == rej0[0]) | (idx64 == rej1[0]),
+                        -T.infinity(T.float32),
+                        score[0],
+                    )
+                    if noisy:
+                        score[0] = T.call_extern(
+                            "float32", "vllm_gumbel_score", score[0], word
+                        )
+                if r * run + k == 0:
+                    best[0] = score[0]
+                    best_index[0] = local
+                else:
+                    _keep_or_take(best, best_index, score[0], local)
+
+    @T.prim_func
+    def resample_tree_row_shard(
+        local_argmax: T.StridedTensor((reqs, blocks), (argmax_stride, 1), T.int64),
+        local_max: T.StridedTensor((reqs, blocks), (max_stride, 1), T.float32),
+        logits: T.StridedTensor(
+            (my_logits_rows, vocab), (logits_stride, 1), logits_dtype
+        ),
+        terminal_row: T.Tensor((reqs,), T.int32),
+        rej_tok0: T.Tensor((reqs,), T.int64),
+        rej_tok1: T.Tensor((reqs,), T.int64),
+        expanded_idx_mapping: T.Tensor((idx_len,), idx_dtype),
+        temperature: T.Tensor((temp_len,), T.float32),
+        seeds: T.Tensor((seed_len,), T.int64),
+        pos: T.Tensor((pos_len,), pos_dtype),
+        apply_temperature: T.int32,
+        row_start: T.int32,
+        row_end: T.int32,
+    ):
+        with T.Kernel(reqs, blocks, threads=_THREADS) as (req, blk):
+            T.import_source(_HEADER)
+            tx = T.get_thread_binding()
+            raw = T.alloc_local((run,), logits_dtype)
+            score = T.alloc_local((1,), T.float32)
+            best = T.alloc_local((1,), T.float32)
+            best_index = T.alloc_local((1,), T.int32)
+            other = T.alloc_local((1,), T.float32)
+            other_index = T.alloc_local((1,), T.int32)
+            rej0 = T.alloc_local((1,), T.int64)
+            rej1 = T.alloc_local((1,), T.int64)
+            word_seed = T.alloc_local((1,), T.uint32)
+            partial = T.alloc_shared((_WARPS,), T.float32)
+            partial_index = T.alloc_shared((_WARPS,), T.int32)
+            if run > 1:
+                T.assume(logits_stride % 16 == 0)
+
+            row = T.alloc_var(T.int64, init=T.cast(terminal_row[req], T.int64))
+            owns_row = (row >= T.cast(row_start, T.int64)) & (
+                row < T.cast(row_end, T.int64)
+            )
+            state = T.alloc_var(
+                T.int64, init=T.cast(expanded_idx_mapping[row], T.int64)
+            )
+            temp = T.alloc_var(T.float32, init=temperature[state])
+            if owns_row & (temp != T.float32(0)):
+                local_row = T.alloc_var(
+                    T.int64, init=row - T.cast(row_start, T.int64)
+                )
+                rej0[0] = rej_tok0[req]
+                rej1[0] = rej_tok1[req]
+                seed = T.alloc_var(
+                    T.int64,
+                    init=T.if_then_else(
+                        state >= 0, seeds[T.max(state, T.int64(0))], T.int64(0)
+                    ),
+                )
+                word_seed[0] = _randint_at(seed, pos[row], pos_dtype, False)
+                passes(logits, raw, score, best, best_index, local_row, rej0, rej1,
+                       word_seed, temp, apply_temperature, blk, tx, True)  # fmt: skip
+                _block_argmax(
+                    best, best_index, other, other_index, partial, partial_index, tx
+                )
+                if tx == 0:
+                    local_argmax[req, blk] = T.cast(
+                        blk * RESAMPLE_BLOCK + best_index[0], T.int64
+                    )
+                    local_max[req, blk] = best[0]
+            elif tx == 0:
+                local_argmax[req, blk] = T.int64(0)
+                local_max[req, blk] = -T.infinity(T.float32)
+
+    return resample_tree_row_shard
+
+
+@tilelang.jit(pass_configs=_PASS)
+def insert_tree_row_shard_resampled_kernel(tp_size: int, index_dtype: str):
+    """Route bonus/correction token from owner of terminal_row[req] (not cu + count)."""
+    requests, width = T.dynamic("requests, width")
+    mapping_len, state_len = T.dynamic("mapping_len, state_len")
+    sampled_stride, pair_stride = T.dynamic("sampled_stride, pair_stride", "int64")
+
+    @T.prim_func
+    def insert_tree_row_shard_resampled(
+        sampled: T.StridedTensor((requests, width), (sampled_stride, 1), T.int64),
+        counts: T.Tensor((requests,), T.int32),
+        gathered_pairs: T.StridedTensor(
+            (requests, 4 * tp_size), (pair_stride, 1), T.float32
+        ),
+        terminal_row: T.Tensor((requests,), T.int32),
+        mapping: T.Tensor((mapping_len,), index_dtype),
+        temperature: T.Tensor((state_len,), T.float32),
+        row_split: T.int32,
+    ):
+        with T.Kernel(requests, threads=1) as req:
+            count = T.alloc_var(T.int32, init=counts[req])
+            counts[req] = count + 1
+            t_row = terminal_row[req]
+            state = mapping[t_row]
+            if temperature[state] != T.float32(0):
+                owner = T.min(t_row // row_split, tp_size - 1)
+                sampled[req, count] = T.cast(
+                    gathered_pairs[req, owner * 4 + 1], T.int64
+                )
+
+    return insert_tree_row_shard_resampled
+
+
+def verify_and_resample_tree_row_sharded(
+    my_logits: torch.Tensor,
+    total_logits: int,
+    row_split: int,
+    row_start: int,
+    row_end: int,
+    next_primary: torch.Tensor,
+    next_primary_row: torch.Tensor,
+    next_alt: torch.Tensor,
+    next_alt_row: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    pos: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    temperature: torch.Tensor,
+    seed: torch.Tensor,
+    max_tree_nodes: int,
+    max_tree_depth: int,
+    vocab_size: int,
+    tp_size: int,
+    all_gather_dim0_fn: Callable[[torch.Tensor], torch.Tensor],
+    all_gather_last_fn: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Row-sharded 1-Split Y-Tree verification + resampling over full-vocab shards.
+
+    Returns ``(sampled, num_sampled, accepted_nodes, alt_branch_won, terminal_row)``.
+    """
+    num_reqs = cu_num_logits.shape[0] - 1
+    my_rows = row_end - row_start
+    blocks = -(-vocab_size // STATS_BLOCK)
+    lanes = _padded_blocks(vocab_size)
+
+    my_stats = my_logits.new_empty(row_split, 4 * blocks, dtype=torch.float32)
+    if my_rows > 0:
+        stats_fn = _kernel(
+            local_stats_tree_row_shard_kernel,
+            _DTYPES[my_logits.dtype],
+            _DTYPES[next_primary.dtype],
+            _DTYPES[expanded_idx_mapping.dtype],
+            _triton_run(my_logits),
+        )
+        stats_fn(
+            my_stats[:my_rows],
+            my_logits,
+            next_primary.contiguous(),
+            next_alt.contiguous(),
+            expanded_idx_mapping.contiguous(),
+            temperature,
+            int(row_start),
+        )
+
+    gathered_stats = all_gather_dim0_fn(my_stats)[:total_logits]
+
+    sampled = next_primary.new_empty(num_reqs, max_tree_depth + 1, dtype=torch.int64)
+    num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
+    accepted_nodes = sampled.new_empty(num_reqs, max_tree_depth + 1, dtype=torch.int32)
+    alt_branch_won = sampled.new_empty(num_reqs, dtype=torch.int32)
+    terminal_row = sampled.new_empty(num_reqs, dtype=torch.int32)
+    rej_tok0 = sampled.new_empty(num_reqs, dtype=torch.int64)
+    rej_tok1 = sampled.new_empty(num_reqs, dtype=torch.int64)
+
+    verify_fn = _kernel(
+        verify_tree_shard_kernel,
+        _DTYPES[next_primary.dtype],
+        _DTYPES[idx_mapping.dtype],
+        _DTYPES[pos.dtype],
+        lanes,
+        int(max_tree_nodes),
+        int(max_tree_depth),
+    )
+    verify_fn(
+        sampled,
+        num_sampled,
+        accepted_nodes,
+        alt_branch_won,
+        terminal_row,
+        rej_tok0,
+        rej_tok1,
+        gathered_stats,
+        next_primary.contiguous(),
+        next_primary_row.contiguous(),
+        next_alt.contiguous(),
+        next_alt_row.contiguous(),
+        cu_num_logits,
+        idx_mapping,
+        temperature,
+        seed,
+        pos.contiguous(),
+        int(vocab_size),
+    )
+
+    local_pairs = my_logits.new_empty(num_reqs, 4, dtype=torch.float32)
+    if my_rows > 0 and num_reqs > 0:
+        resample_blocks = -(-vocab_size // RESAMPLE_BLOCK)
+        resampled_local_argmax = my_logits.new_empty(
+            num_reqs, resample_blocks, dtype=torch.int64
+        )
+        resampled_local_max = my_logits.new_empty(
+            num_reqs, resample_blocks, dtype=torch.float32
+        )
+        res_fn = _kernel(
+            resample_tree_row_shard_kernel,
+            _DTYPES[my_logits.dtype],
+            _DTYPES[expanded_idx_mapping.dtype],
+            _DTYPES[pos.dtype],
+            _triton_run(my_logits),
+        )
+        res_fn(
+            resampled_local_argmax,
+            resampled_local_max,
+            my_logits,
+            terminal_row,
+            rej_tok0,
+            rej_tok1,
+            expanded_idx_mapping.contiguous(),
+            temperature,
+            seed,
+            pos.contiguous(),
+            0,
+            int(row_start),
+            int(row_end),
+        )
+        pair_fn = _kernel(resample_shard_pair_kernel, resample_blocks)
+        pair_fn(local_pairs, resampled_local_argmax, resampled_local_max)
+    elif num_reqs > 0:
+        local_pairs.zero_()
+
+    gathered_pairs = all_gather_last_fn(local_pairs)
+
+    if num_reqs > 0:
+        insert_fn = _kernel(
+            insert_tree_row_shard_resampled_kernel,
+            int(tp_size),
+            _DTYPES[expanded_idx_mapping.dtype],
+        )
+        insert_fn(
+            sampled,
+            num_sampled,
+            gathered_pairs,
+            terminal_row,
+            expanded_idx_mapping.contiguous(),
+            temperature,
+            int(row_split),
+        )
+    return sampled, num_sampled, accepted_nodes, alt_branch_won, terminal_row
+
+
+def tree_row_shard_control_calls(
+    vocab_size: int,
+    tp_size: int,
+    max_tree_nodes: int = 12,
+    max_tree_depth: int = 7,
+) -> list:
+    lanes = _padded_blocks(vocab_size)
+    calls = [
+        _call(
+            insert_tree_row_shard_resampled_kernel,
+            t_sz,
+            _DTYPES[RUNNER_IDX_DTYPE],
+        )
+        for t_sz in dict.fromkeys((int(tp_size), 1))
+    ] + [
+        _call(
+            verify_tree_shard_kernel,
+            "int32",
+            _DTYPES[RUNNER_IDX_DTYPE],
+            "int64",
+            lanes,
+            int(max_tree_nodes),
+            int(max_tree_depth),
+        ),
+    ]
+    for run in _runs_for_strides(torch.float32, (vocab_size,)):
+        calls.append(
+            _call(
+                local_stats_tree_row_shard_kernel,
+                "float32",
+                "int32",
+                _DTYPES[RUNNER_IDX_DTYPE],
+                run,
+            )
+        )
+        calls.append(
+            _call(
+                resample_tree_row_shard_kernel,
+                "float32",
+                _DTYPES[RUNNER_IDX_DTYPE],
+                "int64",
+                run,
+            )
+        )
+    return calls
+
+
+def register_tree_row_shard_control_verification(
+    vocab_size: int,
+    tp_size: int,
+    max_tree_nodes: int = 12,
+    max_tree_depth: int = 7,
+) -> None:
+    declare(
+        lambda: tree_row_shard_control_calls(
+            vocab_size, tp_size, max_tree_nodes=max_tree_nodes, max_tree_depth=max_tree_depth
+        )
+    )

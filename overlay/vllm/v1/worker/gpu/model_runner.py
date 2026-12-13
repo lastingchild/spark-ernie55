@@ -438,6 +438,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 device=self.device,
             )
         self.adaptive_verification: AdaptiveVerificationManager | None = None
+        self.tree_kv_compactor = None
+        self.ytree_manager = None
+        if self.speculator is not None and self.num_draft_steps > 0:
+            from vllm.v1.worker.gpu.spec_decode.ytree import (
+                YTreeManager,
+                spark_ytree_enabled,
+            )
+
+            if spark_ytree_enabled():
+                self.ytree_manager = YTreeManager(
+                    max_num_reqs=self.max_num_reqs,
+                    max_num_tokens=self.max_num_tokens,
+                    num_draft_steps=self.num_draft_steps,
+                    device=self.device,
+                )
+                self.ytree_manager._req_states_ref = self.req_states
+                self.speculator._ytree_manager = self.ytree_manager
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
@@ -1040,6 +1057,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_caches = [
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
+        if (
+            self.ytree_manager is not None
+            and not is_profiling
+            and self.model_config.hf_config.model_type in ("ernie5_5", "ernie4_5_moe", "ernie5")
+            or (
+                self.ytree_manager is not None
+                and not is_profiling
+                and "ernie" in str(getattr(self.model_config.hf_config, "model_type", "")).lower()
+            )
+        ):
+            from vllm.models.ernie5_5.nvidia.tree_kv_compact import (
+                ErnieTreeKVCompactor,
+            )
+
+            draft_layers = (
+                self.speculator.draft_attn_layer_names
+                if isinstance(self.speculator, DraftModelSpeculator)
+                else None
+            )
+            self.tree_kv_compactor = ErnieTreeKVCompactor(
+                self.compilation_config.static_forward_context,
+                self.cache_config.block_size,
+                self.device,
+                kv_cache_config=self.kv_cache_config,
+                draft_layer_names=draft_layers,
+                kernel_block_sizes=self.kernel_block_sizes,
+            )
         self.boundary_checkpoint_state = (
             BoundaryCheckpointState(
                 self.model_state,
@@ -2324,6 +2368,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.copy_drafter is not None:
                 # A slot's copy state starts afresh with each request it holds.
                 self.copy_drafter.add_request(req_index)
+            if self.ytree_manager is not None:
+                self.ytree_manager.add_request(req_index)
 
             if self.pooling_runner is not None:
                 assert new_req_data.pooling_params is not None
@@ -2362,6 +2408,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.adaptive_verification.apply_staged_writes()
             if self.copy_drafter is not None:
                 self.copy_drafter.apply_staged_writes()
+            if self.ytree_manager is not None:
+                self.ytree_manager.apply_staged_writes()
             if self.sampler is not None:
                 self.sampler.apply_staged_writes()
 
@@ -2720,6 +2768,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Dead verification rows (SPARK_DS41F_DSPARK_DEAD_ROWS_TAU) are marked inside
         # the draft combine; sample() clamps committed tokens to live rows.
+        from vllm.v1.worker.gpu.spec_decode.ytree import (
+            YTREE_MAX_TOKENS,
+            spark_ytree_enabled,
+            spark_ytree_max_reqs,
+        )
+
+        use_ytree_mask = (
+            self.ytree_manager is not None
+            and spark_ytree_enabled()
+            and num_reqs_padded <= spark_ytree_max_reqs()
+            and num_tokens_after_padding <= YTREE_MAX_TOKENS
+        )
         dead_rows = None
         if adaptive_verification is not None and self.batch_sharder is None:
             dead_rows = adaptive_verification.dead_row_args(
@@ -2821,6 +2881,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_query_len=(
                 int(num_scheduled_tokens_upper_bound.max())
                 if adaptive_verification is not None
+                else None
+            ),
+            tree_mask=(
+                self.input_buffers.tree_mask[:num_tokens_after_padding]
+                if use_ytree_mask
                 else None
             ),
         )
@@ -2946,8 +3011,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     hidden_states, input_batch.logits_indices
                 )
             no_empty_think_reqs = self._consume_no_empty_think_reqs(input_batch)
-            if no_empty_think_reqs is None and self._verifies_greedily(
-                input_batch, grammar_output
+            has_ytree = input_batch._ytree_batch is not None
+            has_sink_rej = self.sink is not None and self.sink.rejection
+            if (
+                (not has_ytree or not has_sink_rej)
+                and no_empty_think_reqs is None
+                and self._verifies_greedily(input_batch, grammar_output)
             ):
                 output = self._verify_greedily(
                     sample_hidden_states, input_batch, sink_flags
@@ -2958,9 +3027,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 assert output.num_rejected is not None
                 return output, output.num_sampled, output.num_rejected
             input_batch.ensure_expanded_idx_mapping(self.input_buffers)
-            if no_empty_think_reqs is None and getattr(
-                self, "_verifies_from_shards", lambda ib, go, sf: False
-            )(input_batch, grammar_output, sink_flags):
+            if (
+                not has_ytree
+                and no_empty_think_reqs is None
+                and getattr(self, "_verifies_from_shards", lambda ib, go, sf: False)(
+                    input_batch, grammar_output, sink_flags
+                )
+            ):
                 output = self._verify_from_shards(sample_hidden_states, input_batch)
                 if sink_flags is not None:
                     self._apply_sink(output, input_batch, sink_flags)
@@ -2976,9 +3049,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 assert output.num_sampled is not None
                 assert output.num_rejected is not None
                 return output, output.num_sampled, output.num_rejected
-            if no_empty_think_reqs is None and getattr(
-                self, "_samples_split_from_shards", lambda ib, go, sf: False
-            )(input_batch, grammar_output, sink_flags):
+            if (
+                not has_ytree
+                and no_empty_think_reqs is None
+                and getattr(
+                    self, "_samples_split_from_shards", lambda ib, go, sf: False
+                )(input_batch, grammar_output, sink_flags)
+            ):
                 output = self._sample_split_from_shards(
                     sample_hidden_states, input_batch
                 )
@@ -3025,6 +3102,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
             sampler_output = self.sampler(logits, input_batch)
+        elif input_batch._ytree_batch is not None and shard_metadata is None:
+            sampler_output = self._verify_tree_full_logits(logits, input_batch)
         else:
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
@@ -3404,6 +3483,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 ),
                 dead_rows=dead_rows,
             )
+        if self.rejection_sampler is not None and self.ytree_manager is not None:
+            assert processor is not None
+            from vllm.v1.worker.gpu.spec_decode.tilelang_rejection import (
+                register_tree_row_shard_control_verification,
+            )
+            from vllm.v1.worker.gpu.spec_decode.ytree import YTREE_MAX_TOKENS
+
+            register_tree_row_shard_control_verification(
+                vocab_size=processor.org_vocab_size,
+                tp_size=get_tensor_model_parallel_world_size(),
+                max_tree_nodes=YTREE_MAX_TOKENS,
+                max_tree_depth=(
+                    num_draft_steps
+                    if num_draft_steps > 0
+                    else self.rejection_sampler.num_speculative_steps
+                ),
+            )
         if isinstance(self.speculator, DFlashSpeculator):
             self.speculator.register_warmups(
                 self._draft_block_table_layouts(kv_cache_groups, kernel_block_sizes)
@@ -3619,27 +3715,50 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 shard.org_vocab_start_index,
                 tp_size,
             )
-        greedy_steps = min(
-            getattr(
-                self,
-                "_step_draft_steps",
+        ytree_batch = input_batch._ytree_batch
+        if ytree_batch is not None and self.ytree_manager is not None and not rejection:
+            (
+                sampled,
+                num_sampled,
+                accepted_nodes,
+                alt_branch_won,
+            ) = self.ytree_manager.greedy_verify(
+                pairs,
+                ytree_batch,
+                input_batch.cu_num_logits,
+                tp_size,
+            )
+            input_batch._ytree_verdict = (
+                ytree_batch,
+                accepted_nodes,
+                alt_branch_won,
+            )
+        else:
+            greedy_steps = min(
+                getattr(
+                    self,
+                    "_step_draft_steps",
+                    self.rejection_sampler.num_speculative_steps,
+                ),
                 self.rejection_sampler.num_speculative_steps,
-            ),
-            self.rejection_sampler.num_speculative_steps,
-        )
-        sampled, num_sampled = greedy_rejection_sample(
-            pairs,
-            drafts,
-            input_batch.cu_num_logits,
-            greedy_steps,
-        )
+            )
+            sampled, num_sampled = greedy_rejection_sample(
+                pairs,
+                drafts,
+                input_batch.cu_num_logits,
+                greedy_steps,
+            )
         num_sampled, num_rejected = get_num_sampled_and_rejected(
             num_sampled,
             input_batch.seq_lens,
             input_batch.cu_num_logits,
             input_batch.idx_mapping,
             self.sampler.req_states.prefill_len.gpu,
-            dead_row_cut=getattr(self, "_dead_row_cut", None),
+            dead_row_cut=(
+                None
+                if ytree_batch is not None
+                else getattr(self, "_dead_row_cut", None)
+            ),
         )
         output = SamplerOutput(
             sampled_token_ids=sampled,
@@ -4264,7 +4383,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # 2. Row-wise sampling controls (temperature, min_p, top_k, top_p,
         # logit_bias) in place on this rank's rows only.
         draft_sampled, pos = logits_rows(input_batch)
-        dead_row_cut = getattr(self, "_dead_row_cut", None)
+        dead_row_cut = (
+            None
+            if input_batch._ytree_batch is not None
+            else getattr(self, "_dead_row_cut", None)
+        )
         premasked = None
         if dead_row_cut is not None:
             masked_exp_idx, row_top_k, row_top_p = tilelang_inputs.mask_dead_rows(
@@ -4306,28 +4429,77 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ):
             kernel_steps = self.rejection_sampler.num_draft_steps
 
-        sampled, num_sampled = verify_and_resample_row_sharded(
-            my_logits=my_logits,
-            total_logits=total_logits,
-            row_split=row_split,
-            row_start=row_start,
-            row_end=row_end,
-            draft_sampled=draft_sampled,
-            cu_num_logits=input_batch.cu_num_logits,
-            pos=pos,
-            idx_mapping=input_batch.idx_mapping,
-            expanded_idx_mapping=input_batch.expanded_idx_mapping,
-            expanded_local_pos=input_batch.expanded_local_pos,
-            temperature=self.sampler.sampling_states.temperature.gpu,
-            seed=self.sampler.sampling_states.seeds.gpu,
-            num_speculative_steps=self.rejection_sampler.num_speculative_steps,
-            vocab_size=self.vocab_size,
-            tp_size=tp_size,
-            all_gather_dim0_fn=lambda t: tensor_model_parallel_all_gather(t, dim=0),
-            all_gather_last_fn=lambda t: tensor_model_parallel_all_gather(t, dim=-1),
-            dead_row_cut=dead_row_cut,
-            kernel_steps=kernel_steps,
-        )
+        ytree_batch = input_batch._ytree_batch
+        if ytree_batch is not None:
+            from vllm.v1.worker.gpu.spec_decode.tilelang_rejection import (
+                verify_and_resample_tree_row_sharded,
+            )
+
+            (
+                sampled,
+                num_sampled,
+                accepted_nodes,
+                alt_branch_won,
+                _terminal_row,
+            ) = verify_and_resample_tree_row_sharded(
+                my_logits=my_logits,
+                total_logits=total_logits,
+                row_split=row_split,
+                row_start=row_start,
+                row_end=row_end,
+                next_primary=ytree_batch.next_primary,
+                next_primary_row=ytree_batch.next_primary_row,
+                next_alt=ytree_batch.next_alt,
+                next_alt_row=ytree_batch.next_alt_row,
+                cu_num_logits=input_batch.cu_num_logits,
+                pos=pos,
+                idx_mapping=input_batch.idx_mapping,
+                expanded_idx_mapping=input_batch.expanded_idx_mapping,
+                temperature=self.sampler.sampling_states.temperature.gpu,
+                seed=self.sampler.sampling_states.seeds.gpu,
+                max_tree_nodes=ytree_batch.max_tree_nodes,
+                max_tree_depth=ytree_batch.max_tree_depth,
+                vocab_size=self.vocab_size,
+                tp_size=tp_size,
+                all_gather_dim0_fn=lambda t: tensor_model_parallel_all_gather(
+                    t, dim=0
+                ),
+                all_gather_last_fn=lambda t: tensor_model_parallel_all_gather(
+                    t, dim=-1
+                ),
+            )
+            input_batch._ytree_verdict = (
+                ytree_batch,
+                accepted_nodes,
+                alt_branch_won,
+            )
+        else:
+            sampled, num_sampled = verify_and_resample_row_sharded(
+                my_logits=my_logits,
+                total_logits=total_logits,
+                row_split=row_split,
+                row_start=row_start,
+                row_end=row_end,
+                draft_sampled=draft_sampled,
+                cu_num_logits=input_batch.cu_num_logits,
+                pos=pos,
+                idx_mapping=input_batch.idx_mapping,
+                expanded_idx_mapping=input_batch.expanded_idx_mapping,
+                expanded_local_pos=input_batch.expanded_local_pos,
+                temperature=self.sampler.sampling_states.temperature.gpu,
+                seed=self.sampler.sampling_states.seeds.gpu,
+                num_speculative_steps=self.rejection_sampler.num_speculative_steps,
+                vocab_size=self.vocab_size,
+                tp_size=tp_size,
+                all_gather_dim0_fn=lambda t: tensor_model_parallel_all_gather(
+                    t, dim=0
+                ),
+                all_gather_last_fn=lambda t: tensor_model_parallel_all_gather(
+                    t, dim=-1
+                ),
+                dead_row_cut=dead_row_cut,
+                kernel_steps=kernel_steps,
+            )
         del my_logits
         num_sampled, num_rejected = get_num_sampled_and_rejected(
             num_sampled,
@@ -4340,6 +4512,115 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return SamplerOutput(
             sampled_token_ids=sampled,
             logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
+
+    def _verify_tree_full_logits(
+        self,
+        logits: torch.Tensor,
+        input_batch: InputBatch,
+    ) -> SamplerOutput:
+        """Full-logits Y-Tree verification path (logprobs, penalties, or TP=1),
+        reusing verify_and_resample_tree_row_sharded with single-rank ownership
+        and compacting accepted rows for exact logprob reporting."""
+        from vllm.config.model import PROCESSED_LOGPROBS_MODES
+        from vllm.v1.worker.gpu.spec_decode.tilelang_rejection import (
+            verify_and_resample_tree_row_sharded,
+        )
+
+        assert self.sampler is not None and self.rejection_sampler is not None
+        ytree_batch = input_batch._ytree_batch
+        assert ytree_batch is not None
+        total_logits = int(logits.shape[0])
+        draft_sampled, pos = logits_rows(input_batch)
+        logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
+        use_processed_lp = self.sampler.logprobs_mode in PROCESSED_LOGPROBS_MODES
+        raw_logits_for_lp = (
+            logits.clone()
+            if logprobs_dims is not None and not use_processed_lp
+            else None
+        )
+        processed = self.sampler.apply_sampling_params(
+            logits,
+            input_batch.expanded_idx_mapping,
+            input_batch.idx_mapping,
+            input_batch.idx_mapping_np,
+            pos,
+            draft_sampled,
+            input_batch.expanded_local_pos,
+            skip_temperature=False,
+            inplace_logits=False,
+        )
+        if processed.dtype != torch.float32:
+            processed = processed.float()
+        if not processed.is_contiguous():
+            processed = processed.contiguous()
+        (
+            sampled,
+            num_sampled,
+            accepted_nodes,
+            alt_branch_won,
+            _terminal_row,
+        ) = verify_and_resample_tree_row_sharded(
+            my_logits=processed,
+            total_logits=total_logits,
+            row_split=max(1, total_logits),
+            row_start=0,
+            row_end=total_logits,
+            next_primary=ytree_batch.next_primary,
+            next_primary_row=ytree_batch.next_primary_row,
+            next_alt=ytree_batch.next_alt,
+            next_alt_row=ytree_batch.next_alt_row,
+            cu_num_logits=input_batch.cu_num_logits,
+            pos=pos,
+            idx_mapping=input_batch.idx_mapping,
+            expanded_idx_mapping=input_batch.expanded_idx_mapping,
+            temperature=self.sampler.sampling_states.temperature.gpu,
+            seed=self.sampler.sampling_states.seeds.gpu,
+            max_tree_nodes=ytree_batch.max_tree_nodes,
+            max_tree_depth=ytree_batch.max_tree_depth,
+            vocab_size=self.vocab_size,
+            tp_size=1,
+            all_gather_dim0_fn=lambda t: t,
+            all_gather_last_fn=lambda t: t,
+        )
+        input_batch._ytree_verdict = (ytree_batch, accepted_nodes, alt_branch_won)
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            num_sampled,
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
+            dead_row_cut=None,
+        )
+        logprobs_tensors = None
+        if logprobs_dims is not None:
+            lp_src = processed if use_processed_lp else raw_logits_for_lp
+            assert lp_src is not None
+            if lp_src.dtype != torch.float32:
+                lp_src = lp_src.float()
+            if self.ytree_manager is not None:
+                self.ytree_manager.compact_logprob_rows(
+                    lp_src,
+                    input_batch.cu_num_logits,
+                    num_sampled,
+                    accepted_nodes,
+                    alt_branch_won,
+                )
+            logprobs_tensors = self.rejection_sampler._get_logprobs_tensors(
+                sampled,
+                num_sampled,
+                lp_src,
+                input_batch.cu_num_logits,
+                input_batch.cu_num_logits_np,
+                input_batch.expanded_idx_mapping,
+                logprobs_dims,
+            )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=logprobs_tensors,
             num_nans=None,
             num_sampled=num_sampled,
             num_rejected=num_rejected,
@@ -4461,7 +4742,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.logits_indices,
             input_batch.cu_num_logits,
             input_batch.num_reqs,
-            getattr(self, "_dead_row_cut", None),
+            None
+            if input_batch._ytree_batch is not None
+            else getattr(self, "_dead_row_cut", None),
         )
         if envs.VLLM_SINK_DETECTOR_CHECK_RANKS:
             self._check_sink_flags_across_ranks(flags)
@@ -4745,6 +5028,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 return None
             block_tables, slot_mappings = self.prepare_attn(input_batch)
+            if self.ytree_manager is not None and input_batch.tree_mask is not None:
+                input_batch._ytree_batch = self.ytree_manager.prepare_batch(
+                    input_batch,
+                    self.req_states.num_computed_tokens.gpu,
+                    self.req_states.prefill_len.gpu,
+                    dead_row_cut=self._dead_row_cut,
+                )
             # Mamba "align" pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
@@ -5205,6 +5495,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        ytree_alt_won: torch.Tensor | None = None
+        if input_batch._ytree_verdict is not None:
+            ytree_batch, accepted_nodes, ytree_alt_won = input_batch._ytree_verdict
+            input_batch._ytree_verdict = None
+            if self.tree_kv_compactor is not None:
+                self.tree_kv_compactor.compact_from_slot_mappings(
+                    self.block_tables.slot_mappings,
+                    input_batch.query_start_loc,
+                    num_sampled,
+                    accepted_nodes,
+                    ytree_alt_won,
+                    max_commit_steps=ytree_batch.max_tree_depth + 1,
+                )
+            if self.ytree_manager is not None:
+                self.ytree_manager.compact_post_verify(
+                    input_batch,
+                    ytree_batch.prefix_lens,
+                    num_sampled,
+                    accepted_nodes,
+                    ytree_alt_won,
+                    draft_hidden_states,
+                    aux_hidden_states,
+                )
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -5358,8 +5671,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     observed_rejected = observed_rejected.masked_fill(
                         sampler_output.sink.events[:, 0] == SinkOutcome.REJECTED, 0
                     )
+                obs_idx_mapping = (
+                    self.ytree_manager.mask_obs_idx_mapping(
+                        input_batch.idx_mapping, ytree_alt_won
+                    )
+                    if ytree_alt_won is not None and self.ytree_manager is not None
+                    else input_batch.idx_mapping
+                )
                 self.speculator.observe_verification(
-                    input_batch.idx_mapping,
+                    obs_idx_mapping,
                     num_sampled,
                     observed_rejected,
                     dead_row_cut=self._dead_row_cut,
@@ -5462,6 +5782,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         input_batch.idx_mapping, draft_tokens, confidences
                     )
                 )
+                if self.ytree_manager is not None:
+                    self.ytree_manager.mask_copy_overrides(
+                        input_batch.idx_mapping, self.copy_drafter.int_state
+                    )
             num_draft_tokens = draft_tokens.shape[1]
             if num_draft_tokens > 0:
                 # Into the request states, and read back for the next step.

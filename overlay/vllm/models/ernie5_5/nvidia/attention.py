@@ -91,6 +91,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerBackend,
     DeepseekV32IndexerMetadata,
     DeepseekV32IndexerMetadataBuilder,
+    _indexer_decode_metadata_tree_kernel,
     dsa_indexer_uses_fp4,
     get_max_prefill_buffer_size,
 )
@@ -3813,16 +3814,46 @@ def _dsa_page_spec(spec: KVCacheSpec, vllm_config: VllmConfig) -> KVCacheSpec:
 
 
 @triton.jit
+def _dsa_popcount_u16(m):
+    c1 = m - ((m >> 1) & 0x5555)
+    c2 = (c1 & 0x3333) + ((c1 >> 2) & 0x3333)
+    c4 = (c2 + (c2 >> 4)) & 0x0F0F
+    return (c4 + (c4 >> 8)) & 0x1F, c1, c2, c4
+
+
+@triton.jit
+def _dsa_nth_set_bit_u16(m, c1, c2, c4, r):
+    pos = tl.zeros_like(r)
+    n8 = c4 & 0xFF
+    go8 = r >= n8
+    pos = tl.where(go8, pos + 8, pos)
+    rem = tl.where(go8, r - n8, r)
+    n4 = (c2 >> pos) & 0x0F
+    go4 = rem >= n4
+    pos = tl.where(go4, pos + 4, pos)
+    rem = tl.where(go4, rem - n4, rem)
+    n2 = (c1 >> pos) & 0x03
+    go2 = rem >= n2
+    pos = tl.where(go2, pos + 2, pos)
+    rem = tl.where(go2, rem - n2, rem)
+    n1 = (m >> pos) & 0x01
+    pos = tl.where(rem >= n1, pos + 1, pos)
+    return pos
+
+
+@triton.jit
 def _merge_swa_topk_kernel(
     topk_ptr,
     out_ptr,
     positions_ptr,
+    tree_mask_ptr,
     topk_stride,
     out_stride,
     WINDOW: tl.constexpr,
     TOPK: tl.constexpr,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    HAS_TREE_MASK: tl.constexpr,
 ):
     row = tl.program_id(0)
     seq_len = tl.load(positions_ptr + row).to(tl.int32) + 1
@@ -3830,9 +3861,18 @@ def _merge_swa_topk_kernel(
     swa_len = tl.minimum(seq_len, WINDOW)
     cols = tl.arange(0, BLOCK)
     is_topk = cols < indexer_len
+    is_swa = (~is_topk) & (cols < indexer_len + swa_len)
     topk = tl.load(topk_ptr + row * topk_stride + cols, mask=is_topk, other=-1)
     swa_idx = seq_len - swa_len + cols - indexer_len
-    vals = tl.where(is_topk, topk, tl.where(cols < indexer_len + swa_len, swa_idx, -1))
+    if HAS_TREE_MASK:
+        mask16 = tl.load(tree_mask_ptr + row).to(tl.int32) & 0xFFFF
+        anc_count, c1, c2, c4 = _dsa_popcount_u16(mask16)
+        prefix_len = seq_len - anc_count
+        is_tail = is_swa & (swa_idx >= prefix_len)
+        anc_rank = tl.minimum(tl.maximum(swa_idx - prefix_len, 0), 15)
+        u_local = _dsa_nth_set_bit_u16(mask16, c1, c2, c4, anc_rank)
+        swa_idx = tl.where(is_tail, prefix_len + u_local, swa_idx)
+    vals = tl.where(is_topk, topk, tl.where(is_swa, swa_idx, -1))
     tl.store(out_ptr + row * out_stride + cols, vals, mask=cols < WIDTH)
 
 
@@ -3841,64 +3881,92 @@ def merge_swa_topk(
     out: torch.Tensor,
     positions: torch.Tensor,
     window: int,
+    tree_mask: torch.Tensor | None = None,
 ) -> None:
-    """Write each indexer top-k row followed by the sliding window into `out`.
-
-    Each row becomes ``[topk[:n] | seq-w .. seq-1 | -1 ...]`` with request-local
-    token indices, where ``n = min(max(seq - window, 0), topk)``, ``w =
-    min(seq, window)`` and ``seq = position + 1``. The indexer writes its
-    output assuming a row stride of ``topk``, so it cannot fill `out` directly.
-
-    Args:
-        topk_indices: ``[num_tokens, topk]`` int32 indexer output.
-        out: ``[num_tokens, width]`` int32 buffer, ``width >= topk + window``.
-        positions: ``[num_tokens]`` token positions.
-        window: Sliding window size.
-
-    """
+    """Write each indexer top-k row followed by the sliding window into `out`."""
     num_tokens = positions.shape[0]
     if num_tokens == 0:
         return
+    if tree_mask is None:
+        try:
+            ctx_meta = get_forward_context().attn_metadata
+            if isinstance(ctx_meta, dict):
+                for m in ctx_meta.values():
+                    tm = getattr(m, "tree_mask", None)
+                    if tm is not None:
+                        tree_mask = tm
+                        break
+        except Exception:
+            tree_mask = None
+    if tree_mask is not None:
+        tree_mask = tree_mask[:num_tokens]
     if (
         _BATCH_INVARIANT_VERIFY
         and (num_tokens <= 64 or _STRICT_PREFILL_INVARIANCE)
         and topk_indices.is_cuda
     ):
-        # Canonicalize persistent_topk output order across decode/verify batch
-        # sizes so FP32 reduction order in dsa_sm120_forward is M-invariant.
-        # Map -1 padding to INT32_MAX so valid indices sort to the front;
-        # _merge_swa_topk_kernel reads only cols < indexer_len.
         topk_indices = torch.sort(
             topk_indices.masked_fill(topk_indices < 0, 0x7FFFFFFF), dim=-1
         ).values
     topk, width = topk_indices.shape[1], out.shape[1]
     assert width >= topk + window
+    use_tree = tree_mask is not None
     _merge_swa_topk_kernel[(num_tokens,)](
         topk_indices,
         out,
         positions,
+        tree_mask if use_tree else positions,
         topk_indices.stride(0),
         out.stride(0),
         WINDOW=window,
         TOPK=topk,
         WIDTH=width,
         BLOCK=triton.next_power_of_2(width),
+        HAS_TREE_MASK=use_tree,
     )
 
 
 class Ernie5_5IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
     """Excludes the trailing sliding window from the indexer KV range."""
 
+    _skip_base_decode_schedule: bool = True
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.window = self.vllm_config.model_config.hf_config.sliding_window
         self.windowed_seq_lens_buffer = torch.zeros_like(self.decode_seq_lens_buffer)
-        # Built after weight loading, which settles each indexer's fused top-k.
         indexer_cache_by_layer_name = get_layers_from_vllm_config(
             self.vllm_config, Ernie5_5IndexerCache, self.layer_names
         )
         self.split_config = select_split_config(
             [cache.fused_topk_config for cache in indexer_cache_by_layer_name.values()]
+        )
+        self._warmup_tree_metadata_kernel()
+
+    def _warmup_tree_metadata_kernel(self) -> None:
+        if not current_platform.is_cuda():
+            return
+        qsl = self.decode_lens_buffer[:2]
+        sl = self.decode_seq_lens_buffer[:1]
+        bt = self.expanded_block_table_buffer[:1]
+        tm = torch.ones((1,), dtype=torch.uint16, device=self.device)
+        _indexer_decode_metadata_tree_kernel[(1,)](
+            qsl,
+            sl,
+            bt,
+            tm,
+            self.decode_seq_lens_buffer,
+            self.expanded_block_table_buffer,
+            self.decode_lens_buffer,
+            self.decode_indices_buffer,
+            self.per_req_decode_lens_buffer,
+            1,
+            1,
+            1,
+            bt.stride(0),
+            self.expanded_block_table_buffer.stride(0),
+            BLOCK_COLS=bt.shape[1],
+            num_warps=4,
         )
 
     def _split_indexer_prefill_chunks(
@@ -5637,11 +5705,18 @@ class Ernie5_5DSAAttention(nn.Module):
                 precomputed_kw=precomputed_kw,
                 precomputed_gates=precomputed_gates,
             )
+            ctx_meta = get_forward_context().attn_metadata
+            idx_meta = (
+                ctx_meta.get(self.indexer.k_cache.prefix)
+                if isinstance(ctx_meta, dict)
+                else None
+            )
             merge_swa_topk(
                 self.indexer.indexer_op.topk_indices_buffer[:num_tokens],
                 self.indexer.topk_indices_buffer[:num_tokens],
                 positions[:num_tokens],
                 self.window,
+                tree_mask=getattr(idx_meta, "tree_mask", None),
             )
             self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
             attn_out = self.mla_attn(
@@ -6019,11 +6094,18 @@ class Ernie5_5DSAAttention(nn.Module):
             precomputed_kw=precomputed_kw,
             precomputed_gates=precomputed_gates,
         )
+        ctx_meta = get_forward_context().attn_metadata
+        idx_meta = (
+            ctx_meta.get(self.indexer.k_cache.prefix)
+            if isinstance(ctx_meta, dict)
+            else None
+        )
         merge_swa_topk(
             self.indexer.indexer_op.topk_indices_buffer[:num_tokens],
             self.indexer.topk_indices_buffer[:num_tokens],
             positions[:num_tokens],
             self.window,
+            tree_mask=getattr(idx_meta, "tree_mask", None),
         )
         self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
         out.copy_(self.mla_attn(q, kv_c_normed, k_pe, output_shape=out.shape))

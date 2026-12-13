@@ -282,6 +282,10 @@ def warmup_kernels(
             sink.end_warmup()
     if not post_capture:
         _warmup_dead_row_kernels(model_runner)
+        ytree_mgr = getattr(model_runner, "ytree_manager", None)
+        if ytree_mgr is not None:
+            ytree_mgr.warmup_extra_kernels(model_runner.model_config.get_vocab_size())
+            torch.accelerator.synchronize()
 
 
 def _warmup_dead_row_kernels(model_runner: GPUModelRunner) -> None:

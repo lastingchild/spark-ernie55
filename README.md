@@ -11,8 +11,9 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
   - Patched TileLang 0.1.15 (SM120/SM121 MXFP8/MXFP4) + DeepSeek TileKernels 2.0.0
   - `dgx-spark-networking` (sparknet) 0.5.0 one-shot RoCE collectives (with dual-stage proxy CPU isolation + 12 KiB single-lane inline 8B tail-tag)
   - Patched FlashInfer SM120 sparse MLA (`num_splits_eff` grid launch + online-softmax FMA parity) rebuilt for `sm_121a`
-  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `da5bdc7c6`)
+  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `758b74bac`)
 - **ERNIE 5.5 GB10 optimizations**:
+  - Lossless `v0.4.6` 1-Split Dynamic Y-Tree speculative verification & UMA steady-state hardening (`758b74bac`): zero-CPU-sync `C=1` dynamic 1-split Y-Tree (`SPARK_ERNIE_TREE_VERIFY=1`, `SPARK_ERNIE_TREE_MAX_REQS=1`, `SPARK_ERNIE_TREE_ALT_CONT=0`) with `uint16` ancestor `tree_mask` across 37 HCA SWA (`sparse_swa_fwd_kernel`) and 6 DSA Indexer/MLA (`_indexer_decode_metadata_tree_kernel` + `_merge_swa_topk_kernel`) layers, 16B shard-pair `T=0` greedy tree verifier (`_greedy_ytree_verify_kernel`), 3-stage disjoint residual `T>0` TileLang tree verifier (`local_stats_tree_row_shard_kernel` `REG=89` + `verify_tree_shard_kernel` `REG=34` + `resample_tree_row_shard_kernel` `REG=40` + `insert_tree_row_shard_resampled_kernel` `REG=14`, `0 B` spills, `KL=0`), Y-Tree-aware `dead_rows` MoE tail pruning (`is_padding` keeps trunk prefix + alt branch live while skipping dead trunk tail rows across all 43 MoE layers), `(ptr, gid)` 86-segment `ErnieTreeKVCompactor` (`0.000000 max_dlp` across `C=1..4` and 256-block prefix-cache reuse; `T=1.0, top_p=0.95` `C=1` decode `+7.8%` `code` `84.2 -> 90.8 tok/s`, `+6.3%` `prose_ko` `45.6 -> 48.5 tok/s`, `+3.6%` `prose_en` `46.4 -> 48.1 tok/s` with `+10.0..13.9%` acceptance length), plus periodic idle host-heap trimming (`trim_host_heap()` across `APIServer` / `EngineCore` / `WorkerProc`), `128 KiB` `MALLOC_MMAP_THRESHOLD_`, and `GPU_MEM_UTIL=0.89` (`7.4+ GiB` `head` idle UMA headroom)
   - Lossless `v0.4.5` decode & UMA suite (`2d5a07220`): fused 3-layer DSpark context KV front (`ernie_ctx_kv_3layer` over strided grouped KV pools, `REG=47..48`, `0 B` spills, `0.214 -> 0.056 ms`), fused DSpark `join_columns_and_cast_mxfp8` + `expand_anchor_and_mask_bf16` + `pack_pair_flat_bf16` + `add_pair_bf16`, `(2048, 12288)` `block_K=256, ns=4/3` `main_proj` (`-9.2 us`), `mhc_fused_bm_decode` (`block_m=2`, `REG=79`, `0 B` spills, `40.5` vs `64.0 us` cold at `M=40`), fixed `128`-row (`ROW_TILES[-1]`) padded `prompt_logprobs` chunking (`~96 MiB` bounded UMA footprint vs `3.5+ GiB` multi-segment stranding), and `0871`/`0874`/`#1342`/`#1356` wire/spec fixes, achieving **`98.2 / 100.0` SparkIndex** on [SparkModelBench](https://github.com/Enntity/sparkmodelbench) (`TP=2 · 256 GB Class`, `ENABLE_FLASHINDEXER=0` lossless mode)
   - TileLang MXFP4 W4A8 MoE (`prefill_block_M=96`, `num_stages=3`, `swizzle_panel=6`, prefill-only SFU `tanh.approx.f32` SiTU gated to `BLOCK_M >= 64` while keeping decode IEEE exact, cold-DRAM decode tiles, router `block_M=128/th=256`) + HCA 37-layer 12-bit `packed_bf16` + row-banded L2 prefetch (`WO=17-32=10,33-64=0`, `FFN/NEXT=33-64=0`)
   - Fused SM120 TileLang HCA+QNorm/RoPE+VHA prefill (`hca_sm120.py`: contiguous BF16 expand + 2-stage `BI=32` 1-sync with SMEM-coalesced 16B RDMA stores), Layer 42 intermediate-chunk skip & final-chunk 128-row tail trim (`SPARK_ERNIE_L42_TRIM=1`) with request-private DSpark SWA (`prefill_replay_window=128`), DSA `both_full` copy elision, zero-copy VHA recv, symmetric HCA RS overlap, direct `send_slot` DeepGEMM writes, and DSA indexer SP half-split + multi-prefill HCA A2 DBO
@@ -143,7 +144,7 @@ huggingface-cli download baidu/ERNIE-5.5-Flash-Preview \
 Directly on a DGX Spark node:
 
 ```bash
-DOCKER_BUILDKIT=1 docker build -t spark-ernie55:da5bdc7c6 --build-arg VLLM_REV=da5bdc7c6 .
+DOCKER_BUILDKIT=1 docker build -t spark-ernie55:758b74bac --build-arg VLLM_REV=758b74bac .
 ```
 
 Or from an orchestrator host (builds on `HEAD` and streams to `WORKER`):
@@ -166,7 +167,7 @@ ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboo
 ### 4. Serve ERNIE 5.5 at TP2
 
 ```bash
-./scripts/tp2.sh up spark-ernie55:da5bdc7c6
+./scripts/tp2.sh up spark-ernie55:758b74bac
 ./scripts/tp2.sh status
 ./scripts/tp2.sh logs head
 ```
@@ -175,7 +176,7 @@ ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboo
 
 ```bash
 # Create local NVMe directory on both nodes first: mkdir -p /var/tmp/ernie-kv-offload
-KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:da5bdc7c6
+KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:758b74bac
 ```
 
 Default serving knobs in `scripts/tp2.sh`: `MAX_MODEL_LEN=1048576` (`1M`), `GPU_MEM_UTIL=0.89`, `ENABLE_FLASHINDEXER=1` with `FLASHINDEXER_MIN_KV_LEN=262144` (lossless exact 64-head indexing below `262,144` KV tokens; SM120 8->16 zero-padded FlashIndexer at `>= 262,144` tokens). Set `ENABLE_FLASHINDEXER=0` to disable FlashIndexer entirely, or `MAX_MODEL_LEN=524288` for a `524K` cap.
@@ -203,7 +204,7 @@ spark-ernie55/
 ├── NOTICE                  # Upstream attributions
 ├── requirements/           # Hash-locked CUDA 13.5 SBSA debs & CuTe DSL 4.7.1 wheels
 ├── patches/                # Minimal patch series for nccl, tilelang, tile_kernels, sparknet, flashinfer
-├── overlay/                # vLLM Python overlay (350 files; see docs/overlay.md for upstream diff breakdown)
+├── overlay/                # vLLM Python overlay (354 files; see docs/overlay.md for upstream diff breakdown)
 ├── scripts/                # host-prep.sh, build.sh, tp2.sh, dev-sync.sh, sync-overlay.sh, sync-plugin.sh
 └── tools/                  # Benchmarks, quality gate, refdump, op/trace profilers, kernel checks
 ```

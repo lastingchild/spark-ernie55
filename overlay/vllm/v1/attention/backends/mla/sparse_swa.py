@@ -664,8 +664,10 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                     is_valid_token,
                     block_table,
                     self.block_size,
+                    tree_mask=common_attn_metadata.tree_mask,
                     num_tokens=num_decode_tokens,
                     token_offset=0,
+                    has_tree_mask=common_attn_metadata.tree_mask is not None,
                 )
 
         # Vision variant: per-token in-image visibility for prefill tokens.
@@ -989,6 +991,34 @@ def _compute_image_visibility_kernel(
 # TODO(ben): unify this kernel to reduce duplication
 
 
+@triton.jit
+def _swa_popcount_u16(m):
+    c1 = m - ((m >> 1) & 0x5555)
+    c2 = (c1 & 0x3333) + ((c1 >> 2) & 0x3333)
+    c4 = (c2 + (c2 >> 4)) & 0x0F0F
+    return (c4 + (c4 >> 8)) & 0x1F, c1, c2, c4
+
+
+@triton.jit
+def _swa_nth_set_bit_u16(m, c1, c2, c4, r):
+    pos = tl.zeros_like(r)
+    n8 = c4 & 0xFF
+    go8 = r >= n8
+    pos = tl.where(go8, pos + 8, pos)
+    rem = tl.where(go8, r - n8, r)
+    n4 = (c2 >> pos) & 0x0F
+    go4 = rem >= n4
+    pos = tl.where(go4, pos + 4, pos)
+    rem = tl.where(go4, rem - n4, rem)
+    n2 = (c1 >> pos) & 0x03
+    go2 = rem >= n2
+    pos = tl.where(go2, pos + 2, pos)
+    rem = tl.where(go2, rem - n2, rem)
+    n1 = (m >> pos) & 0x01
+    pos = tl.where(rem >= n1, pos + 1, pos)
+    return pos
+
+
 @triton.jit(
     do_not_specialize=[
         "swa_indices_stride",
@@ -1011,8 +1041,10 @@ def _compute_swa_indices_and_lens_kernel(
     block_table_ptr,
     block_table_stride,
     block_size,
+    tree_mask_ptr,
     token_offset,
     HAS_IMAGE: tl.constexpr,
+    HAS_TREE_MASK: tl.constexpr,
     TRITON_BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -1039,31 +1071,42 @@ def _compute_swa_indices_and_lens_kernel(
     seq_len = tl.load(seq_lens_ptr + req_idx)
     prefix_len = seq_len - query_len
 
-    pos = prefix_len + token_idx - query_start
-    if HAS_IMAGE:
-        # In-image bidirectional visibility widens the window: the window
-        # starts up to max(left - (window - 1), 0) positions earlier and
-        # extends `right` positions past the query token.
-        left = tl.load(left_visible_ptr + token_idx)
-        right = tl.load(right_visible_ptr + token_idx)
+    if HAS_TREE_MASK:
+        mask16 = tl.load(tree_mask_ptr + token_idx).to(tl.int32) & 0xFFFF
+        anc_count, c1, c2, c4 = _swa_popcount_u16(mask16)
+        start_pos = tl.maximum(prefix_len + anc_count - window_size, 0)
+        end_pos = prefix_len + anc_count
     else:
-        left = 0
-        right = 0
-    left_add = tl.maximum(left - (window_size - 1), 0)
-    start_pos = tl.maximum(pos - (window_size - 1) - left_add, 0)
-    end_pos = pos + right + 1
+        mask16, anc_count, c1, c2, c4 = 0, 0, 0, 0, 0
+        pos = prefix_len + token_idx - query_start
+        if HAS_IMAGE:
+            left = tl.load(left_visible_ptr + token_idx)
+            right = tl.load(right_visible_ptr + token_idx)
+        else:
+            left = 0
+            right = 0
+        left_add = tl.maximum(left - (window_size - 1), 0)
+        start_pos = tl.maximum(pos - (window_size - 1) - left_add, 0)
+        end_pos = pos + right + 1
 
     swa_len = end_pos - start_pos
     tl.store(swa_lens_ptr + pid, swa_len)
 
     for i in range(0, index_width, TRITON_BLOCK_SIZE):
         offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
+        logical_pos = start_pos + offset
+        if HAS_TREE_MASK:
+            is_tail = (offset < swa_len) & (logical_pos >= prefix_len)
+            anc_rank = tl.minimum(tl.maximum(logical_pos - prefix_len, 0), 15)
+            u_local = _swa_nth_set_bit_u16(mask16, c1, c2, c4, anc_rank)
+            pos_offset = tl.where(is_tail, prefix_len + u_local, logical_pos)
+        else:
+            pos_offset = logical_pos
 
-        pos_offset = start_pos + offset
         block_indices = pos_offset // block_size
         block_numbers = tl.load(
             block_table_ptr + req_idx * block_table_stride + block_indices,
-            mask=pos_offset < end_pos,
+            mask=offset < swa_len,
         )
         block_offsets = pos_offset % block_size
         slot_ids = block_numbers * block_size + block_offsets
@@ -1084,6 +1127,7 @@ class ComputeSWAIndicesAndLensKernel(
         window_size: int
         index_width: int
         has_image: int
+        has_tree_mask: int
         block_size: int
         triton_block_size: int
 
@@ -1105,20 +1149,24 @@ class ComputeSWAIndicesAndLensKernel(
         block_size: int,
         max_image_tokens: int = 0,
     ) -> list[CompileKey]:
-        # Decode rows always use the plain causal window. Vision models widen
-        # prefill rows by max_image_tokens and additionally need the in-image
-        # bidirectional variant for batches that contain image spans.
-        width_has_image = [(window_size, 0)]
+        cases = [
+            (window_size, 0, 0),
+            (window_size, 0, 1),
+        ]
         if max_image_tokens > 0:
-            width_has_image += [
-                (window_size + max_image_tokens, 0),
-                (window_size + max_image_tokens, 1),
+            cases += [
+                (window_size + max_image_tokens, 0, 0),
+                (window_size + max_image_tokens, 1, 0),
             ]
         return self._trace_dispatch(self.dispatch)(
             zip_inputs(
                 *(
-                    dict(index_width=index_width, has_image=has_image)
-                    for index_width, has_image in width_has_image
+                    dict(
+                        index_width=index_width,
+                        has_image=has_image,
+                        has_tree_mask=has_tree_mask,
+                    )
+                    for index_width, has_image, has_tree_mask in cases
                 )
             ),
             window_size=window_size,
@@ -1127,6 +1175,7 @@ class ComputeSWAIndicesAndLensKernel(
 
     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
         int32_ptr = TritonWarmupTensor(torch.int32)
+        u16_ptr = TritonWarmupTensor(torch.uint16)
         return dict(
             swa_indices=TritonWarmupTensor(torch.int32, shape=(1, 1), strides=(1, 1)),
             swa_lens=int32_ptr,
@@ -1140,9 +1189,11 @@ class ComputeSWAIndicesAndLensKernel(
             is_valid_token=TritonWarmupTensor(torch.bool),
             block_table=TritonWarmupTensor(torch.int32, shape=(1, 1), strides=(1, 1)),
             block_size=compile_key.block_size,
+            tree_mask=u16_ptr if compile_key.has_tree_mask else int32_ptr,
             num_tokens=1,
             token_offset=0,
             has_image=bool(compile_key.has_image),
+            has_tree_mask=bool(compile_key.has_tree_mask),
         )
 
     @kernel_launcher
@@ -1161,14 +1212,19 @@ class ComputeSWAIndicesAndLensKernel(
         block_table: torch.Tensor,
         block_size: int,
         *,
+        tree_mask: torch.Tensor | None = None,
         num_tokens: int,
         token_offset: int,
         has_image: bool = False,
+        has_tree_mask: bool = False,
     ) -> LaunchSpec:
+        use_tree = bool(has_tree_mask and tree_mask is not None)
         return (num_tokens,), dict(
             swa_indices_stride=swa_indices.stride(0),
             block_table_stride=block_table.stride(0),
+            tree_mask_ptr=tree_mask if use_tree else swa_lens,
             HAS_IMAGE=has_image,
+            HAS_TREE_MASK=use_tree,
             TRITON_BLOCK_SIZE=1024,
         )
 

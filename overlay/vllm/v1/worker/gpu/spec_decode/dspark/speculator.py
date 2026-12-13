@@ -314,6 +314,11 @@ class DSparkSpeculator(DFlashSpeculator):
         self._markov_conf_weight = torch.zeros(
             rank, dtype=torch.float32, device=device
         )
+        self._saved_base_logits: torch.Tensor | None = None
+        self._ytree_manager: Any = None
+        self._ytree_alt_cont = torch.zeros(
+            (1, self.num_speculative_steps), dtype=torch.int64, device=device
+        )
         logger.info_once("DSpark pre-drafting Markov head truncation enabled")
 
     @property
@@ -659,6 +664,7 @@ class DSparkSpeculator(DFlashSpeculator):
         if base_logits is not None:
             vocab_size = base_logits.shape[-1]
             base_logits = base_logits.view(num_reqs, active_steps, vocab_size)
+        self._saved_base_logits = base_logits
 
         idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
         sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
@@ -982,3 +988,85 @@ class DSparkSpeculator(DFlashSpeculator):
             head_hidden,
             num_speculative_tokens=num_speculative_tokens,
         )
+
+    def _compute_c1_alt_continuations(self, active_steps: int) -> torch.Tensor | None:
+        """Evaluate 1-step Markov continuation for C=1 runner-up tokens at depths
+        0..min(3, active_steps - 2) using the cached parallel DSpark base logits."""
+        from vllm.v1.worker.gpu.spec_decode.ytree import spark_ytree_alt_cont_enabled
+
+        if not spark_ytree_alt_cont_enabled():
+            return None
+        base = self._saved_base_logits
+        ytree_mgr = self._ytree_manager
+        if base is None or ytree_mgr is None or base.shape[0] < 1 or active_steps < 3:
+            return None
+        cols = min(4, active_steps - 1)
+        ru_toks = self.draft_runner_up_tokens[0, :cols]
+        alt_embed = self.model.markov_embed(ru_toks)
+        local_head = getattr(self.model, "supports_local_draft_argmax", lambda: False)()
+        vocab_parallel = self._vocab_parallel_greedy(local_head)
+        if vocab_parallel and hasattr(self.model, "markov_bias_local"):
+            vocab_start, shard_vocab = self.model.draft_vocab_shard
+            bias = self.model.markov_bias_local(alt_embed)[:, :shard_vocab]
+            return ytree_mgr.compute_alt_cont_from_shards(
+                base[0, 1 : 1 + cols, :shard_vocab],
+                bias,
+                int(vocab_start),
+                int(shard_vocab),
+                get_tensor_model_parallel_world_size(),
+                lambda t: tensor_model_parallel_all_gather(t, dim=-1),
+            )
+        if hasattr(self.model, "markov_bias") and not vocab_parallel:
+            bias = self.model.markov_bias(alt_embed)
+            scores = base[0, 1 : 1 + cols].float() + bias.float()
+            winners = self.model.map_draft_to_target(scores.argmax(dim=-1))
+            self._ytree_alt_cont.zero_()
+            self._ytree_alt_cont[0, :cols] = winners
+            return self._ytree_alt_cont
+        return None
+
+    @torch.inference_mode()
+    def propose(self, input_batch, *args, **kwargs) -> torch.Tensor:
+        drafts = super().propose(input_batch, *args, **kwargs)
+        ytree_mgr = self._ytree_manager
+        if (
+            ytree_mgr is None
+            or kwargs.get("dummy_run", False)
+            or kwargs.get("is_profile", False)
+        ):
+            return drafts
+        from vllm.v1.worker.gpu.spec_decode.ytree import (
+            spark_ytree_enabled,
+            spark_ytree_max_reqs,
+        )
+
+        num_reqs = int(input_batch.num_reqs)
+        num_spec = kwargs.get("num_speculative_tokens", None)
+        active_steps = _resolve_active_spec_steps(self, num_spec)
+        if (
+            not spark_ytree_enabled()
+            or num_reqs <= 0
+            or num_reqs > spark_ytree_max_reqs()
+            or active_steps < self.num_speculative_steps
+            or self.draft_logits is not None
+        ):
+            return drafts
+        req_states = getattr(ytree_mgr, "_req_states_ref", None)
+        if req_states is None:
+            return drafts
+        alt_cont = (
+            self._compute_c1_alt_continuations(active_steps)
+            if num_reqs == 1
+            else None
+        )
+        ytree_mgr.propose_from_dspark(
+            draft_tokens=self.draft_tokens[:num_reqs],
+            runner_up_tokens=self.draft_runner_up_tokens[:num_reqs],
+            top2_margins=self.draft_top2_margins[:num_reqs],
+            confidence_probs=self.draft_token_confidence_probs[:num_reqs],
+            idx_mapping=input_batch.idx_mapping,
+            total_len_gpu=req_states.total_len.gpu,
+            temperature_gpu=self.temperature,
+            alt_cont_tokens=alt_cont,
+        )
+        return self.draft_tokens[:num_reqs]

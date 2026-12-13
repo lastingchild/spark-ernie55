@@ -56,6 +56,11 @@ class InputBuffers:
         self.dcp_local_seq_lens = torch.zeros(
             max_num_reqs, dtype=torch.int32, device=device
         )
+        # Persistent uint16 ancestor bitmask buffer for C=1..2 Y-Tree decode
+        # (captured at fixed GPU pointer in C=1..2 <=16-token FULL CUDA graphs).
+        self.tree_mask = torch.zeros(
+            max_num_tokens, dtype=torch.uint16, device=device
+        )
 
 
 @dataclass
@@ -144,6 +149,16 @@ class InputBatch:
     # recorded inside a PIECEWISE graph must size their metadata for every
     # replay, not for the dummy sequence lengths.
     cudagraph_capture: bool = False
+
+    # Optional [num_tokens_after_padding] uint16 ancestor bitmask for Y-Tree verify.
+    tree_mask: torch.Tensor | None = None
+
+    _ytree_batch: object = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _ytree_verdict: object = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     # The input ids and positions at the logits rows (logits_rows()), gathered
     # once a step. Not an init field: a replaced batch gathers its own.
@@ -269,6 +284,29 @@ class InputBatch:
         seq_lens_cpu_upper_bound_np = np.zeros(padded_reqs, dtype=np.int32)
         seq_lens_cpu_upper_bound_np[:num_reqs] = num_scheduled_tokens
         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
+        from vllm.v1.worker.gpu.spec_decode.ytree import (
+            YTREE_MAX_TOKENS,
+            spark_ytree_enabled,
+            spark_ytree_max_reqs,
+        )
+
+        dummy_tree_mask = None
+        if (
+            spark_ytree_enabled()
+            and padded_reqs <= spark_ytree_max_reqs()
+            and num_tokens <= YTREE_MAX_TOKENS
+        ):
+            masks_np = np.ones(num_tokens, dtype=np.uint16)
+            cursor = 0
+            for q_len in num_scheduled_tokens:
+                ql = int(q_len)
+                for j in range(ql):
+                    masks_np[cursor + j] = (1 << (j + 1)) - 1
+                cursor += ql
+            input_buffers.tree_mask[:num_tokens].copy_(
+                torch.from_numpy(masks_np).to(device=device)
+            )
+            dummy_tree_mask = input_buffers.tree_mask[:num_tokens]
         return cls(
             req_ids=req_ids,
             num_reqs=num_reqs,
@@ -301,6 +339,7 @@ class InputBatch:
             has_structured_output_reqs=False,
             prompt_lens=None,
             max_query_len=max_query_len,
+            tree_mask=dummy_tree_mask,
         )
 
 

@@ -256,6 +256,7 @@ def _prepare_index_provenance(cache_dir: str) -> str:
                 "VLLM_DS41_",
                 "VLLM_L2_PREFETCH_",
                 "SPARK_DS41F_",
+                "SPARK_ERNIE_",
             )
         ):
             if key in ("TILELANG_CACHE_DIR",):
@@ -265,6 +266,7 @@ def _prepare_index_provenance(cache_dir: str) -> str:
     # Hash tilelang/ kernel sources, v1/worker/gpu/tilelang*.py, and ERNIE 5.5
     # TileLang kernel modules so source edits cleanly invalidate the warm index.
     vllm_models_dir = Path(__file__).resolve().parents[2]
+    vllm_root_dir = Path(__file__).resolve().parents[3]
     roots: list[Path] = [
         Path(__file__).resolve().parent,
         vllm_models_dir / "ernie5_5" / "mhc_kernels.py",
@@ -272,6 +274,7 @@ def _prepare_index_provenance(cache_dir: str) -> str:
         vllm_models_dir / "ernie5_5" / "nvidia" / "dspark_kernels.py",
         vllm_models_dir / "ernie5_5" / "nvidia" / "mhc_prefill.py",
         vllm_models_dir / "ernie5_5" / "nvidia" / "sp_prefill.py",
+        vllm_root_dir / "v1" / "attention" / "backends" / "mla" / "sparse_swa.py",
     ]
     gpu_worker_dir = Path(__file__).resolve().parents[3] / "v1" / "worker" / "gpu"
     py_files: list[Path] = []

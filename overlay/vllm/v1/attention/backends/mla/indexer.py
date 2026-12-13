@@ -74,6 +74,101 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     return use_fp4
 
 
+@triton.jit
+def _popcount_u16_scalar(m):
+    m32 = m.to(tl.int32) & 0xFFFF
+    c1 = m32 - ((m32 >> 1) & 0x5555)
+    c2 = (c1 & 0x3333) + ((c1 >> 2) & 0x3333)
+    c4 = (c2 + (c2 >> 4)) & 0x0F0F
+    return (c4 + (c4 >> 8)) & 0x1F
+
+
+def _popcount_u16_torch(mask_u16: torch.Tensor) -> torch.Tensor:
+    m = mask_u16.to(torch.int32) & 0xFFFF
+    c1 = m - ((m >> 1) & 0x5555)
+    c2 = (c1 & 0x3333) + ((c1 >> 2) & 0x3333)
+    c4 = (c2 + (c2 >> 4)) & 0x0F0F
+    return (c4 + (c4 >> 8)) & 0x1F
+
+
+@triton.jit
+def _find_token_req(query_start_loc, token, num_reqs):
+    lo = tl.full(token.shape, 0, tl.int32)
+    hi = tl.full(token.shape, num_reqs, tl.int32)
+    while tl.sum((lo < hi).to(tl.int32), 0) > 0:
+        mid = (lo + hi) // 2
+        end = tl.load(query_start_loc + mid + 1, mid < num_reqs, other=0x7FFFFFFF)
+        right = (lo < hi) & (end <= token)
+        lo = tl.where(right, mid + 1, lo)
+        hi = tl.where((lo < hi) & ~right, mid, hi)
+    return tl.minimum(lo, num_reqs - 1)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_reqs",
+        "num_tokens",
+        "capacity",
+        "input_stride",
+        "output_stride",
+    ]
+)
+def _indexer_decode_metadata_tree_kernel(
+    query_start_loc,
+    seq_lens,
+    block_table,
+    tree_mask_ptr,
+    output_seq_lens,
+    output_block_table,
+    decode_lens,
+    indices,
+    per_req_lens,
+    num_reqs,
+    num_tokens,
+    capacity,
+    input_stride,
+    output_stride,
+    BLOCK_COLS: tl.constexpr,
+):
+    """Tree-aware replacement for `_indexer_decode_metadata_kernel` on SM121 flattening."""
+    token = tl.program_id(0)
+    cols = tl.arange(0, triton.next_power_of_2(BLOCK_COLS))
+    actual_tokens = tl.load(query_start_loc + num_reqs)
+    if token < num_tokens:
+        req = _find_token_req(query_start_loc, tl.full((1,), token, tl.int32), num_reqs)
+        req = tl.sum(req, 0)
+        valid = token < actual_tokens
+        start = tl.load(query_start_loc + req)
+        end = tl.load(query_start_loc + req + 1)
+        seq = tl.load(seq_lens + req)
+        mask16 = tl.load(tree_mask_ptr + token, mask=valid, other=0)
+        anc_count = _popcount_u16_scalar(mask16)
+        raw_len = tl.maximum(seq - (end - start) + anc_count, 0)
+        length = tl.where(valid & (seq > 0), raw_len, 0)
+        tl.store(output_seq_lens + token, length)
+        tl.store(decode_lens + token, 1)
+        tl.store(
+            indices + token, tl.where(valid, req, num_reqs + token - actual_tokens)
+        )
+        blocks = tl.load(
+            block_table + req.to(tl.int64) * input_stride + cols,
+            valid & (cols < BLOCK_COLS),
+            other=0,
+        )
+        tl.store(
+            output_block_table + token.to(tl.int64) * output_stride + cols,
+            blocks,
+            cols < BLOCK_COLS,
+        )
+    else:
+        tail = num_tokens + (token - num_tokens) * 256 + tl.arange(0, 256)
+        tl.store(output_seq_lens + tail, 0, tail < capacity)
+    if token < num_reqs:
+        start = tl.load(query_start_loc + token)
+        end = tl.load(query_start_loc + token + 1)
+        tl.store(per_req_lens + token, end - start)
+
+
 class PrepareUniformDecodeKernel(
     VllmTritonJitKernel["PrepareUniformDecodeKernel.CompileKey"]
 ):
@@ -85,6 +180,7 @@ class PrepareUniformDecodeKernel(
         block_table_stride: int
         expanded_bt_stride: int
         max_decode_len: int
+        has_tree_mask: int
 
     @staticmethod
     @triton.jit
@@ -96,22 +192,25 @@ class PrepareUniformDecodeKernel(
         expanded_block_table_ptr,
         expanded_bt_stride,
         decode_lens_ptr,
+        tree_mask_ptr,
         max_decode_len,
         BLOCK_SIZE: tl.constexpr,
+        HAS_TREE_MASK: tl.constexpr,
     ):
         idx = tl.program_id(0)
         req_id = idx // max_decode_len
         local_idx = idx % max_decode_len
 
-        # Compute number of KVs attended to by this token. Padding requests have
-        # seq_len == 0, which would otherwise make the first token of each padded
-        # request negative (e.g. next_n=2 gives 0-2+0+1 = -1). Downstream kernels
-        # read these as uint32, turning -1 into ~4e9.
         seq_len = tl.load(seq_lens_ptr + req_id)
-        per_token_seq_len = tl.maximum(seq_len - max_decode_len + local_idx + 1, 0)
+        if HAS_TREE_MASK:
+            anc_count = _popcount_u16_scalar(tl.load(tree_mask_ptr + idx))
+            per_token_seq_len = tl.where(
+                seq_len > 0, tl.maximum(seq_len - max_decode_len + anc_count, 0), 0
+            )
+        else:
+            per_token_seq_len = tl.maximum(seq_len - max_decode_len + local_idx + 1, 0)
         tl.store(decode_seq_lens_ptr + idx, per_token_seq_len)
 
-        # Copy block table row.
         src = block_table_ptr + req_id * block_table_stride
         dst = expanded_block_table_ptr + idx * expanded_bt_stride
         for i in tl.range(0, expanded_bt_stride, BLOCK_SIZE):
@@ -120,7 +219,6 @@ class PrepareUniformDecodeKernel(
             src_block = tl.load(src + off, mask=mask)
             tl.store(dst + off, src_block, mask=mask)
 
-        # All reqs now have decode_len = 1.
         tl.store(decode_lens_ptr + idx, 1)
 
     def dispatch(  # type: ignore[override]
@@ -130,12 +228,14 @@ class PrepareUniformDecodeKernel(
         block_table_stride: int,
         expanded_bt_stride: int,
         max_decode_len: int,
+        HAS_TREE_MASK: int,
     ) -> CompileKey:
         return self.CompileKey(
             block_size=block_size,
             block_table_stride=triton_scalar_specialization_rep(block_table_stride),
             expanded_bt_stride=triton_scalar_specialization_rep(expanded_bt_stride),
             max_decode_len=triton_scalar_specialization_rep(max_decode_len),
+            has_tree_mask=int(bool(HAS_TREE_MASK)),
         )
 
     def get_warmup_keys(self) -> list[CompileKey]:
@@ -144,10 +244,12 @@ class PrepareUniformDecodeKernel(
             block_table_stride=(1, 2, 16),
             expanded_bt_stride=(1, 2, 16),
             max_decode_len=(1, 2, 16),
+            HAS_TREE_MASK=(0, 1),
         )
 
     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
         int32_ptr = TritonWarmupTensor(torch.int32)
+        u16_ptr = TritonWarmupTensor(torch.uint16)
         return dict(
             seq_lens=int32_ptr,
             decode_seq_lens=int32_ptr,
@@ -160,8 +262,10 @@ class PrepareUniformDecodeKernel(
                 shape=(1, compile_key.expanded_bt_stride),
             ),
             decode_lens=int32_ptr,
+            tree_mask=u16_ptr if compile_key.has_tree_mask else int32_ptr,
             num_decode_tokens=1,
             max_decode_len=compile_key.max_decode_len,
+            has_tree_mask=bool(compile_key.has_tree_mask),
         )
 
     @kernel_launcher
@@ -172,13 +276,19 @@ class PrepareUniformDecodeKernel(
         block_table: torch.Tensor,
         expanded_block_table: torch.Tensor,
         decode_lens: torch.Tensor,
+        tree_mask: torch.Tensor | None,
         num_decode_tokens: int,
         max_decode_len: int,
+        *,
+        has_tree_mask: bool = False,
     ) -> LaunchSpec:
+        use_tree = bool(has_tree_mask and tree_mask is not None)
         return (num_decode_tokens,), dict(
             block_table_stride=block_table.stride(0),
             expanded_bt_stride=expanded_block_table.stride(0),
+            tree_mask_ptr=tree_mask if use_tree else decode_seq_lens,
             BLOCK_SIZE=self.BLOCK_SIZE,
+            HAS_TREE_MASK=use_tree,
         )
 
 
@@ -633,6 +743,7 @@ class DeepseekV32IndexerMetadata:
 
     decode: DeepSeekV32IndexerDecodeMetadata | None = None
     prefill: DeepseekV32IndexerPrefillMetadata | None = None
+    tree_mask: torch.Tensor | None = None
 
 
 def compute_kpool_tail_slot_mapping(
@@ -716,6 +827,7 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
             num_decode_tokens=num_decode_tokens,
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
+            tree_mask=common_attn_metadata.tree_mask,
         )
 
 
@@ -787,6 +899,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     # so this is None; its own split uses self.decode_threshold.
     reorder_batch_threshold: int | None = None
     requires_block_table_width = True
+    _skip_base_decode_schedule: bool = False
 
     def _supports_native_decode(self, next_n: int) -> bool:
         return _supports_native_decode(next_n)
@@ -981,6 +1094,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         use_native: bool,
         next_n: int,
         max_decode_len: int,
+        tree_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, bool]:
         """Prepare native or per-token flattened decode tensors."""
         spec_config = self.vllm_config.speculative_config
@@ -1007,8 +1121,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     block_table,
                     self.expanded_block_table_buffer,
                     self.decode_lens_buffer,
+                    tree_mask,
                     num_decode_tokens,
                     max_decode_len,
+                    has_tree_mask=tree_mask is not None,
                 )
                 self.decode_seq_lens_buffer[num_decode_tokens:] = 0
                 seq_lens = self.decode_seq_lens_buffer[:num_decode_tokens]
@@ -1032,16 +1148,27 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 # Example: offsets = [7-0, 6-3, 8-4, 0-8] = [7, 3, 4, -8]
                 # expanded_offsets  = [7, 7, 7, 3, 4, 4, 4, 4]
                 # result            = [8, 9, 10, 7, 9, 10, 11, 12]
-                expanded_offsets = torch.repeat_interleave(
-                    seq_lens - decode_lens - query_start_loc,
-                    decode_lens,
-                    output_size=actual_expanded,
-                )
-
-                # [8, 9, 10, 7, 9, 10, 11, 12, ...] where ... is unused buffer space
-                self.decode_seq_lens_buffer[:actual_expanded] = (
-                    expanded_offsets + self.arange_buffer[:actual_expanded] + 1
-                )
+                if tree_mask is not None:
+                    expanded_prefix = torch.repeat_interleave(
+                        seq_lens - decode_lens,
+                        decode_lens,
+                        output_size=actual_expanded,
+                    )
+                    anc_counts = _popcount_u16_torch(tree_mask[:actual_expanded])
+                    self.decode_seq_lens_buffer[:actual_expanded] = torch.where(
+                        expanded_prefix >= 0,
+                        (expanded_prefix + anc_counts).clamp_min_(0),
+                        0,
+                    )
+                else:
+                    expanded_offsets = torch.repeat_interleave(
+                        seq_lens - decode_lens - query_start_loc,
+                        decode_lens,
+                        output_size=actual_expanded,
+                    )
+                    self.decode_seq_lens_buffer[:actual_expanded] = (
+                        expanded_offsets + self.arange_buffer[:actual_expanded] + 1
+                    )
                 self.decode_seq_lens_buffer[actual_expanded:] = 0
                 seq_lens = self.decode_seq_lens_buffer[:num_decode_tokens]
 
@@ -1099,6 +1226,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         num_decode_tokens: int,
         use_native: bool,
         max_decode_len: int,
+        tree_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         if global_seq_lens is None:
             return None
@@ -1107,14 +1235,27 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         actual_expanded = int(decode_lens_cpu.sum().item())
         if actual_expanded > 0:
-            expanded_offsets = torch.repeat_interleave(
-                global_seq_lens - decode_lens - query_start_loc,
-                decode_lens,
-                output_size=actual_expanded,
-            )
-            self.global_decode_seq_lens_buffer[:actual_expanded] = (
-                expanded_offsets + self.arange_buffer[:actual_expanded] + 1
-            )
+            if tree_mask is not None:
+                expanded_prefix = torch.repeat_interleave(
+                    global_seq_lens - decode_lens,
+                    decode_lens,
+                    output_size=actual_expanded,
+                )
+                anc_counts = _popcount_u16_torch(tree_mask[:actual_expanded])
+                self.global_decode_seq_lens_buffer[:actual_expanded] = torch.where(
+                    expanded_prefix >= 0,
+                    (expanded_prefix + anc_counts).clamp_min_(0),
+                    0,
+                )
+            else:
+                expanded_offsets = torch.repeat_interleave(
+                    global_seq_lens - decode_lens - query_start_loc,
+                    decode_lens,
+                    output_size=actual_expanded,
+                )
+                self.global_decode_seq_lens_buffer[:actual_expanded] = (
+                    expanded_offsets + self.arange_buffer[:actual_expanded] + 1
+                )
         self.global_decode_seq_lens_buffer[actual_expanded:num_decode_tokens] = 0
         return self.global_decode_seq_lens_buffer[:num_decode_tokens]
 
@@ -1412,8 +1553,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             step_next_n_ok = max_decode_len <= 1 or self._supports_native_decode(
                 max_decode_len
             )
+            tree_mask = common_attn_metadata.tree_mask
             use_native = (
                 not (self.use_flattening or self.supports_varlen)
+                and tree_mask is None
                 and max_decode_len <= next_n
                 and step_next_n_ok
             )
@@ -1427,14 +1570,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     num_decode_tokens=num_decode_tokens,
                     use_native=use_native,
                     max_decode_len=max_decode_len,
+                    tree_mask=tree_mask,
                 )
 
             decode_indices = None
             if use_device_metadata:
-                from vllm.v1.attention.ops.metadata import (
-                    _indexer_decode_metadata_kernel,
-                )
-
                 if num_decode_tokens > self.expanded_block_table_buffer.shape[0]:
                     self.expanded_block_table_buffer = torch.zeros(
                         (num_decode_tokens, self._block_table_width),
@@ -1446,23 +1586,47 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     num_decodes,
                     num_decode_tokens + triton.cdiv(capacity - num_decode_tokens, 256),
                 )
-                _indexer_decode_metadata_kernel[(grid,)](
-                    query_start_loc,
-                    seq_lens,
-                    block_table,
-                    self.decode_seq_lens_buffer,
-                    self.expanded_block_table_buffer,
-                    self.decode_lens_buffer,
-                    self.decode_indices_buffer,
-                    self.per_req_decode_lens_buffer,
-                    num_decodes,
-                    num_decode_tokens,
-                    capacity,
-                    block_table.stride(0),
-                    self.expanded_block_table_buffer.stride(0),
-                    BLOCK_COLS=block_table.shape[1],
-                    num_warps=4,
-                )
+                if tree_mask is not None:
+                    _indexer_decode_metadata_tree_kernel[(grid,)](
+                        query_start_loc,
+                        seq_lens,
+                        block_table,
+                        tree_mask,
+                        self.decode_seq_lens_buffer,
+                        self.expanded_block_table_buffer,
+                        self.decode_lens_buffer,
+                        self.decode_indices_buffer,
+                        self.per_req_decode_lens_buffer,
+                        num_decodes,
+                        num_decode_tokens,
+                        capacity,
+                        block_table.stride(0),
+                        self.expanded_block_table_buffer.stride(0),
+                        BLOCK_COLS=block_table.shape[1],
+                        num_warps=4,
+                    )
+                else:
+                    from vllm.v1.attention.ops.metadata import (
+                        _indexer_decode_metadata_kernel,
+                    )
+
+                    _indexer_decode_metadata_kernel[(grid,)](
+                        query_start_loc,
+                        seq_lens,
+                        block_table,
+                        self.decode_seq_lens_buffer,
+                        self.expanded_block_table_buffer,
+                        self.decode_lens_buffer,
+                        self.decode_indices_buffer,
+                        self.per_req_decode_lens_buffer,
+                        num_decodes,
+                        num_decode_tokens,
+                        capacity,
+                        block_table.stride(0),
+                        self.expanded_block_table_buffer.stride(0),
+                        BLOCK_COLS=block_table.shape[1],
+                        num_warps=4,
+                    )
                 seq_lens = self.decode_seq_lens_buffer[:num_decode_tokens]
                 block_table = self.expanded_block_table_buffer[:num_decode_tokens]
                 decode_lens = self.decode_lens_buffer[:num_decode_tokens]
@@ -1491,6 +1655,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                         use_native=use_native,
                         next_n=next_n,
                         max_decode_len=max_decode_len,
+                        tree_mask=tree_mask,
                     )
                 )
 
@@ -1548,7 +1713,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
             # DeepGEMM is required for the paged MQA logits on CUDA devices
             schedule_metadata = self.scheduler_metadata_buffer
-            if current_platform.is_cuda() and has_deep_gemm():
+            if (
+                not self._skip_base_decode_schedule
+                and current_platform.is_cuda()
+                and has_deep_gemm()
+            ):
                 metadata = get_paged_mqa_logits_metadata(
                     seq_lens,
                     self.kv_cache_spec.num_states,
@@ -1581,6 +1750,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             num_prefill_tokens=num_prefill_tokens,
             prefill=prefill_metadata,
             decode=decode_metadata,
+            tree_mask=common_attn_metadata.tree_mask,
         )
 
         return attn_metadata

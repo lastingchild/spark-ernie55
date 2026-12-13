@@ -501,6 +501,7 @@ def build_attn_metadata(
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
     uniform_decode_graph: bool = False,
+    tree_mask: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if dcp_local_seq_lens is not None:
@@ -591,6 +592,11 @@ def build_attn_metadata(
                         req_idx=req_idx,
                         _token_to_req_indices_cache=token_to_req_indices,
                         uniform_decode_graph=uniform_decode_graph,
+                        tree_mask=(
+                            None
+                            if tree_mask is None
+                            else tree_mask[:num_tokens]
+                        ),
                         **common_attn_metadata_extra_kwargs,
                     )
 

@@ -4,21 +4,21 @@
 
 This document records the measured diff size against the base commit so the actual ERNIE 5.5 footprint stays visible and actionable for future rebasing.
 
-## Diff Breakdown (`19f2c20ed` -> `2d5a07220`)
+## Diff Breakdown (`19f2c20ed` -> `758b74bac`)
 
-`Dockerfile` rebuilds vLLM native extensions at `VLLM_BASE_REV=19f2c20ed` (`local-inference-lab/vllm`, ABI-matched to the `vllm/vllm-openai` base image), while the Python overlay advances to `2d5a07220` (`v0.4.5`). The 350 files in `overlay/vllm/` (plus 6 removals in `overlay/deleted.txt`) consist of **two distinct layers**:
+`Dockerfile` rebuilds vLLM native extensions at `VLLM_BASE_REV=19f2c20ed` (`local-inference-lab/vllm`, ABI-matched to the `vllm/vllm-openai` base image), while the Python overlay advances to `758b74bac` (`v0.4.6`). The 354 files in `overlay/vllm/` (plus 6 removals in `overlay/deleted.txt`) consist of **two distinct layers**:
 
 | Layer | Commit Range | Commits | Files Changed | Added / Modified / Deleted | Lines (`+` / `-`) | Notes |
 | --- | --- | ---: | ---: | :---: | ---: | --- |
-| **Total overlay** | `19f2c20ed..2d5a07220` | `792` | `356` (`350` copied + `6` deleted) | `126` / `224` / `6` | `+122,740` / `-10,450` | Full contents of `overlay/vllm/` + `overlay/deleted.txt` |
-| **1. `local-inference-lab/vllm` fork delta** | `19f2c20ed..eccd5c106` | `730` | `305` | - | `+97,271` / `-10,335` | Upstream fork progress (DeepSeek-V4.1, TileLang, DSpark, b12x cleanup); ~79% of the overlay |
-| **2. ERNIE 5.5 + GB10 delta** | `eccd5c106..2d5a07220` | `62` | `93` | `26` / `67` / `0` | `+25,899` / `-545` | Actual ERNIE 5.5 serving, TileLang/SM121 kernels, and GB10 optimizations |
+| **Total overlay** | `19f2c20ed..758b74bac` | `794` | `360` (`354` copied + `6` deleted) | `130` / `224` / `6` | `+126,036` / `-10,522` | Full contents of `overlay/vllm/` + `overlay/deleted.txt` |
+| **1. `local-inference-lab/vllm` fork delta** | `19f2c20ed..eccd5c106` | `730` | `305` | - | `+97,271` / `-10,335` | Upstream fork progress (DeepSeek-V4.1, TileLang, DSpark, b12x cleanup); ~77% of the overlay |
+| **2. ERNIE 5.5 + GB10 delta** | `eccd5c106..758b74bac` | `64` | `103` | `28` / `75` / `0` | `+29,208` / `-630` | Actual ERNIE 5.5 serving, TileLang/SM121 kernels, Y-Tree verification, and GB10 optimizations |
 
-> Note: 42 files were touched by both Layer 1 and Layer 2, so the per-layer file counts (`305 + 93`) overlap on shared files.
+> Note: 48 files were touched by both Layer 1 and Layer 2, so the per-layer file counts (`305 + 103`) overlap on shared files.
 
-## ERNIE 5.5 Delta Breakdown (`eccd5c106..2d5a07220`)
+## ERNIE 5.5 Delta Breakdown (`eccd5c106..758b74bac`)
 
-Within Layer 2 (`93` files, `+25,899 / -545` lines), over 83% of the added code is isolated in the new `vllm/models/ernie5_5/` package (`26` files including `dspark_kernels.py`, `+21,479` lines). Modifications to shared/core vLLM files are **`67` files (`+4,420 / -545` lines)**.
+Within Layer 2 (`103` files, `+29,208 / -630` lines), over 75% of the added code is isolated in the new `vllm/models/ernie5_5/` package (`27` files including `dspark_kernels.py` and `tree_kv_compact.py`, `+21,927` lines). Modifications to shared/core vLLM files (including `spec_decode/ytree.py`, `tilelang_rejection.py`, `sparse_swa.py`, `indexer.py`, and `server_utils.py`) are **`76` files (`+7,281 / -630` lines)**.
 
 ## Migration / Rebase Path
 

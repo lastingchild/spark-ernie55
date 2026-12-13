@@ -427,6 +427,10 @@ class CommonAttentionMetadata:
     slot_mapping: torch.Tensor
 
     causal: bool | torch.Tensor = True
+    tree_mask: torch.Tensor | None = None
+    """(num_actual_tokens,) uint16 request-local ancestor bitmask for tree
+    speculative verification (bit j == 1 iff local node j is an ancestor of
+    this token or itself; popcount == tree_depth + 1). None on linear steps."""
 
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None
