@@ -45,7 +45,7 @@ Measured on standalone `spark-ernie55:2d5a07220` (`DEV_TREE=0 DEV_UNFREEZE=0 ENA
 
 ---
 
-The **sparkDash** full-suite numbers below were measured on `48e146bc1` (`v0.4.4`, `2026-12-05`, default `1M` context, clean reboot, clocks unlocked: GPU `3,003 MHz`, CPU big cores `3.9 GHz`, `performance` governor, thermally gated `GPU <= 60°C, CPU <= 70°C`) using `tools/bench_sparkdash_protocol.py` (`maxTokens=2048`, `--min-decode-samples 10` reporting both `avg/med`: `C=1` `n=10` avg, `C=2` `n=5` / `10`-stream avg, `C=4, 8` `n=3`; `n=3/3/3/3/2/2` for prefill) with `scripts/tp2.sh` defaults (`--load-format direct --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 1048576 --max-num-batched-tokens 8448 --max-num-seqs 8 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true,"rejection_sample_method":"block"}'`).
+The **sparkDash** full-suite numbers below were measured with `tools/bench_sparkdash_protocol.py` (clean reboot, clocks unlocked: GPU `3,003 MHz`, CPU big cores `3.9 GHz`, `performance` governor, thermally gated `GPU <= 60°C, CPU <= 70°C`, default `1M` context) using `scripts/tp2.sh` defaults (`--load-format direct --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 1048576 --max-num-batched-tokens 8448 --max-num-seqs 8 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true,"rejection_sample_method":"block"}'`). `DecodeBench` (`maxTokens=2048`, `--min-decode-samples 10` reporting both `avg/med`: `C=1` `n=10`, `C=2` `n=5` / `10` streams, `C=4, 8` `n=3`) was refreshed on **`758b74bac` (`v0.4.6`, `2026-12-14`, `GPU_MEM_UTIL=0.89`)**; `PrefillBench` (`n=3/3/3/3/2/2`) was measured on `48e146bc1` (`v0.4.4`, `1M` context; prefill kernels unchanged through `v0.4.6`).
 
 ### Prefill Throughput (`sparkDash PrefillBench`, uncalibrated `prompt_tokens / TTFT`, `48e146bc1`, `1M` context)
 
@@ -58,22 +58,22 @@ The **sparkDash** full-suite numbers below were measured on `48e146bc1` (`v0.4.4
 | **64K** | `62,836` | `16.148 s` | **`3,891.2`** / `3,921.8 tok/s` | `3,915.7` / `3,959.6 tok/s` | 2 |
 | **128K** | `125,649` | `34.727 s` | **`3,618.2`** / `3,631.4 tok/s` | `3,633.8` / `3,652.6 tok/s` | 2 |
 
-### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, `C=1/2 n=10/5 avg · C=4/8 n=3`, DSpark `k=7`, `48e146bc1`, `1M` context)
+### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, `C=1/2 n=10/5 avg · C=4/8 n=3`, DSpark `k=7` + `C=1` Y-Tree, `758b74bac` / `v0.4.6`, `1M` context)
 
 | Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT (`p50`/`p95`) · ITL (`p50`/`p95`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **`structured`** (`count 1->200`) | **`145.5 tok/s`** | `127.5` / **`250.8 tok/s`** | `99.5` / **`395.3 tok/s`** | `78.9` / **`631.0 tok/s`** (`8/8`) | `172.8 / 177.8 ms` · `54.4 / 60.5 ms` |
-| **`code`** | **`92.5 tok/s`** | `68.1` / **`132.8 tok/s`** | `51.4` / **`194.4 tok/s`** | `38.4` / **`276.5 tok/s`** (`8/8`) | `183.6 / 188.1 ms` · `59.3 / 70.2 ms` |
-| **`prose`** | **`45.2 tok/s`** | `37.8` / **`69.4 tok/s`** | `32.1` / **`122.1 tok/s`** | `24.7` / **`176.6 tok/s`** (`8/8`) | `182.1 / 187.6 ms` · `46.7 / 55.5 ms` |
+| **`structured`** (`count 1->200`) | **`149.4 tok/s`** | `128.4` / **`255.3 tok/s`** | `97.1` / **`385.1 tok/s`** | `76.8` / **`615.2 tok/s`** (`med 641.2`, `8/8`) | `171.8 / 178.8 ms` · `53.0 / 58.0 ms` |
+| **`code`** | **`93.5 tok/s`** | `71.4` / **`132.2 tok/s`** | `50.7` / **`194.6 tok/s`** | `38.0` / **`283.2 tok/s`** (`med 284.2`, `8/8`) | `182.3 / 187.8 ms` · `58.0 / 65.0 ms` |
+| **`prose`** | **`47.1 tok/s`** | `40.2` / **`75.6 tok/s`** | `31.8` / **`115.6 tok/s`** | `24.8` / **`175.5 tok/s`** (`med 172.8`, `8/8`) | `178.9 / 182.7 ms` · `48.0 / 56.0 ms` |
 
-> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`). Under `T=1.0, top_p=0.95` with `--min-decode-samples 10`, `C=1` (`n=10` `avg/med`: `structured` `145.5 / 145.3`, `code` `92.5 / 92.9` `σ=5.0`, `prose` `45.2 / 45.9 tok/s`) and `C=2` (`n=5`, `10` streams `agg avg/med`: `structured` `250.8 / 255.0`, `code` `132.8 / 132.1`, `prose` `69.4 / 69.2 tok/s`) replace the noisy `n=3` draws, alongside `C=4/8` (`n=3`, `12/24` streams: `code C=8` `276.5`, `structured C=8` `631.0`, `prose C=4/8` `122.1 / 176.6 tok/s`) and all 6 `PrefillBench` sizes (`4K..128K`). Full `v0.4.4` qualification and rejected tracks are recorded in [docs/sessions/2026-12-05-v044-copy31-bugfixes.md](docs/sessions/2026-12-05-v044-copy31-bugfixes.md).*
+> *ITL = inter-chunk SSE verify-step latency under DSpark speculative decoding (`k=7`, `SPARK_ERNIE_TREE_VERIFY=1` at `C=1`). Under `T=1.0, top_p=0.95` with `--min-decode-samples 10` on `758b74bac` (`v0.4.6`), `C=1` (`n=10` `avg/med`: `structured` `149.4 / 149.4` `sd=0.5`, `code` `93.5 / 94.1` `sd=4.5`, `prose` `47.1 / 47.3 tok/s` `sd=1.9`, lifting all three `C=1` cells over `v0.4.4` `145.5 / 92.5 / 45.2`) and `C=2` (`n=5`, `10` streams `agg avg/med`: `structured` `255.3 / 257.9`, `code` `132.2 / 130.7`, `prose` `75.6 / 75.4 tok/s`) are reported alongside `C=4/8` (`n=3`, `12/24` streams: `code C=8` `283.2` / `med 284.2`, `structured C=8` `615.2` / `med 641.2`, `prose C=8` `175.5 tok/s`). Full `v0.4.6` qualification is recorded in [docs/sessions/2026-12-14-v046-lossless-ytree-verify.md](docs/sessions/2026-12-14-v046-lossless-ytree-verify.md).*
 
 ### Memory & Integrity Verification
 
 | Metric | Result |
 | --- | --- |
-| KV Cache Pool (`1M` default, `48e146bc1`) | **`3,364,454` tokens** (`24.51 GiB`, `3.21x` @ `1,048,576` / `6.42x` @ `524,288`; clean-reboot `head` idle `6.15 GiB`, post-stress `6.34 GiB`; `worker` idle `7.67 GiB`, post-stress `7.69 GiB`, `memguard=active`) |
-| Batch Invariance (`M <= 64`) | `verify_c4_m64` (`T1`-`T6`, `48e146bc1` @ `1M`): `0.000000` `max_dlp` across `C=1..4` and `seq > 128` (`100% exact`) |
+| KV Cache Pool (`1M` default, `GPU_MEM_UTIL=0.89`, `758b74bac` / `v0.4.6`) | **`3,166,518` tokens** (`23.29 GiB`, `3.02x` @ `1,048,576` / `6.04x` @ `524,288`; clean-reboot `head` steady `7.40 GiB`, `worker` steady `8.68 GiB`, `0 B` swap, idle `trim_host_heap()` + `memguard=active`) |
+| Y-Tree & Batch Invariance (`M <= 64`, `758b74bac`) | `verify_ytree_decode` (`Gates 1-3` + `256`-block prefix-cache reuse) & `verify_c4_m64` (`T1`-`T6`): **`0.000000` `max_dlp`** across `C=1..4` and `seq > 512`; `T=1.0, top_p=0.95` 64-seed homogeneity `p=0.8332`, sequence NLL `z=0.28` (`loops=0`, `0 B` cubin spills, `0` post-startup JIT warnings) |
 | `quality_gate` (`256` tok, `48e146bc1` @ `1M` vs `v0.4.3` `1M`) | `exact=10/10`, `mean_ppl=1.2860` (`dPPL=+0.00%`), `KL(p50/p95/max)=0.00000/0.00000/0.00000` (`n=2408 tok`, `loops=0/10`, `0 B` spills across all decode/copy/verify/vocab/oneshot cubins, `0` post-startup JIT warnings) |
 | CopyDrafter `max_drafts=31` + Wire Bugfixes (`48e146bc1`) | `copy-edit C=1`: **`242.9 tok/s`** (`+9.4%` vs `Copy24` `222.0`); `/v1/chat/completions` & `/v1/messages` chunk-0 `prompt_tokens_details` + `/v1/completions echo=True` (`#1362`) `PASS`; `prompt_token_ids` boundary offsets (`#1338`) `1.00x PASS` |
 | Threshold-Gated FlashIndexer & Mid-Flight Short Yield (`7d591647e`, `1M`) | `< 262,144` (`<= 260,052` tok): `0` activations, 100% lossless (`10/10 exact`); `>= 262,144` (`303,801` tok): both TP ranks activate cleanly (`2,928.5 tok/s`, `PASS`). Mid-flight short requests injected during a running `303K` prefill preempt cleanly (chat `6.76 s`, 1.5K needle `3.36 s`, `PASS`) |

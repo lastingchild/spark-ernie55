@@ -51,7 +51,15 @@ Advanced `vllm-ernie` from `da5bdc7c6` (`v0.4.5` + UMA idle heap trim) to `758b7
 
 - **`C=2, C=4` Linear Bypass Parity (`SPARK_ERNIE_TREE_MAX_REQS=1`)**: `T=1.0` `structured C=2/4` `243.3 / 393.1 tok/s` (`+6.6% / +0.8%`), `code C=2/4` `135.5 / 203.7 tok/s` (`-0.6% / -1.1%`), `prose_ko C=2/4` `79.8 / 133.9 tok/s` (`-0.2% / -0.6%`), `prose_en C=2/4` `76.7 / 123.3 tok/s` (`-2.0% / -3.3%`).
 
-### 3. Clean-Reboot Standalone Production Verification (`spark-ernie55:758b74bac`, `DEV_TREE=0 DEV_UNFREEZE=0`)
+### 3. Official `sparkDash DecodeBench` (`tools/bench_sparkdash_protocol.py`, `maxTokens=2048`, `T=1.0, top_p=0.95`, `thinking=false`, `--min-decode-samples 10`, unlocked `3,003 MHz` / `3.9 GHz`, `758b74bac` standalone)
+
+| Prompt Type | `C=1` (`n=10` `avg / med`) | `C=2` (`n=5` per-stream / agg `avg / med`) | `C=4` (`n=3` per-stream / agg `avg / med`) | `C=8` (`n=3` per-stream / agg `avg / med`) | `C=1` TTFT (`p50/p95`) · ITL (`p50/p95`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **`structured`** (`count 1->200`) | **`149.4` / `149.4 tok/s`** (`+2.7%` vs `v0.4.4` `145.5`) | `128.4` / **`255.3` / `257.9 tok/s`** | `97.1` / **`385.1` / `383.3 tok/s`** | `76.8` / **`615.2` / `641.2 tok/s`** (`8/8`) | `171.8 / 178.8 ms` · `53.0 / 58.0 ms` |
+| **`code`** | **`93.5` / `94.1 tok/s`** (`+1.1%` vs `v0.4.4` `92.5`) | `71.4` / **`132.2` / `130.7 tok/s`** | `50.7` / **`194.6` / `196.0 tok/s`** | `38.0` / **`283.2` / `284.2 tok/s`** (`8/8`) | `182.3 / 187.8 ms` · `58.0 / 65.0 ms` |
+| **`prose`** | **`47.1` / `47.3 tok/s`** (`+4.2%` vs `v0.4.4` `45.2`) | `40.2` / **`75.6` / `75.4 tok/s`** | `31.8` / **`115.6` / `114.2 tok/s`** | `24.8` / **`175.5` / `172.8 tok/s`** (`8/8`) | `178.9 / 182.7 ms` · `48.0 / 56.0 ms` |
+
+### 4. Clean-Reboot Standalone Production Verification (`spark-ernie55:758b74bac`, `DEV_TREE=0 DEV_UNFREEZE=0`)
 - Both TP2 nodes rebooted cleanly (`0 B` swap, `118.9-119.0 GiB` pre-launch `MemAvailable`) and launched with default `MAX_MODEL_LEN=1048576` (`1M`) and `GPU_MEM_UTIL=0.89`:
   - **KV Cache Pool**: **`23.29 GiB`** (**`3,166,518` tokens**, **`3.02x`** concurrency @ `1,048,576`)
   - **`head` steady**: `MemAvailable = 7.33 GiB` (`7,690,392 KiB`), `SwapUsed = 0 B`, `memguard=active` (`3 GiB`), `0` post-startup JIT warnings
