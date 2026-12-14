@@ -1043,13 +1043,22 @@ class DSparkSpeculator(DFlashSpeculator):
         num_reqs = int(input_batch.num_reqs)
         num_spec = kwargs.get("num_speculative_tokens", None)
         active_steps = _resolve_active_spec_steps(self, num_spec)
+        has_structured = bool(getattr(input_batch, "has_structured_output_reqs", False))
+        idx_mapping_np = getattr(input_batch, "idx_mapping_np", None)
         if (
             not spark_ytree_enabled()
+            or has_structured
             or num_reqs <= 0
             or num_reqs > spark_ytree_max_reqs()
             or active_steps < self.num_speculative_steps
             or self.draft_logits is not None
+            or (
+                idx_mapping_np is not None
+                and ytree_mgr.any_disallowed(idx_mapping_np)
+            )
         ):
+            if num_reqs > 0:
+                ytree_mgr.clear_batch_trees(input_batch.idx_mapping, idx_mapping_np)
             return drafts
         req_states = getattr(ytree_mgr, "_req_states_ref", None)
         if req_states is None:
@@ -1068,5 +1077,7 @@ class DSparkSpeculator(DFlashSpeculator):
             total_len_gpu=req_states.total_len.gpu,
             temperature_gpu=self.temperature,
             alt_cont_tokens=alt_cont,
+            idx_mapping_np=idx_mapping_np,
+            has_structured_output_reqs=has_structured,
         )
         return self.draft_tokens[:num_reqs]

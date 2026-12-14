@@ -2332,6 +2332,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if outputs is not None:
                 self.postprocess_sampled(**outputs)
 
+    @staticmethod
+    def _sampling_params_disallow_ytree(
+        sampling_params: "SamplingParams | None",
+    ) -> bool:
+        from vllm.v1.worker.gpu.spec_decode.ytree import sampling_params_disallow_ytree
+
+        return sampling_params_disallow_ytree(sampling_params)
+
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         for new_req_data in scheduler_output.scheduled_new_reqs:
             assert new_req_data.prefill_token_ids is not None
@@ -2369,7 +2377,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # A slot's copy state starts afresh with each request it holds.
                 self.copy_drafter.add_request(req_index)
             if self.ytree_manager is not None:
-                self.ytree_manager.add_request(req_index)
+                self.ytree_manager.add_request(
+                    req_index,
+                    disallow_tree=self._sampling_params_disallow_ytree(sampling_params),
+                )
 
             if self.pooling_runner is not None:
                 assert new_req_data.pooling_params is not None
@@ -2458,7 +2469,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 scheduler_output.kv_cache_block_copies,
             )
 
-        if self.sampler is not None:
+        if self.sampler is not None or self.ytree_manager is not None:
             forced_req_ids = scheduler_output.force_thinking_end_req_ids
             forced_indices = (
                 {
@@ -2470,11 +2481,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 if forced_req_ids
                 else set()
             )
-            newly_forced = self.sampler.set_forced_thinking_end(forced_indices)
-            if newly_forced and self.copy_drafter is not None:
-                for idx in newly_forced:
-                    self.copy_drafter.add_request(idx)
-                self.copy_drafter.apply_staged_writes()
+            if self.ytree_manager is not None:
+                if self.ytree_manager.set_forced_disallow_requests(forced_indices):
+                    self.ytree_manager.apply_staged_writes()
+            if self.sampler is not None:
+                newly_forced = self.sampler.set_forced_thinking_end(forced_indices)
+                if newly_forced and self.copy_drafter is not None:
+                    for idx in newly_forced:
+                        self.copy_drafter.add_request(idx)
+                    self.copy_drafter.apply_staged_writes()
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool
@@ -3102,7 +3117,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
             sampler_output = self.sampler(logits, input_batch)
-        elif input_batch._ytree_batch is not None and shard_metadata is None:
+        elif (
+            input_batch._ytree_batch is not None
+            and shard_metadata is None
+            and grammar_output is None
+        ):
             sampler_output = self._verify_tree_full_logits(logits, input_batch)
         else:
             # Rejection sampling for spec decoding.
@@ -4522,7 +4541,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         logits: torch.Tensor,
         input_batch: InputBatch,
     ) -> SamplerOutput:
-        """Full-logits Y-Tree verification path (logprobs, penalties, or TP=1),
+        """Full-logits Y-Tree verification path (logprobs, logit_bias, or TP=1),
         reusing verify_and_resample_tree_row_sharded with single-rank ownership
         and compacting accepted rows for exact logprob reporting."""
         from vllm.config.model import PROCESSED_LOGPROBS_MODES
@@ -5028,13 +5047,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 return None
             block_tables, slot_mappings = self.prepare_attn(input_batch)
-            if self.ytree_manager is not None and input_batch.tree_mask is not None:
-                input_batch._ytree_batch = self.ytree_manager.prepare_batch(
-                    input_batch,
-                    self.req_states.num_computed_tokens.gpu,
-                    self.req_states.prefill_len.gpu,
-                    dead_row_cut=self._dead_row_cut,
-                )
+            if self.ytree_manager is not None:
+                if input_batch.tree_mask is not None:
+                    input_batch._ytree_batch = self.ytree_manager.prepare_batch(
+                        input_batch,
+                        self.req_states.num_computed_tokens.gpu,
+                        self.req_states.prefill_len.gpu,
+                        dead_row_cut=self._dead_row_cut,
+                    )
+                else:
+                    self.ytree_manager.clear_batch_trees(
+                        input_batch.idx_mapping,
+                        input_batch.idx_mapping_np,
+                    )
             # Mamba "align" pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
@@ -5771,6 +5796,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 else:
                     draft_tokens = draft_tokens[:, :0]
+                    if self.ytree_manager is not None:
+                        self.ytree_manager.clear_batch_trees(
+                            input_batch.idx_mapping,
+                            input_batch.idx_mapping_np,
+                        )
             confidences = self.speculator.draft_token_confidence_probs
             planned_confidences = None
             if self.copy_drafter is not None and num_spec_tokens_to_schedule > 0:
@@ -5817,6 +5847,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             draft_tokens_for_next_step = self.req_states.draft_tokens[
                 : input_batch.num_reqs, :0
             ]
+            if self.ytree_manager is not None and input_batch.num_reqs > 0:
+                self.ytree_manager.clear_batch_trees(
+                    input_batch.idx_mapping,
+                    input_batch.idx_mapping_np,
+                )
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does

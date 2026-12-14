@@ -10,6 +10,7 @@ import math
 import os
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -39,6 +40,28 @@ def spark_ytree_min_alt_utility_t0() -> float:
 
 def spark_ytree_min_alt_utility_t1() -> float:
     return float(os.environ.get("SPARK_ERNIE_TREE_MIN_ALT_UTILITY_T1", "0.117"))
+
+
+def sampling_params_disallow_ytree(sampling_params: object) -> bool:
+    """Return True when a request's sampling parameters require a strictly
+    linear speculative draft chain (CPU structured-output grammar FSMs or
+    cross-row penalties / multi-token bad_words / thinking_budget scans)."""
+    if sampling_params is None:
+        return False
+    so = getattr(sampling_params, "structured_outputs", None)
+    if so is not None and not so.all_constraints_none():
+        return True
+    if (
+        getattr(sampling_params, "presence_penalty", 0.0) != 0.0
+        or getattr(sampling_params, "frequency_penalty", 0.0) != 0.0
+        or getattr(sampling_params, "repetition_penalty", 1.0) != 1.0
+    ):
+        return True
+    if getattr(sampling_params, "bad_words_token_ids", None):
+        return True
+    if getattr(sampling_params, "thinking_token_budget", None) is not None:
+        return True
+    return False
 
 
 @dataclass
@@ -71,6 +94,7 @@ def _propose_ytree_1split_kernel(
     idx_mapping_ptr,         # int32/int64 [num_reqs]
     total_len_ptr,           # int32 [max_reqs]: committed prefix length for next target step
     temperature_ptr,         # float32 [max_reqs]
+    req_disallow_tree_ptr,   # int32 [max_reqs]: 1 when linear draft chain is required
     req_has_tree_ptr,        # int32 [max_reqs]
     req_split_depth_ptr,     # int32 [max_reqs]
     req_trunk_len_ptr,       # int32 [max_reqs]
@@ -84,6 +108,10 @@ def _propose_ytree_1split_kernel(
     req = tl.program_id(0)
     state = tl.load(idx_mapping_ptr + req)
     if state < 0:
+        return
+
+    if tl.load(req_disallow_tree_ptr + state) != 0:
+        tl.store(req_has_tree_ptr + state, 0)
         return
 
     next_prefix_len = tl.load(total_len_ptr + state)
@@ -184,6 +212,7 @@ def _prepare_ytree_batch_kernel(
     idx_mapping_ptr,        # int64/int32 [num_reqs]
     num_computed_ptr,       # int32 [max_reqs]
     prefill_len_ptr,        # int32 [max_reqs]
+    req_disallow_tree_ptr,  # int32 [max_reqs]
     req_has_tree_ptr,       # int32 [max_reqs] (consumed -> 0)
     req_split_depth_ptr,    # int32 [max_reqs]
     req_trunk_len_ptr,      # int32 [max_reqs]
@@ -195,6 +224,7 @@ def _prepare_ytree_batch_kernel(
     prefix_lens_ptr,        # int32 [num_reqs] (out)
     is_padding_ptr,         # uint8 [num_tokens_padded] (in/out when HAS_DEAD_CUT)
     dead_cut_ptr,           # int32 [num_reqs] (in/out when HAS_DEAD_CUT)
+    force_linear,           # int32: 1 when batch forces linear causal decode
     num_reqs,
     num_tokens_padded,
     HAS_DEAD_CUT: tl.constexpr,
@@ -223,6 +253,7 @@ def _prepare_ytree_batch_kernel(
         prefill = tl.load(prefill_len_ptr + state)
         tl.store(prefix_lens_ptr + req, computed)
 
+        disallowed = (force_linear != 0) | (tl.load(req_disallow_tree_ptr + state) != 0)
         has_tree = tl.load(req_has_tree_ptr + state)
         split_d = tl.load(req_split_depth_ptr + state)
         l_trunk = tl.load(req_trunk_len_ptr + state)
@@ -235,7 +266,8 @@ def _prepare_ytree_batch_kernel(
         is_pure_decode = (computed >= prefill) & (q_len == l_len) & (q_len <= MAX_Q)
         c128_ok = ((computed & 127) + q_len) < 128
         use_tree = (
-            (has_tree != 0)
+            (~disallowed)
+            & (has_tree != 0)
             & is_pure_decode
             & c128_ok
             & (l_trunk >= 1)
@@ -256,7 +288,7 @@ def _prepare_ytree_batch_kernel(
             eff_trunk,
         )
         live_linear = tl.where(
-            HAS_DEAD_CUT & is_pure_decode,
+            HAS_DEAD_CUT & is_pure_decode & (num_drafts > 0),
             tl.minimum(num_drafts, tl.maximum(raw_cut, 0)),
             q_len - 1,
         )
@@ -276,22 +308,14 @@ def _prepare_ytree_batch_kernel(
         )
 
         if HAS_DEAD_CUT:
-            if is_pure_decode:
-                is_live_u = tl.where(
-                    use_tree,
-                    (u_offs <= live_trunk) | is_alt_node,
-                    u_offs <= live_linear,
-                )
+            if use_tree:
+                is_live_u = (u_offs <= live_trunk) | is_alt_node
                 tl.store(
                     is_padding_ptr + q_start + u_offs,
                     tl.where(is_live_u, 0, 1).to(tl.uint8),
                     mask=in_q,
                 )
-                eff_cut = tl.where(
-                    use_tree,
-                    tl.maximum(live_trunk, split_d + eff_alt),
-                    live_linear,
-                )
+                eff_cut = tl.maximum(live_trunk, split_d + eff_alt)
                 tl.store(dead_cut_ptr + req, eff_cut)
 
         tl.store(
@@ -644,6 +668,15 @@ class YTreeManager:
         self.num_draft_steps = num_draft_steps
         self.device = device
 
+        self.req_disallow_tree = torch.zeros(
+            max_num_reqs, dtype=torch.int32, device=device
+        )
+        self.req_disallow_tree_np = np.zeros(max_num_reqs, dtype=np.bool_)
+        self._base_disallow_tree_np = np.zeros(max_num_reqs, dtype=np.bool_)
+        self._forced_disallow_slots: set[int] = set()
+        self._pending_disallow_writes: dict[int, int] = {}
+        self._pending_tree_slots: set[int] = set()
+
         self.req_has_tree = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
         self.req_split_depth = torch.zeros(
             max_num_reqs, dtype=torch.int32, device=device
@@ -676,17 +709,99 @@ class YTreeManager:
         )
         self._pending_clears: list[int] = []
 
-    def add_request(self, req_idx: int) -> None:
+    def add_request(self, req_idx: int, disallow_tree: bool = False) -> None:
+        flag = bool(disallow_tree)
+        self._base_disallow_tree_np[req_idx] = flag
+        self._forced_disallow_slots.discard(req_idx)
+        self.req_disallow_tree_np[req_idx] = flag
         self._pending_clears.append(req_idx)
+        self._pending_disallow_writes[req_idx] = 1 if flag else 0
+        self._pending_tree_slots.discard(req_idx)
+
+    def set_forced_disallow_requests(self, req_indices: set[int]) -> bool:
+        """Dynamically disable Y-Tree for slots entering forced thinking end
+        (and restore base eligibility when unforced), identically on all ranks."""
+        if not req_indices and not self._forced_disallow_slots:
+            return False
+        newly_forced = req_indices - self._forced_disallow_slots
+        unforced = self._forced_disallow_slots - req_indices
+        if not newly_forced and not unforced:
+            return False
+        self._forced_disallow_slots = set(req_indices)
+        for req_idx in newly_forced:
+            self.req_disallow_tree_np[req_idx] = True
+            self._pending_clears.append(req_idx)
+            self._pending_disallow_writes[req_idx] = 1
+            self._pending_tree_slots.discard(req_idx)
+        for req_idx in unforced:
+            base_flag = bool(self._base_disallow_tree_np[req_idx])
+            self.req_disallow_tree_np[req_idx] = base_flag
+            self._pending_disallow_writes[req_idx] = 1 if base_flag else 0
+        return True
 
     def apply_staged_writes(self) -> None:
-        if not self._pending_clears:
-            return
-        idx = torch.tensor(
-            self._pending_clears, dtype=torch.int64, device=self.device
-        )
-        self.req_has_tree.index_fill_(0, idx, 0)
-        self._pending_clears.clear()
+        if self._pending_clears:
+            idx = torch.tensor(
+                self._pending_clears, dtype=torch.int64, device=self.device
+            )
+            self.req_has_tree.index_fill_(0, idx, 0)
+            self._pending_clears.clear()
+        if self._pending_disallow_writes:
+            items = list(self._pending_disallow_writes.items())
+            self._pending_disallow_writes.clear()
+            d_idx = torch.tensor(
+                [k for k, _ in items], dtype=torch.int64, device=self.device
+            )
+            d_val = torch.tensor(
+                [v for _, v in items], dtype=torch.int32, device=self.device
+            )
+            self.req_disallow_tree.index_copy_(0, d_idx, d_val)
+
+    def any_disallowed(self, idx_mapping_np: np.ndarray) -> bool:
+        if idx_mapping_np.size == 0:
+            return False
+        valid = idx_mapping_np[idx_mapping_np >= 0]
+        if valid.size == 0:
+            return False
+        return bool(np.any(self.req_disallow_tree_np[valid]))
+
+    def all_disallowed(self, idx_mapping_np: np.ndarray) -> bool:
+        if idx_mapping_np.size == 0:
+            return True
+        valid = idx_mapping_np[idx_mapping_np >= 0]
+        if valid.size == 0:
+            return True
+        return bool(np.all(self.req_disallow_tree_np[valid]))
+
+    def clear_batch_trees(
+        self,
+        idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray | None = None,
+    ) -> None:
+        """Consume any pending req_has_tree flags on steps that bypass Y-Tree
+        verification (e.g. C >= 2, prefill join, or structured output) so a
+        prior step's tree flag can never leak onto later linear drafts."""
+        if idx_mapping_np is not None:
+            if not self._pending_tree_slots:
+                return
+            overlap = [
+                int(s)
+                for s in idx_mapping_np
+                if int(s) >= 0 and int(s) in self._pending_tree_slots
+            ]
+            if not overlap:
+                return
+            if all(int(s) >= 0 for s in idx_mapping_np):
+                self.req_has_tree.index_fill_(0, idx_mapping, 0)
+            else:
+                clear_idx = torch.tensor(
+                    overlap, dtype=torch.int64, device=self.device
+                )
+                self.req_has_tree.index_fill_(0, clear_idx, 0)
+            self._pending_tree_slots.difference_update(overlap)
+        elif idx_mapping.numel() > 0:
+            self.req_has_tree.index_fill_(0, idx_mapping, 0)
+            self._pending_tree_slots.clear()
 
     def mask_obs_idx_mapping(
         self,
@@ -763,13 +878,19 @@ class YTreeManager:
         total_len_gpu: torch.Tensor,
         temperature_gpu: torch.Tensor,
         alt_cont_tokens: torch.Tensor | None = None,
+        idx_mapping_np: np.ndarray | None = None,
+        has_structured_output_reqs: bool = False,
     ) -> None:
         num_reqs = int(idx_mapping.shape[0])
+        if num_reqs == 0:
+            return
         if (
-            num_reqs == 0
+            has_structured_output_reqs
             or num_reqs > spark_ytree_max_reqs()
             or self.num_draft_steps < 3
+            or (idx_mapping_np is not None and self.any_disallowed(idx_mapping_np))
         ):
+            self.clear_batch_trees(idx_mapping, idx_mapping_np)
             return
         tau_s = min(max(spark_ytree_tau_split(), 1e-4), 1.0 - 1e-4)
         logit_tau = math.log(tau_s / (1.0 - tau_s))
@@ -790,6 +911,7 @@ class YTreeManager:
             idx_mapping,
             total_len_gpu,
             temperature_gpu,
+            self.req_disallow_tree,
             self.req_has_tree,
             self.req_split_depth,
             self.req_trunk_len,
@@ -800,6 +922,13 @@ class YTreeManager:
             float(spark_ytree_min_alt_utility_t1()),
             NUM_DRAFT_STEPS=self.num_draft_steps,
         )
+        if idx_mapping_np is not None:
+            for s in idx_mapping_np:
+                si = int(s)
+                if si >= 0 and not self.req_disallow_tree_np[si]:
+                    self._pending_tree_slots.add(si)
+        else:
+            self._pending_tree_slots.update(range(self.max_num_reqs))
 
     def mask_copy_overrides(
         self,
@@ -832,6 +961,16 @@ class YTreeManager:
         if num_reqs == 0 or num_tokens_padded > YTREE_MAX_TOKENS:
             return None
 
+        idx_np = getattr(input_batch, "idx_mapping_np", None)
+        force_linear = (
+            1
+            if (
+                bool(getattr(input_batch, "has_structured_output_reqs", False))
+                or (idx_np is not None and self.any_disallowed(idx_np))
+            )
+            else 0
+        )
+
         is_pad = getattr(input_batch, "is_padding", None)
         has_dead_cut = dead_row_cut is not None and is_pad is not None
         is_pad_u8 = is_pad.view(torch.uint8) if has_dead_cut else tree_mask
@@ -846,6 +985,7 @@ class YTreeManager:
             input_batch.idx_mapping,
             num_computed_gpu,
             prefill_len_gpu,
+            self.req_disallow_tree,
             self.req_has_tree,
             self.req_split_depth,
             self.req_trunk_len,
@@ -857,12 +997,17 @@ class YTreeManager:
             self.prefix_lens,
             is_pad_u8,
             dead_cut_arg,
+            force_linear,
             num_reqs,
             num_tokens_padded,
             HAS_DEAD_CUT=has_dead_cut,
             MAX_Q=YTREE_MAX_TOKENS,
         )
-        if input_batch.has_prefill or input_batch.num_draft_tokens <= 0:
+        if idx_np is not None and self._pending_tree_slots:
+            self._pending_tree_slots.difference_update(
+                int(s) for s in idx_np if int(s) >= 0
+            )
+        if force_linear or input_batch.has_prefill or input_batch.num_draft_tokens <= 0:
             return None
         return YTreeBatch(
             tree_mask=tree_mask,
@@ -1034,7 +1179,11 @@ class YTreeManager:
         is_pad = torch.zeros(YTREE_MAX_TOKENS, dtype=torch.uint8, device=dev)
         num_comp = torch.ones(self.max_num_reqs, dtype=torch.int32, device=dev)
         pref_len = torch.ones(self.max_num_reqs, dtype=torch.int32, device=dev)
+        disallow_scratch = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=dev)
         has_tree = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=dev)
+        split_scratch = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=dev)
+        trunk_scratch = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=dev)
+        alt_scratch = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=dev)
         for n_reqs in range(1, spark_ytree_max_reqs() + 1):
             q_loc = torch.arange(
                 0, (n_reqs + 1) * per_req, per_req, dtype=torch.int32, device=dev
@@ -1050,10 +1199,11 @@ class YTreeManager:
                 idx_map,
                 num_comp,
                 pref_len,
+                disallow_scratch,
                 has_tree,
-                self.req_split_depth,
-                self.req_trunk_len,
-                self.req_alt_len,
+                split_scratch,
+                trunk_scratch,
+                alt_scratch,
                 self.next_primary,
                 self.next_primary_row,
                 self.next_alt,
@@ -1061,11 +1211,49 @@ class YTreeManager:
                 self.prefix_lens,
                 is_pad,
                 dead_cut,
+                0,
                 n_reqs,
                 n_reqs * per_req,
                 HAS_DEAD_CUT=True,
                 MAX_Q=YTREE_MAX_TOKENS,
             )
+            if self.num_draft_steps >= 3:
+                drafts_w = torch.zeros(
+                    (n_reqs, self.num_draft_steps), dtype=torch.int64, device=dev
+                )
+                margins_w = torch.full(
+                    (n_reqs, self.num_draft_steps), 10.0, dtype=torch.float32, device=dev
+                )
+                confs_w = torch.ones(
+                    (n_reqs, self.num_draft_steps), dtype=torch.float32, device=dev
+                )
+                temps_w = torch.ones(self.max_num_reqs, dtype=torch.float32, device=dev)
+                _propose_ytree_1split_kernel[(n_reqs,)](
+                    drafts_w,
+                    drafts_w.stride(0),
+                    drafts_w,
+                    drafts_w.stride(0),
+                    margins_w,
+                    margins_w.stride(0),
+                    confs_w,
+                    confs_w.stride(0),
+                    self._alt_cont_buf,
+                    self._alt_cont_buf.stride(0),
+                    0,
+                    idx_map,
+                    num_comp,
+                    temps_w,
+                    disallow_scratch,
+                    has_tree,
+                    split_scratch,
+                    trunk_scratch,
+                    alt_scratch,
+                    n_reqs,
+                    0.0,
+                    0.5,
+                    0.5,
+                    NUM_DRAFT_STEPS=self.num_draft_steps,
+                )
         lp_logits = torch.zeros((per_req, min(vocab_size, 2048)), dtype=torch.float32, device=dev)
         cu_lp = torch.tensor([0, per_req], dtype=torch.int32, device=dev)
         n_samp = torch.ones(1, dtype=torch.int32, device=dev)
