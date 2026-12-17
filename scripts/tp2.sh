@@ -199,8 +199,16 @@ case "${1:-}" in
       arm_memguard "$WORKER" startup prelaunch
       arm_memguard "$HEAD" startup prelaunch
     fi
-    ssh "$WORKER" "docker run -d --name $NAME $(q "${run_args[@]}" "${env_args[@]}" "$image" "${serve[@]}" "$@" --node-rank 1 --headless)"
-    ssh "$HEAD" "docker run -d --name $NAME $(q "${run_args[@]}" "${env_args[@]}" "$image" "${serve[@]}" "$@" --node-rank 0)"
+    head_host_ip="${HEAD_HOST_IP:-$MASTER}"
+    worker_host_ip="${WORKER_HOST_IP:-${WORKER_SYNC_IP:-}}"
+    if [ -z "$worker_host_ip" ]; then
+      worker_host_ip="$(ssh "$WORKER" "ip -4 route get $(printf '%q' "$MASTER") 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i==\"src\"){print \$(i+1); exit}}'")"
+    fi
+    worker_env_args=("${env_args[@]}")
+    [ -n "$worker_host_ip" ] && worker_env_args+=(-e "VLLM_HOST_IP=$worker_host_ip")
+    head_env_args=("${env_args[@]}" -e "VLLM_HOST_IP=$head_host_ip")
+    ssh "$WORKER" "docker run -d --name $NAME $(q "${run_args[@]}" "${worker_env_args[@]}" "$image" "${serve[@]}" "$@" --node-rank 1 --headless)"
+    ssh "$HEAD" "docker run -d --name $NAME $(q "${run_args[@]}" "${head_env_args[@]}" "$image" "${serve[@]}" "$@" --node-rank 0)"
     if [ "${NO_WAIT:-0}" != "1" ] && [ "$MEMGUARD_ENABLE" = "1" ]; then
       wait_for_health
       arm_memguard "$HEAD" steady running
