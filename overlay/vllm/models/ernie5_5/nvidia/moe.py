@@ -555,6 +555,10 @@ class Ernie5_5RoutedOutputTransform(nn.Module):
                     self.norm.weight,
                     float(self.norm.variance_epsilon),
                 )
+                if mine_rt.shape[0] > 64:
+                    from .l2_discard import discard_dead_l2
+
+                    discard_dead_l2(mine_rt)
                 out = torch.empty(
                     (l_rows, self.up_proj.weight.shape[0]),
                     dtype=hidden_states.dtype,
@@ -1085,6 +1089,10 @@ class Ernie5_5MoE(nn.Module):
                 q_gu_p, s_gu_p = situ_mul_fp8_quant_deepgemm(
                     gu_peer, act_fn.beta, act_fn.linear_beta
                 )
+                if q_peer.shape[0] > 64:
+                    from .l2_discard import discard_dead_l2 as _discard_l2
+
+                    _discard_l2(both_p if hmerge else gu_peer)
                 if scores_h is not None:
                     sp.finish_gather_f16_into(scores_h)
                 else:
@@ -1094,6 +1102,10 @@ class Ernie5_5MoE(nn.Module):
                     q_gu_m, s_gu_m = situ_mul_fp8_quant_deepgemm(
                         gu_mine, act_fn.beta, act_fn.linear_beta
                     )
+                    if q_mine.shape[0] > 64:
+                        from .l2_discard import discard_dead_l2 as _discard_l2_m
+
+                        _discard_l2_m(both_m if hmerge else gu_mine)
                     sh_m = torch.empty(
                         (q_mine.shape[0], H),
                         dtype=hidden_states.dtype,

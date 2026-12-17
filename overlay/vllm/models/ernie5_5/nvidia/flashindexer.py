@@ -478,7 +478,20 @@ def _chunk_hidden(
 
 
 _inputs: _FlashIndexerInputs | None = None
+_sp_row_slice: slice | None = None
 _orig_mqa_logits = None
+
+
+@contextlib.contextmanager
+def flashindexer_sp_slice(row_slice: slice | None) -> Iterator[None]:
+    """Publish an explicit global row slice when SP striding packs `weights`."""
+    global _sp_row_slice
+    prev = _sp_row_slice
+    _sp_row_slice = row_slice
+    try:
+        yield
+    finally:
+        _sp_row_slice = prev
 _warmed_flashindexer_keys: set[tuple[int, int, int, bool, int]] = set()
 
 
@@ -571,22 +584,31 @@ def _flashindexer_fp8_fp4_mqa_logits(
         q_values.shape[1],
         FLASHINDEXER_MIN_KV_LEN,
     )
+    sp_sl = _sp_row_slice
     if inputs.precomputed_gates is not None:
-        start, end = _chunk_range(inputs, weights)
+        if sp_sl is not None:
+            gates_sub = inputs.precomputed_gates[sp_sl].contiguous()
+        else:
+            start, end = _chunk_range(inputs, weights)
+            gates_sub = inputs.precomputed_gates[start:end]
         q_sel, q_sf_sel, w_sel = flashindexer_select_heads_precomputed(
             q_values,
             weights,
-            inputs.precomputed_gates[start:end],
+            gates_sub,
             inputs.bias,
             q_sf,
         )
     else:
+        if sp_sl is not None:
+            hidden_sub = inputs.hidden[sp_sl].contiguous()
+        else:
+            hidden_sub = _chunk_hidden(inputs, weights)
         q_sel, q_sf_sel, w_sel = flashindexer_select_heads_fused(
             q_values,
             weights,
             inputs.gate_weight,
             inputs.bias,
-            _chunk_hidden(inputs, weights),
+            hidden_sub,
             q_sf,
         )
     return _orig_mqa_logits(

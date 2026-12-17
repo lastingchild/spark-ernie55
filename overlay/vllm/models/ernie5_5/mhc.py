@@ -19,6 +19,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 _MHC_L2_TILE_ROWS = 384
 _MHC_TAIL_SCRATCH: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_MHC_TAIL_RESIDUAL_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
 _INVARIANT_PREFILL_MISC = (
     os.environ.get("SPARK_ERNIE_INVARIANT_PREFILL_MISC", "1") != "0"
 )
@@ -27,6 +28,9 @@ _STRICT_PREFILL_INVARIANCE = (
 )
 _MHC_UNIFIED_ALL_M = (
     os.environ.get("SPARK_ERNIE_MHC_UNIFIED_ALL_M", "0") != "0"
+)
+_MHC_INPLACE_PREFILL = (
+    os.environ.get("SPARK_ERNIE_MHC_INPLACE_PREFILL", "1") != "0"
 )
 
 
@@ -359,6 +363,7 @@ def mhc_fused_post_pre_tilelang(
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
     extra_pair: tuple[torch.Tensor, torch.Tensor] | None = None,
+    allow_inplace: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run one MHC post block followed by the next MHC pre block.
 
@@ -574,7 +579,15 @@ def mhc_fused_post_pre_tilelang(
             )
             fnc = fn if fn.is_contiguous() else fn.contiguous()
             fn_hi, fn_lo = get_fn_bf16x2(fnc)
-            residual_cur = torch.empty_like(residual_flat)
+            use_inplace = (
+                allow_inplace
+                and _MHC_INPLACE_PREFILL
+                and residual_flat.is_contiguous()
+                and not torch.cuda.is_current_stream_capturing()
+            )
+            residual_cur = (
+                residual_flat if use_inplace else torch.empty_like(residual_flat)
+            )
             rc_out_2d = residual_cur.view(num_tokens, 4 * hidden_size)
             for s in range(0, num_tokens, _MHC_L2_TILE_ROWS):
                 e = min(s + _MHC_L2_TILE_ROWS, num_tokens)
@@ -599,6 +612,29 @@ def mhc_fused_post_pre_tilelang(
                         )
                         _MHC_TAIL_SCRATCH[tkey] = pair
                     gm_s, gs_s = pair
+                # In `post_k` (`block_m=16`), every thread with `token < M` loads
+                # all 4 streams of its own `(token, col)` into registers before
+                # writing `R_out[token, col]`. When `n % 16 == 0` (all full 384-row
+                # tiles and 16-aligned tails), `src == token` for every thread so
+                # aliasing `R_out` to `R` is 100% warp-race-free. For unaligned
+                # tails (`n % 16 != 0`), clamped threads (`token >= n`) read
+                # `R[n - 1]`, so route through a cached 384-row tail scratch.
+                use_tail_buf = use_inplace and (n % 16 != 0)
+                if use_tail_buf:
+                    rkey = (dev_idx, hidden_size)
+                    tail_r = _MHC_TAIL_RESIDUAL_SCRATCH.get(rkey)
+                    if tail_r is None:
+                        tail_r = torch.empty(
+                            (_MHC_L2_TILE_ROWS, 4, hidden_size),
+                            dtype=torch.bfloat16,
+                            device=residual_flat.device,
+                        )
+                        _MHC_TAIL_RESIDUAL_SCRATCH[rkey] = tail_r
+                    r_out_2d_tile = tail_r[:n].view(n, 4 * hidden_size)
+                    r_pre_tile = tail_r[:n]
+                else:
+                    r_out_2d_tile = rc_out_2d[s:e]
+                    r_pre_tile = residual_cur[s:e]
                 p_s = post_mix_cur[s:e]
                 l_s = layer_input_cur[s:e]
                 if x1c is not None and x2c is not None:
@@ -611,7 +647,7 @@ def mhc_fused_post_pre_tilelang(
                         cc_in[s:e],
                         fn_hi,
                         fn_lo,
-                        rc_out_2d[s:e],
+                        r_out_2d_tile,
                         gm_s,
                         gs_s,
                     )
@@ -623,7 +659,7 @@ def mhc_fused_post_pre_tilelang(
                         cc_in[s:e],
                         fn_hi,
                         fn_lo,
-                        rc_out_2d[s:e],
+                        r_out_2d_tile,
                         gm_s,
                         gs_s,
                     )
@@ -632,7 +668,7 @@ def mhc_fused_post_pre_tilelang(
                     gs_s,
                     hc_scale,
                     hc_base,
-                    residual_cur[s:e],
+                    r_pre_tile,
                     p_s,
                     comb_mix_cur[s:e],
                     l_s,
@@ -641,6 +677,8 @@ def mhc_fused_post_pre_tilelang(
                     p_s,
                     l_s,
                 )
+                if use_tail_buf:
+                    residual_cur[s:e].copy_(r_pre_tile)
         else:
             x_post_fb = (
                 (
@@ -746,6 +784,7 @@ def _mhc_fused_post_pre_tilelang_op(
         tile_n=tile_n,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
+        allow_inplace=False,
     )
 
 

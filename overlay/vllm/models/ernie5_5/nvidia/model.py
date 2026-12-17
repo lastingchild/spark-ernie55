@@ -1458,9 +1458,14 @@ class Ernie5_5ForCausalLM(
                 packed_gates,
                 packed_comps,
             )
+        from .l2_discard import warmup_l2_discard
         from .sp_prefill import init_sp_async_roce
 
         init_sp_async_roce()
+        try:
+            warmup_l2_discard(next(self.parameters()).device)
+        except StopIteration:
+            pass
         from vllm.models.deepseek_v4_1 import l2_prefetch
 
         if l2_prefetch.warmup():

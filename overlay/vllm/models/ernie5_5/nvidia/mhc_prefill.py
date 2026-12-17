@@ -11,6 +11,7 @@ once, and computes the exact ``residual_cur @ fn^T`` projection via 2-part BF16
 ``_MHC_PRE_BIG_FUSE_TILELANG_KERNEL``.
 """
 
+import os
 from functools import cache
 
 import tilelang
@@ -18,6 +19,7 @@ import tilelang.language as T
 import torch
 
 from vllm.model_executor.kernels.mhc.tilelang_kernels import tilelang_jit
+from vllm.triton_utils import tl, triton
 
 MULT = 4
 MIXES = 24
@@ -30,23 +32,77 @@ _PASS_CONFIGS = {
     tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
     tilelang.PassConfigKey.TL_DISABLE_VECTORIZE_256: True,
 }
+_MHC_FN_SCRATCH_MODE = os.environ.get("SPARK_ERNIE_MHC_FN_SCRATCH", "0") != "0"
 _FN_BF16X2_CACHE: dict[
-    tuple[int, tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    tuple[int, tuple[int, ...], int],
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, int],
+] = {}
+_FN_BF16X2_SCRATCH: dict[
+    tuple[int, tuple[int, ...]], tuple[torch.Tensor, torch.Tensor]
 ] = {}
 
 
+@triton.jit
+def _split_fp32_to_bf16x2_kernel(
+    fn_ptr,
+    hi_ptr,
+    lo_ptr,
+    n_elems,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n_elems
+    val = tl.load(fn_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    hi = val.to(tl.bfloat16)
+    lo = (val - hi.to(tl.float32)).to(tl.bfloat16)
+    tl.store(hi_ptr + offs, hi, mask=m)
+    tl.store(lo_ptr + offs, lo, mask=m)
+
+
+def split_fn_bf16x2_scratch(fn: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split FP32 ``fn`` into a single reusable per-device ``(fn_hi, fn_lo)`` pair.
+
+    Reclaims ~258 MiB/rank of permanent `_FN_BF16X2_CACHE` buffers when
+    `SPARK_ERNIE_MHC_FN_SCRATCH=1` while keeping the 1.5 MiB scratch hot in L2.
+    """
+    fnc = fn if fn.is_contiguous() else fn.contiguous()
+    dev_idx = fnc.device.index if fnc.device.index is not None else -1
+    skey = (dev_idx, tuple(fnc.shape))
+    pair = _FN_BF16X2_SCRATCH.get(skey)
+    if pair is None:
+        pair = (
+            torch.empty(fnc.shape, dtype=torch.bfloat16, device=fnc.device),
+            torch.empty(fnc.shape, dtype=torch.bfloat16, device=fnc.device),
+        )
+        _FN_BF16X2_SCRATCH[skey] = pair
+    fn_hi, fn_lo = pair
+    if fnc.is_cuda and not torch.cuda.is_current_stream_capturing():
+        n_elems = fnc.numel()
+        _split_fp32_to_bf16x2_kernel[(triton.cdiv(n_elems, 512),)](
+            fnc, fn_hi, fn_lo, n_elems, BLOCK=512, num_warps=4
+        )
+    else:
+        fn_f32 = fnc.float()
+        fn_hi.copy_(fn_f32.to(torch.bfloat16))
+        fn_lo.copy_((fn_f32 - fn_hi.float()).to(torch.bfloat16))
+    return fn_hi, fn_lo
+
+
 def get_fn_bf16x2(fn: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return cached ``(fn_hi, fn_lo)`` BF16 split of FP32 ``fn``."""
+    """Return cached (or L2-scratch) ``(fn_hi, fn_lo)`` BF16 split of FP32 ``fn``."""
+    if _MHC_FN_SCRATCH_MODE:
+        return split_fn_bf16x2_scratch(fn)
     dev_idx = fn.device.index if fn.device.index is not None else -1
     key = (fn.data_ptr(), tuple(fn.shape), dev_idx)
     ver = int(fn._version)
     entry = _FN_BF16X2_CACHE.get(key)
-    if entry is not None and entry[0] is fn and entry[3] == ver:  # type: ignore[misc]
+    if entry is not None and entry[0] is fn and entry[3] == ver:
         return entry[1], entry[2]
     fn_f32 = fn.float()
     fn_hi = fn_f32.to(torch.bfloat16).contiguous()
     fn_lo = (fn_f32 - fn_hi.float()).to(torch.bfloat16).contiguous()
-    _FN_BF16X2_CACHE[key] = (fn, fn_hi, fn_lo, ver)  # type: ignore[assignment]
+    _FN_BF16X2_CACHE[key] = (fn, fn_hi, fn_lo, ver)
     return fn_hi, fn_lo
 
 

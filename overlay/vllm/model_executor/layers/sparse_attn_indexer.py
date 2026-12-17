@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Custom Sparse Attention Indexer layers."""
 
+import os
+
 import torch
 import torch.distributed as dist
 
@@ -52,6 +54,9 @@ logger = init_logger(__name__)
 
 # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
 MXFP4_BLOCK_SIZE = 32
+# 2-strided cyclic query split balances causal cu_seqlen_ke across TP2 ranks
+# (50.0% / 50.0% vs 25.0% / 75.0% on the initial chunk); set to 0 for half-split.
+_INDEXER_STRIDE_SP = os.environ.get("SPARK_ERNIE_INDEXER_STRIDE_SP", "1") != "0"
 
 
 def _assert_cutedsl_dcp_merge_supported(
@@ -594,12 +599,68 @@ def sparse_attn_indexer(
                     if sp_ctx is not None and sp_ctx.world_size == 2:
                         from vllm.distributed import get_tp_group
 
+                        chunk_rows = q_slice.shape[0]
+                        pad_rows = (chunk_rows + 1) // 2
+                        if _INDEXER_STRIDE_SP:
+                            from vllm.models.ernie5_5.nvidia.flashindexer import (
+                                flashindexer_sp_slice,
+                            )
+
+                            logger.info_once(
+                                "SparseAttnIndexer SP 2-strided split active (tp2)"
+                            )
+                            r = sp_ctx.rank
+                            rows0 = pad_rows
+                            rows1 = chunk_rows // 2
+                            sub_rows = rows0 if r == 0 else rows1
+                            q_sub = q_slice_cast[r::2].contiguous()
+                            q_sc_sub = (
+                                q_scale_slice[r::2].contiguous()
+                                if q_scale_slice is not None
+                                else None
+                            )
+                            w_global_sl = slice(
+                                chunk.token_start + r, chunk.token_end, 2
+                            )
+                            w_sub = weights[w_global_sl].contiguous()
+                            ks_sub = cu_seqlen_ks[r::2].contiguous()
+                            ke_sub = cu_seqlen_ke[r::2].contiguous()
+                            with flashindexer_sp_slice(w_global_sl):
+                                logits = fp8_fp4_mqa_logits(
+                                    (q_sub, q_sc_sub),
+                                    (k_quant_cast, k_scale_cast),
+                                    w_sub,
+                                    ks_sub,
+                                    ke_sub,
+                                    clean_logits=False,
+                                )
+                            send_buf = torch.empty(
+                                (pad_rows, topk_tokens),
+                                dtype=topk_indices.dtype,
+                                device=topk_indices.device,
+                            )
+                            ops.top_k_per_row_prefill(
+                                logits,
+                                ks_sub,
+                                ke_sub,
+                                send_buf[:sub_rows],
+                                sub_rows,
+                                logits.stride(0),
+                                logits.stride(1),
+                                topk_tokens,
+                            )
+                            gathered = get_tp_group().all_gather(send_buf, dim=0)
+                            topk_indices[0::2].copy_(gathered[:rows0])
+                            topk_indices[1::2].copy_(
+                                gathered[pad_rows : pad_rows + rows1]
+                            )
+                            continue
+
                         logger.info_once(
                             "SparseAttnIndexer SP half-split active (tp2, chunk_rows=%d, kv_len=%d)",
-                            q_slice.shape[0],
+                            chunk_rows,
                             k_quant_cast.shape[0],
                         )
-                        chunk_rows = q_slice.shape[0]
                         half0 = chunk_rows // 2
                         if sp_ctx.rank == 0:
                             sub_s, sub_e = 0, half0
@@ -636,7 +697,6 @@ def sparse_attn_indexer(
                             logits.stride(1),
                             topk_tokens,
                         )
-                        pad_rows = (chunk_rows + 1) // 2
                         if sub_rows == pad_rows:
                             send_buf = sub_topk.contiguous()
                         else:

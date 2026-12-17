@@ -11,8 +11,9 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
   - Patched TileLang 0.1.15 (SM120/SM121 MXFP8/MXFP4) + DeepSeek TileKernels 2.0.0
   - `dgx-spark-networking` (sparknet) 0.5.0 one-shot RoCE collectives (with dual-stage proxy CPU isolation + 12 KiB single-lane inline 8B tail-tag)
   - Patched FlashInfer SM120 sparse MLA (`num_splits_eff` grid launch + online-softmax FMA parity) rebuilt for `sm_121a`
-  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `557722c2a`)
+  - ERNIE 5.5 Flash Preview vLLM Python overlay (`overlay/vllm/`, rev `8f3312602`)
 - **ERNIE 5.5 GB10 optimizations**:
+  - Lossless `v0.4.7` prefill L2 & SP optimization suite (`8f3312602`): TP2 SP 2-strided cyclic DSA indexer split (`SPARK_ERNIE_INDEXER_STRIDE_SP=1`, `rank::2` 50%/50% causal balance), SM121 `discard.global.L2` dead MoE prefill buffer eviction (`SPARK_ERNIE_PF_DISCARD_L2=1`, `_MAX_GRID_CTAS=96`, `REG=14`, `0 B` spills), and in-place `mhc_fused_post_pre_tilelang` residual update for `num_tokens > 512` (`SPARK_ERNIE_MHC_INPLACE_PREFILL=1`), jointly improving cold prefill across all depths `4K..128K` (`+0.70%..+1.89%`: `4K` `3,730.9`, `8K` `4,032.7`, `16K` `4,079.1`, `64K` `3,951.6`, `128K` `3,670.2 tok/s`, `-241 ms` @ 128K; `quality_gate 10/10 exact`, `KL=0.00000`, 16K teacher-forced NLL `non_finite=0`)
   - Lossless `v0.4.6` 1-Split Dynamic Y-Tree speculative verification & UMA steady-state hardening (`557722c2a`): zero-CPU-sync `C=1` dynamic 1-split Y-Tree (`SPARK_ERNIE_TREE_VERIFY=1`, `SPARK_ERNIE_TREE_MAX_REQS=1`, `SPARK_ERNIE_TREE_ALT_CONT=0`, with automatic linear-chain bypass on structured-output grammar requests and cross-row controls plus stale tree-flag clearing across `C >= 2` / prefill transitions) with `uint16` ancestor `tree_mask` across 37 HCA SWA (`sparse_swa_fwd_kernel`) and 6 DSA Indexer/MLA (`_indexer_decode_metadata_tree_kernel` + `_merge_swa_topk_kernel`) layers, 16B shard-pair `T=0` greedy tree verifier (`_greedy_ytree_verify_kernel`), 3-stage disjoint residual `T>0` TileLang tree verifier (`local_stats_tree_row_shard_kernel` `REG=89` + `verify_tree_shard_kernel` `REG=34` + `resample_tree_row_shard_kernel` `REG=40` + `insert_tree_row_shard_resampled_kernel` `REG=14`, `0 B` spills, `KL=0`), Y-Tree-aware `dead_rows` MoE tail pruning (`is_padding` keeps trunk prefix + alt branch live while skipping dead trunk tail rows across all 43 MoE layers), `(ptr, gid)` 86-segment `ErnieTreeKVCompactor` (`0.000000 max_dlp` across `C=1..4` and 256-block prefix-cache reuse; `T=1.0, top_p=0.95` `C=1` decode `+7.8%` `code` `84.2 -> 90.8 tok/s`, `+6.3%` `prose_ko` `45.6 -> 48.5 tok/s`, `+3.6%` `prose_en` `46.4 -> 48.1 tok/s` with `+10.0..13.9%` acceptance length), plus periodic idle host-heap trimming (`trim_host_heap()` across `APIServer` / `EngineCore` / `WorkerProc`), `128 KiB` `MALLOC_MMAP_THRESHOLD_`, and `GPU_MEM_UTIL=0.89` (`7.4+ GiB` `head` idle UMA headroom)
   - Lossless `v0.4.5` decode & UMA suite (`2d5a07220`): fused 3-layer DSpark context KV front (`ernie_ctx_kv_3layer` over strided grouped KV pools, `REG=47..48`, `0 B` spills, `0.214 -> 0.056 ms`), fused DSpark `join_columns_and_cast_mxfp8` + `expand_anchor_and_mask_bf16` + `pack_pair_flat_bf16` + `add_pair_bf16`, `(2048, 12288)` `block_K=256, ns=4/3` `main_proj` (`-9.2 us`), `mhc_fused_bm_decode` (`block_m=2`, `REG=79`, `0 B` spills, `40.5` vs `64.0 us` cold at `M=40`), fixed `128`-row (`ROW_TILES[-1]`) padded `prompt_logprobs` chunking (`~96 MiB` bounded UMA footprint vs `3.5+ GiB` multi-segment stranding), and `0871`/`0874`/`#1342`/`#1356` wire/spec fixes, achieving **`98.2 / 100.0` SparkIndex** on [SparkModelBench](https://github.com/Enntity/sparkmodelbench) (`TP=2 · 256 GB Class`, `ENABLE_FLASHINDEXER=0` lossless mode)
   - TileLang MXFP4 W4A8 MoE (`prefill_block_M=96`, `num_stages=3`, `swizzle_panel=6`, prefill-only SFU `tanh.approx.f32` SiTU gated to `BLOCK_M >= 64` while keeping decode IEEE exact, cold-DRAM decode tiles, router `block_M=128/th=256`) + HCA 37-layer 12-bit `packed_bf16` + row-banded L2 prefetch (`WO=17-32=10,33-64=0`, `FFN/NEXT=33-64=0`)
@@ -45,18 +46,18 @@ Measured on standalone `spark-ernie55:2d5a07220` (`DEV_TREE=0 DEV_UNFREEZE=0 ENA
 
 ---
 
-The **sparkDash** full-suite numbers below were measured with `tools/bench_sparkdash_protocol.py` (clean reboot, clocks unlocked: GPU `3,003 MHz`, CPU big cores `3.9 GHz`, `performance` governor, thermally gated `GPU <= 60°C, CPU <= 70°C`, default `1M` context) using `scripts/tp2.sh` defaults (`--load-format direct --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 1048576 --max-num-batched-tokens 8448 --max-num-seqs 8 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true,"rejection_sample_method":"block"}'`). `DecodeBench` (`maxTokens=2048`, `--min-decode-samples 10` reporting both `avg/med`: `C=1` `n=10`, `C=2` `n=5` / `10` streams, `C=4, 8` `n=3`) was refreshed on **`758b74bac` (`v0.4.6`, `2026-12-14`, `GPU_MEM_UTIL=0.89`)**; `PrefillBench` (`n=3/3/3/3/2/2`) was measured on `48e146bc1` (`v0.4.4`, `1M` context; prefill kernels unchanged through `v0.4.6`).
+The **sparkDash** full-suite numbers below were measured with `tools/bench_sparkdash_protocol.py` (clean reboot, clocks unlocked: GPU `3,003 MHz`, CPU big cores `3.9 GHz`, `performance` governor, thermally gated `GPU <= 60°C, CPU <= 70°C`, default `1M` context) using `scripts/tp2.sh` defaults (`--load-format direct --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len 1048576 --max-num-batched-tokens 8448 --max-num-seqs 8 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enable_adaptive_verification":true,"rejection_sample_method":"block"}'`). `PrefillBench` (`n=3/3/3/3/2/2`) was refreshed on **`8f3312602` (`v0.4.7`, `2026-12-17`, `GPU_MEM_UTIL=0.89`)**; `DecodeBench` (`maxTokens=2048`, `--min-decode-samples 10` reporting both `avg/med`: `C=1` `n=10`, `C=2` `n=5` / `10` streams, `C=4, 8` `n=3`) was measured on **`758b74bac` (`v0.4.6`, `2026-12-14`, `GPU_MEM_UTIL=0.89`; decode kernels unchanged in `v0.4.7`)**.
 
-### Prefill Throughput (`sparkDash PrefillBench`, uncalibrated `prompt_tokens / TTFT`, `48e146bc1`, `1M` context)
+### Prefill Throughput (`sparkDash PrefillBench`, uncalibrated `prompt_tokens / TTFT`, `8f3312602` / `v0.4.7`, `1M` context)
 
-| Context | Prompt Tokens | Median TTFT | Prefill Throughput (Raw / Calibrated) | `524K` Reference | Repeats |
+| Context | Prompt Tokens | Median TTFT | Prefill Throughput (Raw / Calibrated) | `v0.4.6` Base (`758b74bac`) | Repeats |
 | --- | ---: | ---: | ---: | ---: | :---: |
-| **4K** | `3,956` | `1.085 s` | **`3,644.5`** / `4,124.0 tok/s` | `3,708.2` / `4,449.9 tok/s` | 3 |
-| **8K** | `7,889` | `2.007 s` | **`3,930.1`** / `4,193.8 tok/s` | `3,976.1` / `4,367.5 tok/s` | 3 |
-| **16K** | `15,732` | `3.937 s` | **`3,995.9`** / `4,128.3 tok/s` | `4,041.0` / `4,234.4 tok/s` | 3 |
-| **32K** | `31,441` | `7.845 s` | **`4,007.9`** / `4,073.5 tok/s` | `4,030.6` / `4,124.6 tok/s` | 3 |
-| **64K** | `62,836` | `16.148 s` | **`3,891.2`** / `3,921.8 tok/s` | `3,915.7` / `3,959.6 tok/s` | 2 |
-| **128K** | `125,649` | `34.727 s` | **`3,618.2`** / `3,631.4 tok/s` | `3,633.8` / `3,652.6 tok/s` | 2 |
+| **4K** | `3,956` | `1.056 s` | **`3,730.9`** / `4,345.8 tok/s` | `3,661.7 tok/s` (`+1.89%`) | 3 |
+| **8K** | `7,889` | `1.961 s` | **`4,032.7`** / `4,367.6 tok/s` | `3,977.1 tok/s` (`+1.40%`) | 3 |
+| **16K** | `15,732` | `3.862 s` | **`4,079.1`** / `4,244.2 tok/s` | `4,032.6 tok/s` (`+1.15%`) | 3 |
+| **32K** | `31,441` | `7.753 s` | **`4,027.8`** / `4,106.8 tok/s` (`med 4,055.2`) | `4,019.7 tok/s` (`med +0.52%`) | 3 |
+| **64K** | `62,836` | `15.901 s` | **`3,951.6`** / `3,989.3 tok/s` | `3,921.9 tok/s` (`+0.76%`) | 2 |
+| **128K** | `125,649` | `34.235 s` | **`3,670.2`** / `3,686.4 tok/s` | `3,644.5 tok/s` (`+0.70%`) | 2 |
 
 ### Decode Throughput (`sparkDash DecodeBench`, `maxTokens=2048`, `thinking=false`, `T=1.0`, `top_p=0.95`, `C=1/2 n=10/5 avg · C=4/8 n=3`, DSpark `k=7` + `C=1` Y-Tree, `758b74bac` / `v0.4.6`, `1M` context)
 
@@ -144,7 +145,7 @@ huggingface-cli download baidu/ERNIE-5.5-Flash-Preview \
 Directly on a DGX Spark node:
 
 ```bash
-DOCKER_BUILDKIT=1 docker build -t spark-ernie55:557722c2a --build-arg VLLM_REV=557722c2a .
+DOCKER_BUILDKIT=1 docker build -t spark-ernie55:8f3312602 --build-arg VLLM_REV=8f3312602 .
 ```
 
 Or from an orchestrator host (builds on `HEAD` and streams to `WORKER`):
@@ -167,7 +168,7 @@ ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboo
 ### 4. Serve ERNIE 5.5 at TP2
 
 ```bash
-./scripts/tp2.sh up spark-ernie55:557722c2a
+./scripts/tp2.sh up spark-ernie55:8f3312602
 ./scripts/tp2.sh status
 ./scripts/tp2.sh logs head
 ```
@@ -176,7 +177,7 @@ ssh spark-head 'sudo systemctl reboot' && ssh spark-worker 'sudo systemctl reboo
 
 ```bash
 # Create local NVMe directory on both nodes first: mkdir -p /var/tmp/ernie-kv-offload
-KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:557722c2a
+KV_OFFLOAD_DIR=/var/tmp/ernie-kv-offload ./scripts/tp2.sh up spark-ernie55:8f3312602
 ```
 
 Default serving knobs in `scripts/tp2.sh`: `MAX_MODEL_LEN=1048576` (`1M`), `GPU_MEM_UTIL=0.89`, `ENABLE_FLASHINDEXER=1` with `FLASHINDEXER_MIN_KV_LEN=262144` (lossless exact 64-head indexing below `262,144` KV tokens; SM120 8->16 zero-padded FlashIndexer at `>= 262,144` tokens). Set `ENABLE_FLASHINDEXER=0` to disable FlashIndexer entirely, or `MAX_MODEL_LEN=524288` for a `524K` cap.

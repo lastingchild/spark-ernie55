@@ -2616,13 +2616,27 @@ class MoeExpertsV41Plan:
         if wait_w2 is not None:
             wait_w2()
         down_kernel(hq, h_words, *_present(down), order, tile_expert, y)
+        if rows > 64:
+            from vllm.models.ernie5_5.nvidia.l2_discard import discard_dead_l2
+
+            discard_dead_l2(hq)
         if callable(shared):
             shared = shared()
         if out is not None:
-            return dispatch.combine(y, layout, out, shared=shared)
+            res = dispatch.combine(y, layout, out, shared=shared)
+            if rows > 64:
+                discard_dead_l2(y)
+            return res
+
+        consumed_rows = 0
 
         def combine(start, stop, rows_out):
+            nonlocal consumed_rows
             dispatch.combine(y, layout, rows_out, shared=shared, start=start, stop=stop)
+            if rows > 64 and stop > start:
+                consumed_rows += stop - start
+                if consumed_rows >= rows:
+                    discard_dead_l2(y)
 
         return combine
 
