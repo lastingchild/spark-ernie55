@@ -31,3 +31,27 @@ the following upstream open-source projects:
   (https://github.com/NVIDIA/cutlass), BSD-3-Clause.
 
 - flashinfer-ai/flashinfer (https://github.com/flashinfer-ai/flashinfer), Apache-2.0.
+
+--------------------------------------------------------------------------------
+Licensing Scope
+--------------------------------------------------------------------------------
+
+- First-party files and original additions authored by Seoul Information
+  Evaluation Co., Ltd. (including scripts/, tools/, docs/, original additions in
+  patches/flashinfer/, and original standalone modules under
+  overlay/vllm/models/ernie5_5/ marked with
+  `SPDX-License-Identifier: LicenseRef-MITNC-1.0`):
+  Licensed under the MIT + NO CLAUDE License (MITNC-1.0), see LICENSE-MITNC-1.0.
+  This is a source-available license, not an OSI-approved open-source license.
+
+- Third-party and upstream code, overlays, packaging recipes, and patches:
+  Remain exclusively under their respective upstream licenses listed above:
+  * Packaging recipes, CUDA 13.5 SBSA setup, and patch series derived from
+    spark-ds41f (Dockerfile, requirements/, patches/): Apache-2.0
+  * overlay/vllm/ upstream code (local-inference-lab/vllm, vllm-project/vllm,
+    baidu/vLLM-ERNIE): Apache-2.0
+  * patches/sparknet/: Apache-2.0
+  * patches/tilelang/: MIT
+  * patches/tile_kernels/: MIT
+  * patches/nccl/: BSD-3-Clause (upstream NCCL license)
+  * flashinfer context lines in patches/flashinfer/: Apache-2.0

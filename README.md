@@ -227,4 +227,9 @@ Keep a local `vllm-ernie` git checkout for editing Python code:
 
 ## License & Attribution
 
-Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for full upstream attributions (`christopherowen/spark-ds41f`, `christopherowen/dgx-spark-networking`, `local-inference-lab/vllm`, `baidu/ERNIE-5.5-Flash-Preview`, `tile-ai/tilelang`, `deepseek-ai/TileKernels`, `NVIDIA/nccl`, `NVIDIA/cutlass`).
+This repository uses a mixed licensing structure to respect upstream licenses:
+
+- **First-party code, scripts, tools, and documentation** (marked with `SPDX-License-Identifier: LicenseRef-MITNC-1.0`) are licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE-MITNC-1.0) — a source-available license that grants MIT-style permissions to everyone except Anthropic, PBC and its affiliates/models.
+- **Third-party / upstream code, packaging recipes, and patches** (`spark-ds41f`-derived `Dockerfile`/`requirements/`, `overlay/vllm/` upstream base, `patches/nccl/`, `patches/sparknet/`, `patches/tilelang/`, `patches/tile_kernels/`, and upstream diff context) remain under their original licenses ([Apache License 2.0](LICENSE), MIT, BSD-3-Clause).
+
+See [NOTICE](NOTICE) for full upstream attributions (`christopherowen/spark-ds41f`, `christopherowen/dgx-spark-networking`, `local-inference-lab/vllm`, `baidu/ERNIE-5.5-Flash-Preview`, `tile-ai/tilelang`, `deepseek-ai/TileKernels`, `NVIDIA/nccl`, `NVIDIA/cutlass`, `flashinfer-ai/flashinfer`) and licensing scope details.
