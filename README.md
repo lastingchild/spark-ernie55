@@ -201,7 +201,9 @@ python3 tools/quality_gate.py collect --url http://<api-host>:8100 --max-tokens 
 ```text
 spark-ernie55/
 ├── Dockerfile              # Multi-stage standalone build from public vllm/vllm-openai
-├── LICENSE                 # Apache-2.0
+├── LICENSE                 # MIT + NO CLAUDE License (MITNC-1.0)
+├── LICENSE-MITNC-1.0       # MIT + NO CLAUDE License (MITNC-1.0)
+├── LICENSE-APACHE-2.0      # Apache-2.0 (upstream / third-party code)
 ├── NOTICE                  # Upstream attributions
 ├── requirements/           # Hash-locked CUDA 13.5 SBSA debs & CuTe DSL 4.7.1 wheels
 ├── patches/                # Minimal patch series for nccl, tilelang, tile_kernels, sparknet, flashinfer
@@ -230,6 +232,6 @@ Keep a local `vllm-ernie` git checkout for editing Python code:
 This repository uses a mixed licensing structure to respect upstream licenses:
 
 - **First-party code, scripts, tools, and documentation** (marked with `SPDX-License-Identifier: LicenseRef-MITNC-1.0`) are licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE-MITNC-1.0) — a source-available license that grants MIT-style permissions to everyone except Anthropic, PBC and its affiliates/models. Using the Claude Code CLI solely as a local harness with non-Anthropic third-party or self-hosted models (without sending the code to Anthropic APIs/servers) is explicitly permitted.
-- **Third-party / upstream code, packaging recipes, and patches** (`spark-ds41f`-derived `Dockerfile`/`requirements/`, `overlay/vllm/` upstream base, `patches/nccl/`, `patches/sparknet/`, `patches/tilelang/`, `patches/tile_kernels/`, and upstream diff context) remain under their original licenses ([Apache License 2.0](LICENSE), MIT, BSD-3-Clause).
+- **Third-party / upstream code, packaging recipes, and patches** (`spark-ds41f`-derived `Dockerfile`/`requirements/`, `overlay/vllm/` upstream base, `patches/nccl/`, `patches/sparknet/`, `patches/tilelang/`, `patches/tile_kernels/`, and upstream diff context) remain under their original licenses ([Apache License 2.0](LICENSE-APACHE-2.0), MIT, BSD-3-Clause).
 
 See [NOTICE](NOTICE) for full upstream attributions (`christopherowen/spark-ds41f`, `christopherowen/dgx-spark-networking`, `local-inference-lab/vllm`, `baidu/ERNIE-5.5-Flash-Preview`, `tile-ai/tilelang`, `deepseek-ai/TileKernels`, `NVIDIA/nccl`, `NVIDIA/cutlass`, `flashinfer-ai/flashinfer`) and licensing scope details.
