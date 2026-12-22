@@ -38,6 +38,7 @@ else
     Dockerfile \
     requirements \
     patches \
+    csrc \
     overlay \
     | ssh "$NODE" "DOCKER_BUILDKIT=1 docker build -t $IMAGE --build-arg VLLM_REV=$REV -"
 fi

@@ -328,12 +328,15 @@ class VHAPostMix(nn.Module):
                 and not _STRICT_PREFILL_INVARIANCE
             ):
                 from vllm.distributed import get_tp_group
-                from vllm.utils.torch_utils import current_stream
+                from .sp_prefill import tp2_p2p_send_recv
 
-                tp_comm = getattr(
-                    get_tp_group().device_communicator, "pynccl_comm", None
+                dev_comm = get_tp_group().device_communicator
+                tp_comm = getattr(dev_comm, "pynccl_comm", None)
+                roce_comm = getattr(dev_comm, "roce_ar_comm", None)
+                has_p2p = (tp_comm is not None and not tp_comm.disabled) or (
+                    getattr(roce_comm, "direct_mesh", None) is not None
                 )
-                if tp_comm is not None and not tp_comm.disabled:
+                if has_p2p:
                     rec_bytes = head_dim + (head_dim // 128) * 4
                     z_local = torch.empty(
                         (num_tokens, rank, head_dim), dtype=o.dtype, device=o.device
@@ -361,11 +364,7 @@ class VHAPostMix(nn.Module):
                     )
                     recv_buf = torch.empty_like(send_buf)
                     peer = 1 - self.tp_rank
-                    stream = current_stream()
-                    tp_comm.nccl.ncclGroupStart()
-                    tp_comm.send(send_buf, peer, stream)
-                    tp_comm.recv(recv_buf, peer, stream)
-                    tp_comm.nccl.ncclGroupEnd()
+                    assert tp2_p2p_send_recv(send_buf, recv_buf, peer)
                     _vha_add_v_fp8_inplace_kernel[(num_tokens, head_dim // bd)](
                         o,
                         self._v_bf16,
@@ -1241,12 +1240,18 @@ def vha_tp2_inv_rope_fp8_quant(
         return out.transpose(0, 1), scale.permute(2, 0, 1)[:num_tokens], overlap_res
 
     overlap_res = overlap_fn() if overlap_fn is not None else None
-    tp_comm = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
+    from .sp_prefill import tp2_p2p_send_recv
+
+    dev_comm = get_tp_group().device_communicator
+    tp_comm = getattr(dev_comm, "pynccl_comm", None)
+    roce_comm = getattr(dev_comm, "roce_ar_comm", None)
+    has_p2p = (tp_comm is not None and not tp_comm.disabled) or (
+        getattr(roce_comm, "direct_mesh", None) is not None
+    )
     if (
         vha.tp_size == 2
         and head_dim == 512
-        and tp_comm is not None
-        and not tp_comm.disabled
+        and has_p2p
         and num_tokens > 0
     ):
         z_local = torch.empty(
@@ -1273,11 +1278,7 @@ def vha_tp2_inv_rope_fp8_quant(
         )
         recv_buf = torch.empty_like(send_buf)
         peer = 1 - vha.tp_rank
-        stream = current_stream()
-        tp_comm.nccl.ncclGroupStart()
-        tp_comm.send(send_buf, peer, stream)
-        tp_comm.recv(recv_buf, peer, stream)
-        tp_comm.nccl.ncclGroupEnd()
+        assert tp2_p2p_send_recv(send_buf, recv_buf, peer)
         if aligned:
             _vha_tp2_fp8_inv_rope_quant_kernel[(aligned, head_dim // block)](
                 o,

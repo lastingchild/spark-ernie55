@@ -817,7 +817,9 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
             else:
                 hidden_states = self.norm(hidden_states)
             if sp is not None:
-                hidden_states = sp.gather(hidden_states)
+                from .sp_prefill import ensure_owned_tensor
+
+                hidden_states = ensure_owned_tensor(sp.gather(hidden_states))
             elif hidden_states.shape[0] <= 64:
                 from vllm.models.deepseek_v4_1 import l2_prefetch
 

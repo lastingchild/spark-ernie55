@@ -6,7 +6,8 @@
 #   - vLLM native extensions (_C_stable_libtorch, _moe_C_stable_libtorch) rebuilt for SM121
 #   - NCCL 2.30.7 rebuilt for SM121 with IB send-path fence and switchless ring patches
 #   - TileLang 0.1.15 (patched for SM120/SM121 MXFP8/MXFP4) + DeepSeek TileKernels 2.0.0
-#   - dgx-spark-networking (sparknet) 0.5.0 one-shot RoCE collectives
+#   - dgx-spark-networking (sparknet) v0.9.4 one-shot + Zero-SM DirectMesh RoCEv2 collectives
+#   - AOT SM121 zero-spill ERNIE 5.5 CUDA router ops (ernie55_sm121_ops.so)
 #   - Patched FlashInfer SM120 sparse MLA decode (num_splits_eff grid launch)
 #   - ERNIE 5.5 Flash Preview vLLM Python overlay (overlay/vllm/)
 
@@ -26,8 +27,8 @@ ARG TILE_KERNELS_UPSTREAM=https://github.com/deepseek-ai/TileKernels.git
 ARG TILE_KERNELS_REV=66258df6175d2f630ffecb04c5ab66bff8a2ae6a
 ARG TILE_KERNELS_VERSION=2.0.0
 ARG SPARKNET_UPSTREAM=https://github.com/christopherowen/dgx-spark-networking.git
-ARG SPARKNET_REV=1fd6a1fbd8dc4884057046d1ebd93d585c9e4bcf
-ARG SPARKNET_VERSION=0.5.0
+ARG SPARKNET_REV=6838c9b796f3ad38044fdf71eb7baf6b8021b04f
+ARG SPARKNET_VERSION=0.9.4
 
 # -----------------------------------------------------------------------------
 # Stage 1: Upgrade CUDA toolchain to 13.5.37 SBSA (hash-verified debs)
@@ -254,14 +255,14 @@ RUN set -eux; \
     ls /opt/tilelang/tilelang-*.whl /opt/tilelang/tile_kernels-*.whl
 
 # -----------------------------------------------------------------------------
-# Stage 2d: Build patched sparknet (dgx-spark-networking 0.5.0) wheel
+# Stage 2d: Build patched sparknet (dgx-spark-networking v0.9.4, ABI v10 + DirectMesh) wheel
 # -----------------------------------------------------------------------------
 FROM cuda-13-5 AS sparknet-builder
 
 ARG SPARKNET_UPSTREAM
 ARG SPARKNET_REV
 
-COPY patches/sparknet/ /tmp/patches/sparknet/
+COPY patches/sparknet-v0.9.4-multicta.patch /tmp/sparknet-v0.9.4-multicta.patch
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git \
@@ -273,7 +274,8 @@ RUN set -eux; \
     git -C /workspace/sparknet remote add origin "${SPARKNET_UPSTREAM}"; \
     git -C /workspace/sparknet fetch --depth 1 origin "${SPARKNET_REV}"; \
     git -C /workspace/sparknet checkout FETCH_HEAD; \
-    for p in /tmp/patches/sparknet/*.patch; do git -C /workspace/sparknet apply "$p"; done; \
+    git -C /workspace/sparknet apply --check /tmp/sparknet-v0.9.4-multicta.patch; \
+    git -C /workspace/sparknet apply /tmp/sparknet-v0.9.4-multicta.patch; \
     python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/sparknet /workspace/sparknet; \
     ls /opt/sparknet/dgx_spark_networking-*.whl
 
@@ -352,7 +354,9 @@ RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/til
       /tmp/tilelang-wheels/tilelang-*.whl /tmp/tilelang-wheels/tile_kernels-*.whl
 
 RUN --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/sparknet-wheels \
-    python3 -m pip install --no-cache-dir --no-deps \
+    set -eux; \
+    rm -rf /opt/sparknet/roce/*; \
+    python3 -m pip install --no-cache-dir --no-deps --force-reinstall \
       /tmp/sparknet-wheels/dgx_spark_networking-*.whl
 
 # Patch FlashInfer SM120 sparse MLA decode launchers (launch num_splits_eff instead of full num_splits,
@@ -387,6 +391,13 @@ chmod 0755 "$so_path"
 sha256sum "$so_path" | cut -d" " -f1 > /opt/spark-ernie55/flashinfer/sparse_mla_sm120.so.sha256
 rm -rf /tmp/fi-build /tmp/patches/flashinfer
 EOF
+
+# Compile AOT SM121 zero-spill native CUDA ops (`ernie55_sm121_ops.so`)
+COPY csrc/ /opt/spark-ernie55/csrc/
+RUN LIBRARY_PATH=/usr/local/cuda/lib64/stubs \
+    python3 /opt/spark-ernie55/csrc/build_ops.py \
+      /opt/spark-ernie55/csrc/ernie55_sm121_ops.cu \
+      /opt/spark-ernie55/native/ernie55_sm121_ops.so
 
 # Apply ERNIE 5.5 vLLM Python overlay (placed last for fast incremental rebuilds)
 COPY overlay/vllm/ /opt/spark-ernie55/vllm/vllm/
@@ -447,7 +458,22 @@ native_path = getattr(direct_native, "prebuild", direct_native._build)()
 assert "liburing.so" in subprocess.check_output(["ldd", str(native_path)], text=True)
 
 from sparknet.oneshot._proxy import load as load_sparknet
-print("sparknet RoCE proxy ABI:", load_sparknet().roce_abi_version())
+from sparknet.integration.vllm import SparknetOneShotAllReduce
+abi = load_sparknet().roce_abi_version()
+print("sparknet v0.9.4 RoCE proxy ABI:", abi, "adapter:", SparknetOneShotAllReduce.backend_name)
+assert abi == 10, f"expected sparknet ABI 10, got {abi}"
+from sparknet.oneshot._oneshot_split_tilelang import get_split_launcher  # noqa: F401
+
+import torch
+sm121_so = Path("/opt/spark-ernie55/native/ernie55_sm121_ops.so")
+assert sm121_so.is_file(), f"missing {sm121_so}"
+torch.ops.load_library(str(sm121_so))
+for op_name in (
+    "split_sigmoid_sum",
+    "topk10_routing",
+    "fused_split_sigmoid_topk10_routing",
+):
+    assert hasattr(torch.ops.ernie55_sm121, op_name), f"missing op {op_name}"
 
 # Verify b12x is absent and ERNIE 5.5 model package loads cleanly
 import importlib.util

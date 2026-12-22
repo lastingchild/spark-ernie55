@@ -29,6 +29,9 @@ from vllm.models.ernie5_5.config import Ernie5_5Config
 _BATCH_INVARIANT_VERIFY = (
     os.environ.get("SPARK_ERNIE_BATCH_INVARIANT_VERIFY", "1") != "0"
 )
+_PACK_MOE_GATE = (
+    os.environ.get("SPARK_ERNIE_PACK_MOE_GATE", "0") == "1"
+)
 _INVARIANT_PREFILL_DENSE = (
     os.environ.get("SPARK_ERNIE_INVARIANT_PREFILL_DENSE", "1") != "0"
 )
@@ -355,6 +358,18 @@ def split_sigmoid_sum(
     )
     if (
         num_tokens
+        and logits.is_cuda
+        and logits.stride(1) == 1
+        and logits.dtype in (torch.float32, torch.bfloat16)
+        and dtype in (torch.float32, torch.float16)
+    ):
+        from .sm121_ops import ensure_sm121_ops_loaded
+
+        if ensure_sm121_ops_loaded():
+            torch.ops.ernie55_sm121.split_sigmoid_sum(logits, out)
+            return out
+    if (
+        num_tokens
         and logits.stride(1) == 1
         and triton.next_power_of_2(num_experts) == num_experts
     ):
@@ -464,6 +479,52 @@ def _padding_mask(num_tokens: int) -> torch.Tensor | None:
     return None
 
 
+_PRECOMPUTED_ROUTING: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+
+def _try_fused_sm121_route_from_logits(
+    logits: torch.Tensor,
+    num_experts: int,
+    topk: int,
+    renormalize: bool,
+    bias: torch.Tensor,
+    scale: torch.Tensor,
+    is_padding: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Fuse split_sigmoid_sum + topk10_routing into 1 zero-spill SM121 launch."""
+    if (
+        num_experts != 512
+        or topk != 10
+        or not logits.is_cuda
+        or logits.dtype != torch.float32
+        or logits.ndim != 2
+        or logits.shape[1] != 1024
+        or logits.stride(1) != 1
+        or not bias.is_contiguous()
+        or bias.dtype != torch.float32
+        or not scale.is_contiguous()
+        or scale.dtype != torch.float32
+    ):
+        return None
+    from .sm121_ops import ensure_sm121_ops_loaded
+
+    if not ensure_sm121_ops_loaded():
+        return None
+    num_tokens = logits.shape[0]
+    weights = torch.empty((num_tokens, topk), dtype=torch.float32, device=logits.device)
+    ids = torch.empty((num_tokens, topk), dtype=torch.int32, device=logits.device)
+    if num_tokens > 0:
+        pad_arg = (
+            is_padding
+            if (is_padding is not None and is_padding.is_contiguous() and is_padding.element_size() == 1)
+            else (is_padding.contiguous() if is_padding is not None else None)
+        )
+        torch.ops.ernie55_sm121.fused_split_sigmoid_topk10_routing(
+            logits, bias, scale, pad_arg, renormalize, weights, ids
+        )
+    return weights, ids
+
+
 def ernie5_5_routing(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -473,13 +534,11 @@ def ernie5_5_routing(
     bias: torch.Tensor,
     scale: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Bias-corrected top-k over pre-reduced split-feature sigmoid scores.
-
-    ``gating_output`` already holds ``sigmoid(l0) + sigmoid(l1)``. The selected
-    scores are renormalized and multiplied by the learnable per-expert scale,
-    indexed by logical expert id. CUDA graph padding rows get id -1 and
-    weight 0. Runs as one Triton kernel when it can.
-    """
+    """Bias-corrected top-k over split-feature sigmoid scores (SM121 C++ or Triton)."""
+    if _PRECOMPUTED_ROUTING:
+        pre_w, pre_ids = _PRECOMPUTED_ROUTING.pop()
+        if pre_w.shape == (gating_output.shape[0], topk):
+            return pre_w, pre_ids
     num_tokens, num_experts = gating_output.shape
     is_padding = _padding_mask(num_tokens)
     if (
@@ -497,6 +556,27 @@ def ernie5_5_routing(
         (num_tokens, topk), dtype=torch.int32, device=gating_output.device
     )
     if num_tokens:
+        from .sm121_ops import ensure_sm121_ops_loaded
+
+        if (
+            num_experts == 512
+            and topk == 10
+            and gating_output.is_cuda
+            and bias.is_contiguous()
+            and bias.dtype == torch.float32
+            and scale.is_contiguous()
+            and scale.dtype == torch.float32
+            and ensure_sm121_ops_loaded()
+        ):
+            pad_arg = (
+                is_padding
+                if (is_padding is not None and is_padding.is_contiguous() and is_padding.element_size() == 1)
+                else (is_padding.contiguous() if is_padding is not None else None)
+            )
+            torch.ops.ernie55_sm121.topk10_routing(
+                gating_output, bias, scale, pad_arg, renormalize, weights, ids
+            )
+            return weights, ids
         _ernie5_5_routing_kernel[(num_tokens,)](
             gating_output,
             bias,
@@ -752,11 +832,14 @@ class Ernie5_5MoE(nn.Module):
         self._bf16_gate_pref_kernel = None
 
     def pack_gate_bf16(self) -> bool:
-        """Pack BF16 router weights into lossless 12-bit packed_bf16 for decode.
+        """Optionally pack BF16 router weights into 12-bit packed_bf16 (`SPARK_ERNIE_PACK_MOE_GATE=1`).
 
-        Keeps ``self.gate.weight`` intact for cuBLAS prefill (M > 16, 86 TFLOP/s)
-        while cutting decode router DRAM reads by 25% (100% bit-exact).
+        Disabled by default (`SPARK_ERNIE_PACK_MOE_GATE=0`) to reclaim ~285 MiB/node of
+        duplicate `[1024, 4096]` router weights across target + DSpark MoE layers while
+        preserving `0.000000 max_dlp` `M <= 64` batch invariance via `bf16_gemm_decode`.
         """
+        if not _PACK_MOE_GATE:
+            return False
         from vllm.platforms import current_platform
 
         vllm_config = get_current_vllm_config()
@@ -789,13 +872,14 @@ class Ernie5_5MoE(nn.Module):
         bf16_dec_call = None
         bf16_pref_call = None
         if (
-            (_INVARIANT_PREFILL_MISC or _STRICT_PREFILL_INVARIANCE)
-            and self.gate.weight.dtype == torch.bfloat16
+            self.gate.weight.dtype == torch.bfloat16
             and self.gate.out_dtype == torch.float32
             and n % 64 == 0
             and k % 64 == 0
         ):
-            if _STRICT_PREFILL_INVARIANCE:
+            if _STRICT_PREFILL_INVARIANCE or (
+                _BATCH_INVARIANT_VERIFY and self._packed_gate is None
+            ):
                 bf16_dec_call = prepare.call(
                     bf16_gemm_decode,
                     n,
@@ -808,18 +892,19 @@ class Ernie5_5MoE(nn.Module):
                     out_dtype=T.float32,
                 )
                 calls.append(bf16_dec_call)
-            bf16_pref_call = prepare.call(
-                bf16_gemm,
-                n,
-                k,
-                block_M=128,
-                block_N=min(128, n),
-                block_K=64,
-                num_stages=3,
-                threads=256,
-                out_dtype=T.float32,
-            )
-            calls.append(bf16_pref_call)
+            if _INVARIANT_PREFILL_MISC or _STRICT_PREFILL_INVARIANCE:
+                bf16_pref_call = prepare.call(
+                    bf16_gemm,
+                    n,
+                    k,
+                    block_M=128,
+                    block_N=min(128, n),
+                    block_K=64,
+                    num_stages=3,
+                    threads=256,
+                    out_dtype=T.float32,
+                )
+                calls.append(bf16_pref_call)
 
         packed_call = None
         if self._packed_gate is not None:
@@ -851,15 +936,16 @@ class Ernie5_5MoE(nn.Module):
         prepare.declare(lambda: calls, bind=bind)
 
     def _compute_gate_logits(self, x: torch.Tensor) -> torch.Tensor:
-        if (
-            (_INVARIANT_PREFILL_MISC or _STRICT_PREFILL_INVARIANCE)
-            and x.dtype == torch.bfloat16
-            and x.is_cuda
-        ):
+        if x.dtype == torch.bfloat16 and x.is_cuda:
             ker_bf16 = None
-            if x.shape[0] <= 64 and _STRICT_PREFILL_INVARIANCE:
+            if x.shape[0] <= 64 and (
+                _STRICT_PREFILL_INVARIANCE
+                or (_BATCH_INVARIANT_VERIFY and self._packed_gate_kernel is None)
+            ):
                 ker_bf16 = self._bf16_gate_dec_kernel
-            elif x.shape[0] > 64:
+            elif x.shape[0] > 64 and (
+                _INVARIANT_PREFILL_MISC or _STRICT_PREFILL_INVARIANCE
+            ):
                 ker_bf16 = self._bf16_gate_pref_kernel
             if ker_bf16 is not None:
                 x_c = x.contiguous()
@@ -1176,8 +1262,23 @@ class Ernie5_5MoE(nn.Module):
         if sp is not None:
             hidden_states = sp.gather(hidden_states)
 
+        pad_mask_now = _padding_mask(hidden_states.shape[0])
+        fused_pair: list[tuple[torch.Tensor, torch.Tensor]] = []
+
         def route() -> torch.Tensor:
             logits = self._compute_gate_logits(hidden_states)
+            fused = _try_fused_sm121_route_from_logits(
+                logits,
+                self.n_routed_experts,
+                self.top_k,
+                self.norm_topk_prob,
+                self.e_score_correction_bias,
+                self.gate.routed_scaling_factor_param,
+                pad_mask_now,
+            )
+            if fused is not None:
+                fused_pair.append(fused)
+                return logits[:, : self.n_routed_experts]
             return split_sigmoid_sum(logits, self.n_routed_experts)
 
         aux_stream = self.aux_stream
@@ -1214,11 +1315,16 @@ class Ernie5_5MoE(nn.Module):
                     self.events[1],
                     aux_stream,
                 )
-                return self.experts(
-                    hidden_states=routed_hidden_states,
-                    router_logits=scores,
-                    shared_experts_input=x_2d,
-                )
+                if fused_pair:
+                    _PRECOMPUTED_ROUTING.append(fused_pair[0])
+                try:
+                    return self.experts(
+                        hidden_states=routed_hidden_states,
+                        router_logits=scores,
+                        shared_experts_input=x_2d,
+                    )
+                finally:
+                    _PRECOMPUTED_ROUTING.clear()
         scores, routed_hidden_states = maybe_execute_in_parallel(
             route,
             lambda: self.fc1_latent_proj(hidden_states)[0],
@@ -1226,8 +1332,13 @@ class Ernie5_5MoE(nn.Module):
             self.events[1],
             aux_stream,
         )
-        return self.experts(
-            hidden_states=routed_hidden_states,
-            router_logits=scores,
-            shared_experts_input=hidden_states,
-        )
+        if fused_pair:
+            _PRECOMPUTED_ROUTING.append(fused_pair[0])
+        try:
+            return self.experts(
+                hidden_states=routed_hidden_states,
+                router_logits=scores,
+                shared_experts_input=hidden_states,
+            )
+        finally:
+            _PRECOMPUTED_ROUTING.clear()

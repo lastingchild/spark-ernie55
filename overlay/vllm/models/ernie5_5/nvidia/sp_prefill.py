@@ -908,32 +908,48 @@ class StashedSharedDbo:
 
 
 class SpAsyncRoceChannel:
-    """Dedicated 0-SM zero-copy RoCE channel for TP2 SP prefill overlap.
+    """Zero-SM zero-copy RoCE channel for TP2 SP prefill overlap on SparkNet DirectMesh.
 
-    Uses a dedicated ``RoceOneshotAllReduce`` host proxy + 72 MiB 2-slot pinned
-    unified memory region on GB10 (``host_ptr == dev_ptr``) so GPU kernels can:
-    1. Stage or quantize+pack directly into ``send_slot`` and ring a 1-thread
-       system-scope doorbell,
-    2. Execute full-48-SM DeepGEMM / TileLang MoE kernels on the **same CUDA stream**
-       while dual ConnectX-7 200G NICs RDMA-write the payload in the background
-       using **0 GPU SMs**, and
-    3. Consume ``recv_slot`` directly via ``ld.relaxed.sys.global.v4.u32`` with
-       zero extra copy buffers and zero stale L2 lines.
+    Carves a disjoint 2-slot ping-pong region (`2 x (send + 2048 B L2-offset + recv)`)
+    from the top of ``DirectMesh``'s registered GB10 UMA slab so GPU kernels can:
+    1. Stage or quantize+pack directly into ``send_slot_addr(seq)`` and trigger
+       ``ROCE_MESH_OP_P2P_TP2`` via ``cuStreamWriteValue64_v2`` (**0 GPU SMs**),
+    2. Execute full-48-SM DeepGEMM / TileLang MoE / HCA kernels on the **same CUDA
+       stream** while dual ConnectX-7 200G NICs RDMA-write the payload in the
+       background using **0 GPU SMs** and **0 duplicate pinned buffers**, and
+    3. Await RDMA completion via ``cuStreamWaitValue64_v2`` (**0 GPU SMs**) and
+       consume ``recv_slot_addr(seq)`` zero-copy with zero L2 set aliasing.
     """
 
-    def __init__(self, runtime: Any) -> None:
-        self.rt = runtime
-        self.rank: int = int(runtime.rank)
-        self.world_size: int = int(runtime.world_size)
+    def __init__(self, mesh: Any, slot_bytes: int, carve_base_off: int) -> None:
+        from sparknet.oneshot.mesh import ROCE_MESH_OP_P2P_TP2
+
+        self.mesh = mesh
+        self._op_p2p_tp2: int = int(ROCE_MESH_OP_P2P_TP2)
+        self.rank: int = int(mesh.rank)
+        self.world_size: int = int(mesh.world_size)
         self.peer: int = 1 - self.rank
-        self.slot_bytes: int = int(runtime._slot_bytes)
-        self.send_base: int = int(runtime._send_base)
-        self.recv_base: int = int(runtime._recv_base)
-        self.flag_base: int = int(runtime._flag_base)
-        self.ctrl_addr: int = int(runtime._ctrl_base)
-        self.flag_stride: int = int(runtime._layout.flag_stride)
-        self.stripe_count: int = int(runtime.stripe_count)
-        self.err_out = torch.zeros((1,), dtype=torch.int32, device=runtime.device)
+        self.slot_bytes: int = int(slot_bytes)
+        self.stripe_count: int = int(getattr(mesh, "n_stripes", 2))
+        dev_base = int(mesh._dev_ptr.value)
+        # +2,048 B (16 GB10 L2 cache lines) shift between send and recv slots
+        # avoids L2 cache-set collisions during concurrent NIC RDMA and GPU reads.
+        l2_shift = 2048
+        pair_stride = ((2 * self.slot_bytes + l2_shift + 4095) // 4096) * 4096
+        s0_off = int(carve_base_off)
+        r0_off = s0_off + self.slot_bytes + l2_shift
+        s1_off = s0_off + pair_stride
+        r1_off = s1_off + self.slot_bytes + l2_shift
+        if r1_off + self.slot_bytes > int(mesh.usable_bytes):
+            raise ValueError(
+                f"SpAsyncRoceChannel carve [{s0_off}, {r1_off + self.slot_bytes}) "
+                f"exceeds DirectMesh usable_bytes={mesh.usable_bytes}"
+            )
+        self._send_offs: tuple[int, int] = (s0_off, s1_off)
+        self._recv_offs: tuple[int, int] = (r0_off, r1_off)
+        self._send_addrs: tuple[int, int] = (dev_base + s0_off, dev_base + s1_off)
+        self._recv_addrs: tuple[int, int] = (dev_base + r0_off, dev_base + r1_off)
+        self._wait_fn: Any = None
         self.seq: int = 0
         self.inflight_seq: int | None = None
         self.stashed_shared_rs: AsyncRSHandle | None = None
@@ -948,17 +964,10 @@ class SpAsyncRoceChannel:
         self.skip_shared_experts_once: bool = False
 
     def send_slot_addr(self, seq: int) -> int:
-        return self.send_base + (seq & 1) * self.slot_bytes
+        return self._send_addrs[seq & 1]
 
     def recv_slot_addr(self, seq: int) -> int:
-        return self.recv_base + (self.peer * 2 + (seq & 1)) * self.slot_bytes
-
-    def flag_addrs(self, seq: int) -> tuple[int, int]:
-        slot = seq & 1
-        base = self.flag_base + ((self.peer * 2 + slot) * self.stripe_count) * self.flag_stride
-        f0 = base
-        f1 = base + self.flag_stride if self.stripe_count >= 2 else f0
-        return f0, f1
+        return self._recv_addrs[seq & 1]
 
     def begin_op(self, nbytes: int) -> tuple[int, int, int]:
         if self.inflight_seq is not None:
@@ -972,34 +981,30 @@ class SpAsyncRoceChannel:
         self.seq += 1
         seq = self.seq
         self.inflight_seq = seq
-        return seq, self.send_slot_addr(seq), self.recv_slot_addr(seq)
+        return seq, self._send_addrs[seq & 1], self._recv_addrs[seq & 1]
 
     def ring_doorbell(self, seq: int, nbytes: int) -> None:
+        if self.inflight_seq != seq or self._wait_fn is not None:
+            raise RuntimeError(
+                f"SpAsyncRoceChannel doorbell mismatch: inflight={self.inflight_seq}, seq={seq}"
+            )
         slot = seq & 1
-        _doorbell_kernel[(1,)](
-            self.err_out,
-            self.ctrl_addr,
-            self.ctrl_addr + 16 + slot * 4,
-            seq,
-            nbytes,
-            num_warps=1,
+        st = torch.cuda.current_stream(self.mesh.device)
+        self._wait_fn = self.mesh._enqueue_and_trigger(
+            self._op_p2p_tp2,
+            ((self._send_offs[slot], self._recv_offs[slot], int(nbytes), self.slot_bytes),),
+            st,
         )
 
     def wait_op(self, seq: int) -> None:
-        if self.inflight_seq != seq:
+        if self.inflight_seq != seq or self._wait_fn is None:
             raise RuntimeError(
                 f"SpAsyncRoceChannel wait mismatch: expected {self.inflight_seq}, got {seq}"
             )
-        f0, f1 = self.flag_addrs(seq)
-        _wait_bounded_kernel[(1,)](
-            self.err_out,
-            f0,
-            f1,
-            seq,
-            TIMEOUT_NS=SP_ASYNC_ROCE_TIMEOUT_NS,
-            num_warps=1,
-        )
+        wait_fn = self._wait_fn
+        self._wait_fn = None
         self.inflight_seq = None
+        wait_fn(torch.cuda.current_stream(self.mesh.device))
 
     def abort_if_inflight(self) -> None:
         self.skip_shared_experts_once = False
@@ -1022,7 +1027,8 @@ class SpAsyncRoceChannel:
             self.wait_op(self.inflight_seq)
 
     def close(self) -> None:
-        self.rt.close()
+        # DirectMesh lifecycle is owned by CudaCommunicator (_SHARED_ROCE).
+        self._wait_fn = None
 
 
 _ASYNC_ROCE: SpAsyncRoceChannel | None = None
@@ -1575,8 +1581,74 @@ def apply_fp8_linear_into(
     )
 
 
+def ensure_owned_tensor(x: torch.Tensor) -> torch.Tensor:
+    """Clone ``x`` if its backing storage aliases the DirectMesh cyclic UMA slab."""
+    if not x.is_cuda:
+        return x
+    tp_group = get_tp_group()
+    roce_comm = getattr(tp_group.device_communicator, "roce_ar_comm", None)
+    mesh = getattr(roce_comm, "direct_mesh", None) if roce_comm is not None else None
+    if mesh is None or getattr(mesh, "_closed", True):
+        return x
+    slab_base = int(mesh._dev_ptr.value)
+    slab_end = slab_base + int(mesh.usable_bytes)
+    ptr = int(x.data_ptr())
+    if slab_base <= ptr < slab_end:
+        return x.clone()
+    return x
+
+
+def tp2_p2p_send_recv(send_buf: torch.Tensor, recv_buf: torch.Tensor, peer: int) -> bool:
+    """TP=2 1-hop bidirectional SendRecv via PyNCCL (if enabled) or Zero-SM DirectMesh."""
+    dev_comm = get_tp_group().device_communicator
+    tp_comm = getattr(dev_comm, "pynccl_comm", None)
+    if tp_comm is not None and not tp_comm.disabled:
+        from vllm.utils.torch_utils import current_stream
+
+        st = current_stream()
+        tp_comm.nccl.ncclGroupStart()
+        tp_comm.send(send_buf, peer, st)
+        tp_comm.recv(recv_buf, peer, st)
+        tp_comm.nccl.ncclGroupEnd()
+        return True
+    roce_comm = getattr(dev_comm, "roce_ar_comm", None)
+    mesh = getattr(roce_comm, "direct_mesh", None) if roce_comm is not None else None
+    if mesh is None or getattr(mesh, "failed", True) or getattr(mesh, "world_size", 0) != 2:
+        return False
+    send_u8 = send_buf.contiguous().view(torch.uint8).reshape(-1)
+    recv_is_contig = recv_buf.is_contiguous()
+    recv_target = recv_buf if recv_is_contig else torch.empty_like(recv_buf, memory_format=torch.contiguous_format)
+    recv_u8 = recv_target.view(torch.uint8).reshape(-1)
+    nbytes = int(send_u8.numel())
+    if nbytes != int(recv_u8.numel()):
+        return False
+    if nbytes == 0:
+        return True
+    st = torch.cuda.current_stream(send_buf.device)
+    # Chunk within half of DirectMesh's general P2P exchange arena (leaving room for L2 offsets).
+    half_cap = int(mesh._p2p_arena_half_cap())
+    max_chunk = max(4096, ((half_cap - 32768) // 2) & ~4095)
+    off = 0
+    while off < nbytes:
+        cbytes = min(max_chunk, nbytes - off)
+        rx_views, wait_fn = mesh.p2p_exchange_many_async(
+            (send_u8[off : off + cbytes],),
+            recv_rows=(cbytes,),
+            stride_rows=(cbytes,),
+            stream=st,
+        )
+        wait_fn(st)
+        with torch.cuda.stream(st):
+            recv_u8[off : off + cbytes].copy_(rx_views[0], non_blocking=True)
+        off += cbytes
+    if not recv_is_contig:
+        with torch.cuda.stream(st):
+            recv_buf.copy_(recv_target, non_blocking=True)
+    return True
+
+
 def init_sp_async_roce() -> SpAsyncRoceChannel | None:
-    """Collectively initialize the TP2 0-SM async RoCE channel once per worker."""
+    """Initialize the TP2 0-SM async RoCE channel on SparkNet v0.9.4 DirectMesh."""
     global _ASYNC_ROCE
     if _ASYNC_ROCE is not None:
         return _ASYNC_ROCE
@@ -1586,33 +1658,52 @@ def init_sp_async_roce() -> SpAsyncRoceChannel | None:
     roce_comm = getattr(tp_group.device_communicator, "roce_ar_comm", None)
     if roce_comm is None or getattr(roce_comm, "disabled", True):
         return None
-    from sparknet.oneshot.runtime import RoceOneshotAllReduce
+    mesh = getattr(roce_comm, "direct_mesh", None)
+    if mesh is None or getattr(mesh, "failed", True):
+        return None
     from vllm.config import get_current_vllm_config
 
-    slot_bytes = SP_ASYNC_ROCE_SLOT_BYTES
+    want_slot = SP_ASYNC_ROCE_SLOT_BYTES  # 80 MiB covers T <= 16896 (68.06 MiB VHA, 66.00 MiB MoE RS)
     try:
         max_batched = int(
             get_current_vllm_config().scheduler_config.max_num_batched_tokens
         )
-        # 40 MiB/slot covers T <= 8448 (max payload: 34.03 MiB HCA VHA FP8 SendRecv,
-        # 33.00 MiB MoE BF16 RS) and keeps the 6-slot pinned region within 256 MiB
-        # instead of rounding up to 512 MiB in PyTorch's host allocator.
         if max_batched <= 8448:
-            slot_bytes = 40 * 1024 * 1024
+            want_slot = 40 * 1024 * 1024
     except Exception:
         pass
 
-    rt = RoceOneshotAllReduce(
-        exchange_group=tp_group.cpu_group,
-        device=torch.cuda.current_device(),
-        max_size=2 * 1024 * 1024,
-        max_gather_bytes=slot_bytes,
-    )
-    _ASYNC_ROCE = SpAsyncRoceChannel(rt)
+    # Carve 2 ping-pong (send + 2048 B L2-shift + recv) slots from the top of
+    # DirectMesh's exchange arena while keeping >= 64 MiB disjoint for general
+    # exchange/reduce_scatter collectives (128 MiB remain on an 896 MiB DirectMesh).
+    min_general_ex = 64 * 1024 * 1024
+    avail_for_ch = int(mesh._ex_bytes) - min_general_ex
+    max_slot = ((avail_for_ch // 2 - 8192) // 2) & ~4095 if avail_for_ch > 32768 else 0
+    slot_bytes = min(int(want_slot), int(max_slot))
+    if slot_bytes < 16 * 1024 * 1024:
+        logger.warning(
+            "DirectMesh exchange arena (%d MiB) too small for isolated SpAsyncRoceChannel; skipping",
+            int(mesh._ex_bytes) // (1024 * 1024),
+        )
+        return None
+
+    pair_stride = ((2 * slot_bytes + 2048 + 4095) // 4096) * 4096
+    total_carve = 2 * pair_stride
+    new_ex_bytes = (int(mesh._ex_bytes) - total_carve) & ~4095
+    carve_base_off = int(mesh._ex_base) + new_ex_bytes
+    mesh._ex_bytes = new_ex_bytes
+    mesh._ex_parity = 0
+    if hasattr(mesh, "_ex_p2p_cursor"):
+        mesh._ex_p2p_cursor = 0
+
+    _ASYNC_ROCE = SpAsyncRoceChannel(mesh, slot_bytes=slot_bytes, carve_base_off=carve_base_off)
     atexit.register(_ASYNC_ROCE.close)
     logger.info_once(
-        "ERNIE 5.5 SP 0-SM async RoCE channel ready (slot=%d MiB, stripes=%d)",
+        "ERNIE 5.5 SP 0-SM DirectMesh async RoCE channel ready "
+        "(slot=%d MiB, carved=%d MiB, general_ex=%d MiB, stripes=%d)",
         _ASYNC_ROCE.slot_bytes // (1024 * 1024),
+        total_carve // (1024 * 1024),
+        new_ex_bytes // (1024 * 1024),
         _ASYNC_ROCE.stripe_count,
     )
     return _ASYNC_ROCE
@@ -2835,10 +2926,79 @@ class ErnieSPRows:
             out[my_rows:].zero_()
         return out
 
+    def _tp2_direct_mesh_rs_many(
+        self, tensors: tuple[torch.Tensor, ...], mesh: Any
+    ) -> tuple[torch.Tensor, ...] | None:
+        """Zero-SM batched TP2 reduce_scatter via chunked DirectMesh P2P exchange."""
+        if not tensors or len(tensors) > 4:
+            return None
+        L = self.local_rows
+        T = self.num_tokens
+        my_rows = L if self.rank == 0 else T - L
+        peer_rows = T - L if self.rank == 0 else L
+        max_rows = max(my_rows, peer_rows)
+        st = torch.cuda.current_stream(tensors[0].device)
+
+        mines: list[torch.Tensor] = []
+        sends: list[torch.Tensor] = []
+        outs: list[torch.Tensor] = []
+        bytes_per_row = 0
+        for x in tensors:
+            xc = x.contiguous()
+            if self.rank == 0:
+                mine = xc[:L]
+                send = xc[L:T]
+            else:
+                mine = xc[L:T]
+                send = xc[:L]
+            out = torch.empty((L, *xc.shape[1:]), dtype=xc.dtype, device=xc.device)
+            if my_rows < L:
+                out[my_rows:].zero_()
+            row_elems = 1
+            for d in xc.shape[1:]:
+                row_elems *= int(d)
+            bytes_per_row += row_elems * xc.element_size()
+            mines.append(mine)
+            sends.append(send)
+            outs.append(out)
+
+        if max_rows == 0:
+            return tuple(outs)
+
+        half_cap = int(mesh._p2p_arena_half_cap())
+        usable_budget = max(65536, (half_cap - 65536) // 2)
+        chunk_rows = max(1, min(max_rows, usable_budget // max(bytes_per_row, 1)))
+        row_off = 0
+        while row_off < max_rows:
+            s_stride = min(chunk_rows, max_rows - row_off)
+            tx_cnt = max(0, min(s_stride, peer_rows - row_off))
+            rx_cnt = max(0, min(s_stride, my_rows - row_off))
+            tx_slices = [s[row_off : row_off + tx_cnt] for s in sends]
+            rx_views, wait_fn = mesh.p2p_exchange_many_async(
+                tx_slices,
+                recv_rows=[rx_cnt] * len(tensors),
+                stride_rows=[s_stride] * len(tensors),
+                stream=st,
+            )
+            wait_fn(st)
+            if rx_cnt > 0:
+                with torch.cuda.stream(st):
+                    for mine, rx_v, out in zip(mines, rx_views, outs):
+                        m_sl = mine[row_off : row_off + rx_cnt]
+                        o_sl = out[row_off : row_off + rx_cnt]
+                        if m_sl.is_floating_point() and m_sl.dtype != torch.float64:
+                            o_sl.copy_(
+                                (m_sl.to(torch.float32) + rx_v.to(torch.float32)).to(out.dtype)
+                            )
+                        else:
+                            torch.add(m_sl, rx_v, out=o_sl)
+            row_off += s_stride
+        return tuple(outs)
+
     def _tp2_pynccl_rs_many(
         self, tensors: tuple[torch.Tensor, ...]
     ) -> tuple[torch.Tensor, ...] | None:
-        """Zero-copy batched TP2 reduce_scatter via PyNCCL SendRecv.
+        """Zero-copy batched TP2 reduce_scatter via PyNCCL or Zero-SM DirectMesh.
 
         Eliminates ``torch.cat((fused, shared), dim=-1)`` (38 ms @ 8K),
         ``packed[..., :r_dim].contiguous()`` (14 ms @ 8K), and ``F.pad``
@@ -2847,8 +3007,13 @@ class ErnieSPRows:
         """
         if self.world_size != 2:
             return None
-        tp_comm = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
+        dev_comm = get_tp_group().device_communicator
+        tp_comm = getattr(dev_comm, "pynccl_comm", None)
         if tp_comm is None or tp_comm.disabled:
+            roce_comm = getattr(dev_comm, "roce_ar_comm", None)
+            mesh = getattr(roce_comm, "direct_mesh", None) if roce_comm is not None else None
+            if mesh is not None and not getattr(mesh, "failed", True):
+                return self._tp2_direct_mesh_rs_many(tensors, mesh)
             return None
         L = self.local_rows
         T = self.num_tokens
