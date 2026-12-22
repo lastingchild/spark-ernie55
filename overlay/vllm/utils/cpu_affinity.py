@@ -18,7 +18,10 @@ mutually disjoint core sets for:
 - `proxy_cpus`: dedicated fast core (CPU 19 on GB10) for `sparknet-proxy`
 - `worker_main_cpus`: dedicated fast core in the same L3 cluster (CPU 18 on GB10)
   for the latency-critical `VLLM::Worker_TP*` main thread
-- `worker_aux_cpus`: disjoint fast cores (CPUs 5..9 on GB10) for worker background
+- `mesh_worker_cpus`: dedicated fast core in Cluster 0 (CPU 9 on GB10) for
+  `sparknet-mesh` (`SPARKNET_ROCE_MESH_WORKER_CPU`), preventing it from claiming
+  CPU 18 and colliding with `VLLM::Worker_TP*`
+- `worker_aux_cpus`: disjoint fast cores (CPUs 5..8 on GB10) for worker background
   threads (`engram-reader`, OpenMP, `gloo_tcp_loop`, `pt_nccl_watchdg`)
 - `engine_core_cpus`: disjoint core (CPU 17 on GB10) for `VLLM::EngineCore`
 - `api_server_cpus`: disjoint cores (CPUs 15..16 plus any allowed efficiency cores
@@ -41,6 +44,7 @@ logger = init_logger(__name__)
 ENV_ROCE_CPU_AFFINITY = "VLLM_ROCE_CPU_AFFINITY"
 ENV_CONTAINER_CPUSET = "VLLM_CONTAINER_CPUSET"
 ENV_SPARKNET_PROXY_CPU = "SPARKNET_ROCE_PROXY_CPU"
+ENV_SPARKNET_MESH_WORKER_CPU = "SPARKNET_ROCE_MESH_WORKER_CPU"
 ENV_ENGRAM_CPU_AFFINITY = "SPARK_DS41F_ENGRAM_CPU_AFFINITY"
 _SYMBOLIC_PROXY_VALUES = {"", "big", "fast", "auto", "dedicated"}
 
@@ -55,6 +59,7 @@ class CpuAffinityPlan:
     worker_aux_cpus: tuple[int, ...]
     engine_core_cpus: tuple[int, ...]
     api_server_cpus: tuple[int, ...]
+    mesh_worker_cpus: tuple[int, ...] = ()
 
 
 def parse_cpu_list(spec: str) -> list[int]:
@@ -257,6 +262,7 @@ def partition_cpu_affinity(
     allowed: Set[int] | None = None,
     sysfs_root: str | os.PathLike[str] = "/sys/devices/system/cpu",
     proxy_cpu_spec: str | None = None,
+    mesh_worker_cpu_spec: str | None = None,
 ) -> CpuAffinityPlan:
     """Compute a deterministic, non-overlapping CPU core partition across roles."""
     allowed_set = (
@@ -339,6 +345,48 @@ def partition_cpu_affinity(
         engine_core_cpus = tuple(bg_eff_cpus) if bg_eff_cpus else remaining_fast
         api_server_cpus = tuple(bg_eff_cpus) if bg_eff_cpus else remaining_fast
 
+    if mesh_worker_cpu_spec is None:
+        mesh_worker_cpu_spec = os.environ.get(ENV_SPARKNET_MESH_WORKER_CPU, "").strip()
+    else:
+        mesh_worker_cpu_spec = mesh_worker_cpu_spec.strip()
+
+    mesh_worker_cpus: tuple[int, ...]
+    if mesh_worker_cpu_spec == "none":
+        mesh_worker_cpus = ()
+    elif mesh_worker_cpu_spec and mesh_worker_cpu_spec not in _SYMBOLIC_PROXY_VALUES:
+        explicit_mesh: list[int] = []
+        with contextlib.suppress(ValueError):
+            parsed_m = [
+                c for c in parse_cpu_list(mesh_worker_cpu_spec)
+                if c in fast_cpus or c in ordered_allowed
+            ]
+            non_reserved = [
+                c for c in parsed_m
+                if c not in proxy_cpus and c not in worker_main_cpus
+            ]
+            if non_reserved:
+                explicit_mesh = [non_reserved[-1]]
+            elif parsed_m:
+                explicit_mesh = [parsed_m[-1]]
+        if explicit_mesh:
+            mesh_worker_cpus = (explicit_mesh[0],)
+            trimmed_aux = tuple(c for c in worker_aux_cpus if c != explicit_mesh[0])
+            if trimmed_aux:
+                worker_aux_cpus = trimmed_aux
+        elif len(worker_aux_cpus) >= 2:
+            mesh_worker_cpus = (worker_aux_cpus[-1],)
+            worker_aux_cpus = worker_aux_cpus[:-1]
+        else:
+            mesh_worker_cpus = worker_aux_cpus
+    elif len(worker_aux_cpus) >= 2:
+        # GB10: carve CPU 9 from Cluster 0 fast cores (5..9) exclusively for
+        # sparknet-mesh, leaving CPUs 5..8 for general worker_aux threads and
+        # keeping CPU 18 exclusively for VLLM::Worker_TP*.
+        mesh_worker_cpus = (worker_aux_cpus[-1],)
+        worker_aux_cpus = worker_aux_cpus[:-1]
+    else:
+        mesh_worker_cpus = worker_aux_cpus
+
     return CpuAffinityPlan(
         allowed_cpus=ordered_allowed,
         fast_cpus=fast_cpus,
@@ -348,6 +396,7 @@ def partition_cpu_affinity(
         worker_aux_cpus=worker_aux_cpus,
         engine_core_cpus=engine_core_cpus,
         api_server_cpus=api_server_cpus,
+        mesh_worker_cpus=mesh_worker_cpus,
     )
 
 
@@ -371,6 +420,10 @@ def configure_worker_cpu_affinity(
     raw_proxy = os.environ.get(ENV_SPARKNET_PROXY_CPU, "").strip()
     if raw_proxy in _SYMBOLIC_PROXY_VALUES and plan.proxy_cpus:
         os.environ[ENV_SPARKNET_PROXY_CPU] = format_cpu_list(plan.proxy_cpus)
+
+    raw_mesh = os.environ.get(ENV_SPARKNET_MESH_WORKER_CPU, "").strip()
+    if raw_mesh in _SYMBOLIC_PROXY_VALUES and plan.mesh_worker_cpus:
+        os.environ[ENV_SPARKNET_MESH_WORKER_CPU] = format_cpu_list(plan.mesh_worker_cpus)
 
     if ENV_ENGRAM_CPU_AFFINITY not in os.environ and plan.worker_aux_cpus:
         os.environ[ENV_ENGRAM_CPU_AFFINITY] = format_cpu_list(plan.worker_aux_cpus)
@@ -430,6 +483,9 @@ def apply_worker_thread_affinity(
                     target = (extra_proxy_cpus[min(proxy_idx - 1, len(extra_proxy_cpus) - 1)],)
                 proxy_idx += 1
                 key = f"sparknet-proxy:{tid}"
+            elif comm == "sparknet-mesh":
+                target = plan.mesh_worker_cpus or aux_pool
+                key = f"sparknet-mesh:{tid}"
             elif tid == main_tid:
                 target = plan.worker_main_cpus
                 key = f"worker-main:{tid}"
@@ -493,6 +549,7 @@ __all__ = [
     "ENV_CONTAINER_CPUSET",
     "ENV_ENGRAM_CPU_AFFINITY",
     "ENV_ROCE_CPU_AFFINITY",
+    "ENV_SPARKNET_MESH_WORKER_CPU",
     "ENV_SPARKNET_PROXY_CPU",
     "apply_role_cpu_affinity",
     "apply_worker_thread_affinity",

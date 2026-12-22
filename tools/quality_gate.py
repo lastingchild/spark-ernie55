@@ -674,6 +674,7 @@ def _score_fidelity_once(
     corpus_file: Path,
     timeout: int = 900,
     keep_token_nlls: bool = False,
+    cache_salt: str | None = None,
 ) -> dict:
     raw_bytes = corpus_file.read_bytes()
     corpus_sha = hashlib.sha256(raw_bytes).hexdigest()
@@ -695,18 +696,17 @@ def _score_fidelity_once(
         text = item["text"]
         bucket = item.get("bucket") or ("long_32k" if idx >= len(corpus.get("short", [])) else "short")
         t0 = time.monotonic()
-        resp = _post_completion(
-            url,
-            {
-                "model": model,
-                "prompt": text,
-                "max_tokens": 1,
-                "temperature": 0,
-                "echo": True,
-                "logprobs": 1,
-            },
-            timeout=timeout,
-        )
+        req_body: dict = {
+            "model": model,
+            "prompt": text,
+            "max_tokens": 1,
+            "temperature": 0,
+            "echo": True,
+            "logprobs": 1,
+        }
+        if cache_salt:
+            req_body["cache_salt"] = cache_salt
+        resp = _post_completion(url, req_body, timeout=timeout)
         elapsed = time.monotonic() - t0
         choice = resp["choices"][0]
         raw_lps = (choice.get("logprobs") or {}).get("token_logprobs") or []
@@ -956,6 +956,8 @@ def fidelity_gate(
     compare_tokens_path: str | None = None,
     record_reference_key: str | None = None,
     timeout: int = 900,
+    cache_salt: str | None = None,
+    max_rep_chunk_diff_tol: float = 1e-6,
 ) -> bool:
     """Run teacher-forced Prompt NLL fidelity gate against docs/nll_reference.json."""
     ref_file = Path(reference_path)
@@ -964,12 +966,18 @@ def fidelity_gate(
 
     runs = []
     for rep in range(max(1, repeats)):
+        rep_salt: str | None = None
+        if cache_salt == "auto":
+            rep_salt = f"qg-fidelity-r{rep}-{int(time.time() * 1000)}"
+        elif cache_salt:
+            rep_salt = f"{cache_salt}-r{rep}" if repeats > 1 else cache_salt
         res = _score_fidelity_once(
             url,
             model,
             corpus_file,
             timeout=timeout,
             keep_token_nlls=need_tokens,
+            cache_salt=rep_salt,
         )
         runs.append(res)
 
@@ -1035,7 +1043,7 @@ def fidelity_gate(
     passed = (
         (total_non_finite == 0)
         and (-0.01 <= overall_dnll <= max_dnll)
-        and (len(runs) < 2 or max_rep_chunk_diff <= 1e-6)
+        and (len(runs) < 2 or max_rep_chunk_diff <= max_rep_chunk_diff_tol)
     )
     status = "PASS" if passed else "FAIL"
     print(
@@ -1593,6 +1601,17 @@ def main(argv: list[str] | None = None) -> None:
         help=f"Maximum allowed overall dNLL degradation (default: {DEFAULT_FIDELITY_MAX_DNLL})",
     )
     f.add_argument("--repeats", type=int, default=1, help="Number of passes to verify repeatability")
+    f.add_argument(
+        "--cache-salt",
+        default=None,
+        help="Optional vLLM cache_salt ('auto' generates a fresh salt per repeat to bypass live FP8 prefix cache)",
+    )
+    f.add_argument(
+        "--max-rep-chunk-diff",
+        type=float,
+        default=1e-6,
+        help="Maximum allowed per-chunk NLL diff across --repeats >= 2 (default: 1e-6)",
+    )
     f.add_argument("--out", default=None, help="Optional path to write JSON fidelity summary")
     f.add_argument(
         "--save-tokens",
@@ -1647,6 +1666,8 @@ def main(argv: list[str] | None = None) -> None:
             compare_tokens_path=args.compare_tokens,
             record_reference_key=args.record_reference,
             timeout=args.timeout,
+            cache_salt=args.cache_salt,
+            max_rep_chunk_diff_tol=args.max_rep_chunk_diff,
         )
         if not ok:
             sys.exit(1)

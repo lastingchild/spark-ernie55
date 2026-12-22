@@ -216,14 +216,14 @@ index 6bb8156..3810054 100644
  ]
 diff --git a/sparknet/oneshot/_oneshot_split_tilelang.py b/sparknet/oneshot/_oneshot_split_tilelang.py
 new file mode 100644
-index 0000000..31d8f2c
+index 0000000..c638ad5
 --- /dev/null
 +++ b/sparknet/oneshot/_oneshot_split_tilelang.py
 @@ -0,0 +1,406 @@
 +"""Split-phase multi-CTA TileLang kernels for >32 KiB RoCE one-shot all-reduce.
 +
 +Splits medium/large one-shot all-reduce payloads (`>= SPARKNET_MULTI_CTA_MIN_BYTES`,
-+default 32769 bytes) into three sequential launches on the same CUDA stream:
++default 524289 bytes = >512 KiB, preserving 1-kernel decode AllReduce for M <= 64) into three sequential launches on the same CUDA stream:
 +  1. `oneshot_stage_multi` (`grid_x` CTAs x 256 threads): system-scope relaxed
 +     staging into the pinned send slot and proxy doorbell ring, then immediate
 +     CTA exit so all SMs are freed while RDMA is in flight.
@@ -626,11 +626,151 @@ index 0000000..31d8f2c
 +
 +
 +__all__ = ["DEFAULT_SPLIT_THREADS", "get_split_launcher", "is_split_launcher_prepared"]
+diff --git a/sparknet/oneshot/_proxy.py b/sparknet/oneshot/_proxy.py
+index d054a80..a0376d1 100644
+--- a/sparknet/oneshot/_proxy.py
++++ b/sparknet/oneshot/_proxy.py
+@@ -536,6 +536,7 @@ class Proxy:
+             # SPARKNET_ROCE_PROXY_CPU: the CPUs the thread may run on (empty = unpinned), and the one it first ran on.
+             "proxy_cpus": self._proxy_cpus(),
+             "proxy_cpu_observed": int(self._lib.roce_stat(self._ctx, 6)) - 1 if self._lib.roce_stat(self._ctx, 6) else None,
++            "proxy_cpu_isolated_threads": int(self._lib.roce_stat(self._ctx, 7)),
+             "writes_completed_per_hca": [
+                 int(self._lib.roce_hca_stat(self._ctx, hca, 0))
+                 for hca in range(len(self.hca_names))
 diff --git a/sparknet/oneshot/_roce_proxy.c b/sparknet/oneshot/_roce_proxy.c
-index 11747b1..93931b4 100644
+index 11747b1..9264a28 100644
 --- a/sparknet/oneshot/_roce_proxy.c
 +++ b/sparknet/oneshot/_roce_proxy.c
-@@ -3276,6 +3276,7 @@ typedef enum sparknet_roce_mesh_op_kind_e {
+@@ -55,6 +55,7 @@
+ #include <string.h>
+ #include <sys/mman.h>
+ #ifdef __linux__
++#include <dirent.h>
+ #include <sys/prctl.h>
+ #endif
+ #include <time.h>
+@@ -173,6 +174,8 @@ typedef struct roce_ctx_s {
+     int proxy_cpu_count;
+     int proxy_cpu_observed_plus1;
+     int claimed_fast_cpu_plus1;
++    int proxy_cpu_isolate;
++    int proxy_cpu_isolated_threads;
+     // Optional per-op trace (SPARKNET_ROCE_TRACE): CLOCK_MONOTONIC_RAW times of
+     // the doorbell seen, the direct posts done, the ring relay done and the
+     // completions drained, written by sequence into the runtime's shared trace
+@@ -495,6 +498,56 @@ static void apply_proxy_rt_prio(void) {
+ }
+ #endif
+ 
++#ifdef __linux__
++static int single_proxy_cpu(const roce_ctx_t *c) {
++    if (c->proxy_cpu_count != 1) {
++        return -1;
++    }
++    for (long cpu = 0; cpu < CPU_SETSIZE; cpu++) {
++        if (mask_test(c->proxy_cpu_mask, cpu)) {
++            return (int)cpu;
++        }
++    }
++    return -1;
++}
++
++static int clear_cpu_from_tid(pid_t tid, int proxy_cpu) {
++    cpu_set_t set;
++    CPU_ZERO(&set);
++    if (sched_getaffinity(tid, sizeof(set), &set) != 0) {
++        return 0;
++    }
++    if (!CPU_ISSET(proxy_cpu, &set) || CPU_COUNT(&set) <= 1) {
++        return 0;
++    }
++    CPU_CLR(proxy_cpu, &set);
++    return sched_setaffinity(tid, sizeof(set), &set) == 0 ? 1 : 0;
++}
++
++static int isolate_other_threads(int proxy_cpu) {
++    pid_t self_tid = (pid_t)syscall(SYS_gettid);
++    DIR *dir = opendir("/proc/self/task");
++    if (dir == NULL) {
++        return 0;
++    }
++    int cleared = 0;
++    struct dirent *ent;
++    while ((ent = readdir(dir)) != NULL) {
++        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
++            continue;
++        }
++        char *end = NULL;
++        long tid = strtol(ent->d_name, &end, 10);
++        if (end == ent->d_name || *end != '\0' || tid <= 0 || (pid_t)tid == self_tid) {
++            continue;
++        }
++        cleared += clear_cpu_from_tid((pid_t)tid, proxy_cpu);
++    }
++    closedir(dir);
++    return cleared;
++}
++#endif
++
+ // Name the proxy thread and apply the requested placement from inside it.
+ static int place_proxy_thread(roce_ctx_t *c) {
+ #ifdef __linux__
+@@ -513,6 +566,13 @@ static int place_proxy_thread(roce_ctx_t *c) {
+             set_err(c, "pthread_setaffinity_np", rc);
+             return -1;
+         }
++        if (c->proxy_cpu_isolate && c->proxy_cpu_count == 1) {
++            int proxy_cpu = single_proxy_cpu(c);
++            if (proxy_cpu >= 0) {
++                __atomic_fetch_add(&c->proxy_cpu_isolated_threads,
++                                   isolate_other_threads(proxy_cpu), __ATOMIC_RELAXED);
++            }
++        }
+     }
+     apply_proxy_rt_prio();
+     int cpu = sched_getcpu();
+@@ -818,6 +878,13 @@ roce_ctx_t *roce_create(int world, int rank, const char *const *hca_names, int n
+         release_claimed_fast_cpu(c->claimed_fast_cpu_plus1);
+         free(c); return NULL;
+     }
++    const char *isolate = getenv("SPARKNET_ROCE_PROXY_ISOLATE");
++    if (isolate && isolate[0] != '\0' && strcmp(isolate, "0") && strcmp(isolate, "1")) {
++        snprintf(err, err_len, "SPARKNET_ROCE_PROXY_ISOLATE must be 0 or 1");
++        release_claimed_fast_cpu(c->claimed_fast_cpu_plus1);
++        free(c); return NULL;
++    }
++    c->proxy_cpu_isolate = !(isolate && strcmp(isolate, "0") == 0);
+ #ifndef __linux__
+     if (c->proxy_cpu_count > 0) {
+         snprintf(err, err_len, "SPARKNET_ROCE_PROXY_CPU: thread pinning is only supported on Linux");
+@@ -2140,6 +2207,16 @@ int roce_start(roce_ctx_t *c) {
+     c->parked_slot = alloc_parked_slot();
+     atomic_store(&c->failed, 0);
+     atomic_store(&c->running, 1);
++    __atomic_store_n(&c->proxy_cpu_isolated_threads, 0, __ATOMIC_RELAXED);
++#ifdef __linux__
++    if (c->proxy_cpu_isolate && c->proxy_cpu_count == 1) {
++        int proxy_cpu = single_proxy_cpu(c);
++        if (proxy_cpu >= 0) {
++            __atomic_fetch_add(&c->proxy_cpu_isolated_threads,
++                               clear_cpu_from_tid(0, proxy_cpu), __ATOMIC_RELAXED);
++        }
++    }
++#endif
+     int rc = pthread_create(&c->thread, NULL, proxy_main, c);
+     if (rc != 0) {
+         atomic_store(&c->running, 0);
+@@ -2244,6 +2321,8 @@ uint64_t roce_stat(roce_ctx_t *c, int which) {
+         return (uint64_t)c->proxy_cpu_count;
+     case 6:
+         return (uint64_t)c->proxy_cpu_observed_plus1;
++    case 7:
++        return (uint64_t)__atomic_load_n(&c->proxy_cpu_isolated_threads, __ATOMIC_RELAXED);
+     default:
+         return 0;
+     }
+@@ -3276,6 +3355,7 @@ typedef enum sparknet_roce_mesh_op_kind_e {
      ROCE_MESH_OP_NONE = 0,
      ROCE_MESH_OP_ALLTOALL = 1,
      ROCE_MESH_OP_ALLGATHER_RING = 2,
@@ -638,7 +778,7 @@ index 11747b1..93931b4 100644
  } roce_mesh_op_kind_t;
  
  typedef struct {
-@@ -4924,7 +4925,7 @@ int roce_mesh_exchange_alltoall(
+@@ -4924,7 +5004,7 @@ int roce_mesh_exchange_alltoall(
          if (m) snprintf(m->err, sizeof(m->err), "roce_mesh_exchange_alltoall invalid bounds");
          return -1;
      }
@@ -647,7 +787,7 @@ index 11747b1..93931b4 100644
      size_t h0 = (n_rails == 2) ? mesh_align64(peer_bytes / 2u) : peer_bytes;
      if (h0 > peer_bytes) h0 = peer_bytes;
      size_t h1 = peer_bytes - h0;
-@@ -4974,10 +4975,11 @@ int roce_mesh_exchange_alltoall(
+@@ -4974,10 +5054,11 @@ int roce_mesh_exchange_alltoall(
          return 0;
      }
  
@@ -663,7 +803,7 @@ index 11747b1..93931b4 100644
              size_t lo = send_off + (size_t)p * peer_stride + r_off[r];
              size_t ro = recv_off + (size_t)m->rank * peer_stride + r_off[r];
              size_t fo = flag_off + (size_t)m->rank * 16u + (size_t)r * 8u;
-@@ -5203,11 +5205,11 @@ int roce_mesh_allgather_ring(
+@@ -5203,11 +5284,11 @@ int roce_mesh_allgather_ring(
          return 0;
      }
  
@@ -678,7 +818,7 @@ index 11747b1..93931b4 100644
          for (int si = 0; si < n_segs; si++) {
              int is_last = (si == n_segs - 1);
              size_t nb = (size_t)segs[si].nbytes;
-@@ -5315,16 +5317,113 @@ static void *mesh_worker_main(void *arg) {
+@@ -5315,16 +5396,113 @@ static void *mesh_worker_main(void *arg) {
              int rc = 0;
              if (op.op_kind == ROCE_MESH_OP_ALLTOALL) {
                  if (m->ring4 == 1) mesh_wake(m);
@@ -1399,7 +1539,7 @@ index 98107f0..5b49abc 100644
          self._send_offs = (ex_base, ex_base + send_stride)
          self._recv_base = ex_base + 2 * send_stride
 diff --git a/sparknet/oneshot/runtime.py b/sparknet/oneshot/runtime.py
-index b13d92f..b9f4e32 100644
+index b13d92f..17b54a5 100644
 --- a/sparknet/oneshot/runtime.py
 +++ b/sparknet/oneshot/runtime.py
 @@ -52,6 +52,7 @@ from ._kernels import (
@@ -1415,7 +1555,7 @@ index b13d92f..b9f4e32 100644
  DEFAULT_THREADS = 512
  DEFAULT_BLOCKS = 64
 +DEFAULT_SPLIT_THREADS = 256
-+DEFAULT_MULTI_CTA_MIN_BYTES = 32769
++DEFAULT_MULTI_CTA_MIN_BYTES = 524289
 +DEFAULT_MULTI_CTA_GRID = 16
  # Polls of a peer flag before the kernel gives up (each poll is a system-scope
  # load of host memory, roughly a microsecond): about 20 s.
@@ -1425,7 +1565,7 @@ index b13d92f..b9f4e32 100644
  
  
 +def _multi_cta_settings(max_blocks: int, environ: Optional[Mapping[str, str]] = None) -> tuple[bool, int, int]:
-+    """Parse SPARKNET_MULTI_CTA* (>32 KiB split-phase multi-CTA AllReduce policy)."""
++    """Parse SPARKNET_MULTI_CTA* (>512 KiB split-phase multi-CTA AllReduce policy)."""
 +    env = os.environ if environ is None else environ
 +    raw_on = env.get("SPARKNET_MULTI_CTA", "1").strip().lower()
 +    if raw_on in ("0", "n", "no", "off", "false"):
@@ -1488,7 +1628,7 @@ index b13d92f..b9f4e32 100644
          )
  
 +    def _split_launcher_key(self, dtype: torch.dtype) -> tuple[object, ...]:
-+        """Cache key of the >32 KiB split-phase multi-CTA all-reduce launcher."""
++        """Cache key of the >512 KiB split-phase multi-CTA all-reduce launcher."""
 +        return (
 +            _DTYPE_NAMES[dtype],
 +            self.world_size,
@@ -1594,7 +1734,7 @@ index b13d92f..b9f4e32 100644
                      out.copy_(dst)
                  self._mark_stream(capturing)
 diff --git a/tests/test_oneshot_cpu.py b/tests/test_oneshot_cpu.py
-index 6c6f7ae..562dc28 100644
+index 6c6f7ae..c71d8c6 100644
 --- a/tests/test_oneshot_cpu.py
 +++ b/tests/test_oneshot_cpu.py
 @@ -119,7 +119,7 @@ class KernelFamilyTest(unittest.TestCase):
@@ -1634,7 +1774,7 @@ index 6c6f7ae..562dc28 100644
 +        namespace = dict(
 +            vars(typing),
 +            os=os,
-+            DEFAULT_MULTI_CTA_MIN_BYTES=32769,
++            DEFAULT_MULTI_CTA_MIN_BYTES=524289,
 +            DEFAULT_MULTI_CTA_GRID=16,
 +        )
 +        _functions(ROCE / "runtime.py", {"_multi_cta_settings", "_split_grid_blocks"}, namespace)
@@ -1642,14 +1782,14 @@ index 6c6f7ae..562dc28 100644
 +        self.split_grid = namespace["_split_grid_blocks"]
 +
 +    def test_defaults_and_env_overrides(self):
-+        self.assertEqual(self.settings(64, {}), (True, 32769, 16))
++        self.assertEqual(self.settings(64, {}), (True, 524289, 16))
 +        self.assertEqual(self.settings(64, {"SPARKNET_MULTI_CTA": "0"}), (False, 0, 1))
 +        self.assertEqual(
 +            self.settings(64, {"SPARKNET_MULTI_CTA_MIN_BYTES": "24576", "SPARKNET_MULTI_CTA_GRID": "8"}),
 +            (True, 24576, 8),
 +        )
 +        # Non-power-of-two grid clamps down to power-of-two so free-running modulo wrap stays exact.
-+        self.assertEqual(self.settings(64, {"SPARKNET_MULTI_CTA_MAX_GRID": "24"}), (True, 32769, 16))
++        self.assertEqual(self.settings(64, {"SPARKNET_MULTI_CTA_MAX_GRID": "24"}), (True, 524289, 16))
 +        # M=6 (36 KiB = 2304 packs), M=16 (96 KiB = 6144 packs), M=64 (384 KiB = 24576 packs) -> 16 CTAs.
 +        for nbytes in (36864, 98304, 393216):
 +            self.assertEqual(self.split_grid(nbytes // 16, 256, 16), 16)

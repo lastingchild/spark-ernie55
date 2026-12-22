@@ -30,7 +30,7 @@ _BATCH_INVARIANT_VERIFY = (
     os.environ.get("SPARK_ERNIE_BATCH_INVARIANT_VERIFY", "1") != "0"
 )
 _PACK_MOE_GATE = (
-    os.environ.get("SPARK_ERNIE_PACK_MOE_GATE", "0") == "1"
+    os.environ.get("SPARK_ERNIE_PACK_MOE_GATE", "1") != "0"
 )
 _INVARIANT_PREFILL_DENSE = (
     os.environ.get("SPARK_ERNIE_INVARIANT_PREFILL_DENSE", "1") != "0"
