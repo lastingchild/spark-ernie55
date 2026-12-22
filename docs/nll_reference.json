@@ -1,0 +1,34 @@
+{
+  "model": "baidu/ERNIE-5.5-Flash-Preview",
+  "protocol": "Enntity/sparkmodelbench fidelity (v2, skip_tokens=32, /v1/completions echo=true logprobs=1)",
+  "references": {
+    "vanilla_vllm_fp8_kv": {
+      "description": "Recorded ERNIE 5.5 reference (vanilla_vllm_fp8_kv)",
+      "kv_cache_dtype": "fp8",
+      "short": {
+        "chunks": 46,
+        "scored_tokens": 22218,
+        "mean_nll": 1.368097,
+        "ppl": 3.9279,
+        "non_finite": 0
+      },
+      "long_32k": {
+        "chunks": 1,
+        "scored_tokens": 29060,
+        "mean_nll": 0.61834,
+        "ppl": 1.8558,
+        "non_finite": 0
+      },
+      "overall": {
+        "chunks": 47,
+        "scored_tokens": 51278,
+        "mean_nll": 0.943198,
+        "ppl": 2.5682,
+        "non_finite": 0
+      }
+    }
+  },
+  "verified_runs": {},
+  "corpus_sha256": "123bf1032502b16d02e0c01ba0f8939c204de16c8a2fa1b87e1921aa439e7fa2",
+  "recorded_at": "2026-12-23"
+}

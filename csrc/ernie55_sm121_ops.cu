@@ -16,8 +16,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <ATen/cuda/CUDAContext.h>
+#include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <torch/library.h>
 
 #include <cmath>
@@ -465,7 +466,7 @@ void split_sigmoid_sum(const at::Tensor& logits, at::Tensor& out) {
     }
 
     const c10::cuda::CUDAGuard guard(logits.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     const dim3 grid(static_cast<unsigned int>(num_tokens));
     const dim3 block(256);
 
@@ -528,7 +529,7 @@ void topk10_routing(
     }
 
     const c10::cuda::CUDAGuard guard(scores.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     const dim3 grid(static_cast<unsigned int>((num_tokens + kWarpsPerBlock - 1) / kWarpsPerBlock));
     const dim3 block(kThreadsPerBlock);
 
@@ -584,7 +585,7 @@ void fused_split_sigmoid_topk10_routing(
     }
 
     const c10::cuda::CUDAGuard guard(logits.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     const dim3 grid(static_cast<unsigned int>((num_tokens + kWarpsPerBlock - 1) / kWarpsPerBlock));
     const dim3 block(kThreadsPerBlock);
 

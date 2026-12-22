@@ -333,8 +333,9 @@ class VHAPostMix(nn.Module):
                 dev_comm = get_tp_group().device_communicator
                 tp_comm = getattr(dev_comm, "pynccl_comm", None)
                 roce_comm = getattr(dev_comm, "roce_ar_comm", None)
+                capturing = torch.cuda.is_current_stream_capturing()
                 has_p2p = (tp_comm is not None and not tp_comm.disabled) or (
-                    getattr(roce_comm, "direct_mesh", None) is not None
+                    not capturing and getattr(roce_comm, "direct_mesh", None) is not None
                 )
                 if has_p2p:
                     rec_bytes = head_dim + (head_dim // 128) * 4
@@ -1245,8 +1246,9 @@ def vha_tp2_inv_rope_fp8_quant(
     dev_comm = get_tp_group().device_communicator
     tp_comm = getattr(dev_comm, "pynccl_comm", None)
     roce_comm = getattr(dev_comm, "roce_ar_comm", None)
+    capturing = torch.cuda.is_current_stream_capturing()
     has_p2p = (tp_comm is not None and not tp_comm.disabled) or (
-        getattr(roce_comm, "direct_mesh", None) is not None
+        not capturing and getattr(roce_comm, "direct_mesh", None) is not None
     )
     if (
         vha.tp_size == 2

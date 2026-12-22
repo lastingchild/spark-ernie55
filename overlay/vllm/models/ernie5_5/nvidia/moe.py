@@ -736,6 +736,8 @@ class Ernie5_5MoE(nn.Module):
         latent_size = config.moe_latent_size
         num_experts = config.n_routed_experts
         self.n_routed_experts = num_experts
+        self.top_k = config.num_experts_per_tok
+        self.norm_topk_prob = bool(config.norm_topk_prob)
         self.n_shared_experts = config.n_shared_experts
         self.ep_size = get_ep_group().world_size
         self.ep_rank = get_ep_group().rank_in_group

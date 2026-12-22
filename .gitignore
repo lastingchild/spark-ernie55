@@ -4,3 +4,4 @@ __pycache__/
 .DS_Store
 *.json
 !upstreams.lock.json
+!docs/nll_reference.json

@@ -1035,6 +1035,8 @@ _ASYNC_ROCE: SpAsyncRoceChannel | None = None
 
 
 def get_sp_async_roce() -> SpAsyncRoceChannel | None:
+    if _ASYNC_ROCE is not None and torch.cuda.is_current_stream_capturing():
+        return None
     return _ASYNC_ROCE
 
 
@@ -1611,6 +1613,8 @@ def tp2_p2p_send_recv(send_buf: torch.Tensor, recv_buf: torch.Tensor, peer: int)
         tp_comm.recv(recv_buf, peer, st)
         tp_comm.nccl.ncclGroupEnd()
         return True
+    if torch.cuda.is_current_stream_capturing():
+        return False
     roce_comm = getattr(dev_comm, "roce_ar_comm", None)
     mesh = getattr(roce_comm, "direct_mesh", None) if roce_comm is not None else None
     if mesh is None or getattr(mesh, "failed", True) or getattr(mesh, "world_size", 0) != 2:
@@ -3010,6 +3014,8 @@ class ErnieSPRows:
         dev_comm = get_tp_group().device_communicator
         tp_comm = getattr(dev_comm, "pynccl_comm", None)
         if tp_comm is None or tp_comm.disabled:
+            if torch.cuda.is_current_stream_capturing():
+                return None
             roce_comm = getattr(dev_comm, "roce_ar_comm", None)
             mesh = getattr(roce_comm, "direct_mesh", None) if roce_comm is not None else None
             if mesh is not None and not getattr(mesh, "failed", True):

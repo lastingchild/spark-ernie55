@@ -58,9 +58,8 @@ DEFRAG_BEFORE_START="${DEFRAG_BEFORE_START:-1}"
 VLLM_DISABLE_PYNCCL="${VLLM_DISABLE_PYNCCL:-1}"
 VLLM_ROCE_ALLREDUCE="${VLLM_ROCE_ALLREDUCE:-1}"
 SPARKNET_ROCE_HCA="${SPARKNET_ROCE_HCA:-${SPARKNET_ROCE_HCAS:-rocep1s0f0,roceP2p1s0f0}}"
-SPARKNET_ROCE_SUBNETS="${SPARKNET_ROCE_SUBNETS:-192.168.200.0/24,192.168.201.0/24}"
+SPARKNET_ROCE_SUBNETS="${SPARKNET_ROCE_SUBNETS:-}"
 SPARKNET_ROCE_TOPOLOGY="${SPARKNET_ROCE_TOPOLOGY:-direct}"
-SPARKNET_ROCE_GID_INDEX="${SPARKNET_ROCE_GID_INDEX:-3}"
 SPARKNET_ROCE_PROXY_CPU="${SPARKNET_ROCE_PROXY_CPU:-fast}"
 SPARKNET_ROCE_MESH_WORKER_CPU="${SPARKNET_ROCE_MESH_WORKER_CPU:-fast}"
 SPARKNET_ROCE_DIRECT_MESH_MB="${SPARKNET_ROCE_DIRECT_MESH_MB:-896}"
@@ -102,10 +101,7 @@ env_args=(
   -e "VLLM_DISABLE_PYNCCL=${VLLM_DISABLE_PYNCCL}"
   -e "VLLM_ROCE_ALLREDUCE=${VLLM_ROCE_ALLREDUCE}"
   -e "SPARKNET_ROCE_HCA=${SPARKNET_ROCE_HCA}"
-  -e "SPARKNET_ROCE_HCAS=${SPARKNET_ROCE_HCA}"
-  -e "SPARKNET_ROCE_SUBNETS=${SPARKNET_ROCE_SUBNETS}"
   -e "SPARKNET_ROCE_TOPOLOGY=${SPARKNET_ROCE_TOPOLOGY}"
-  -e "SPARKNET_ROCE_GID_INDEX=${SPARKNET_ROCE_GID_INDEX}"
   -e "SPARKNET_ROCE_PROXY_CPU=${SPARKNET_ROCE_PROXY_CPU}"
   -e "SPARKNET_ROCE_MESH_WORKER_CPU=${SPARKNET_ROCE_MESH_WORKER_CPU}"
   -e "SPARKNET_ROCE_DIRECT_MESH_MB=${SPARKNET_ROCE_DIRECT_MESH_MB}"
@@ -132,6 +128,7 @@ env_args=(
   -e NCCL_DEBUG=WARN -e NCCL_DEBUG_SUBSYS=INIT
 )
 for kv in ${EXTRA_ENV:-}; do env_args+=(-e "$kv"); done
+[ -n "${SPARKNET_ROCE_SUBNETS:-}" ] && env_args+=(-e "SPARKNET_ROCE_SUBNETS=${SPARKNET_ROCE_SUBNETS}")
 [ "${DEV_UNFREEZE:-0}" = "1" ] && env_args+=(-e VLLM_TILELANG_DEV_UNFREEZE=1)
 
 run_args=(
@@ -150,7 +147,7 @@ GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.89}"
 # 22.00 GiB (~3.02M tokens at 1M max context, 7,814 B/tok/node FP8 HCA+DSA KV),
 # reclaiming ~4.2-4.7 GiB/node combined UMA headroom alongside PyNCCL + 12-bit gate retirement.
 KV_CACHE_MAX_BYTES="${KV_CACHE_MAX_BYTES:-23622320128}"
-ERNIE_NON_KV_RSS_GIB="${ERNIE_NON_KV_RSS_GIB:-89.0}"
+ERNIE_NON_KV_RSS_GIB="${ERNIE_NON_KV_RSS_GIB:-84.0}"
 MIN_STEADY_HEADROOM_GIB="${MIN_STEADY_HEADROOM_GIB:-8.0}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-16896}"
@@ -180,7 +177,7 @@ if [ -n "${KV_OFFLOAD_DIR:-}" ]; then
   KV_OFFLOAD_POLICY="${KV_OFFLOAD_POLICY:-arc}"
   KV_OFFLOAD_STORE_THRESHOLD="${KV_OFFLOAD_STORE_THRESHOLD:-2}"
   KV_OFFLOAD_MIN_TOKENS="${KV_OFFLOAD_MIN_TOKENS:-8192}"
-  serve+=(--kv-transfer-config "{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"NVMeOffloadingSpec","spec_module_path":"vllm.models.ernie5_5.nvidia.nvme_offload","nvme_dir":"/kv-offload","nvme_bytes_to_use":${KV_OFFLOAD_NVME_BYTES},"staging_bytes":${KV_OFFLOAD_STAGING_BYTES},"n_io_threads":16,"eviction_policy":"${KV_OFFLOAD_POLICY}","store_threshold":${KV_OFFLOAD_STORE_THRESHOLD},"min_offload_tokens":${KV_OFFLOAD_MIN_TOKENS}}}")
+  serve+=(--kv-transfer-config "{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"NVMeOffloadingSpec\",\"spec_module_path\":\"vllm.models.ernie5_5.nvidia.nvme_offload\",\"nvme_dir\":\"/kv-offload\",\"nvme_bytes_to_use\":${KV_OFFLOAD_NVME_BYTES},\"staging_bytes\":${KV_OFFLOAD_STAGING_BYTES},\"n_io_threads\":16,\"eviction_policy\":\"${KV_OFFLOAD_POLICY}\",\"store_threshold\":${KV_OFFLOAD_STORE_THRESHOLD},\"min_offload_tokens\":${KV_OFFLOAD_MIN_TOKENS}}}")
 fi
 if [ "${NO_SPEC:-0}" != "1" ] && [ -n "$SPEC_CONFIG" ]; then
   serve+=(--speculative-config "$SPEC_CONFIG")
@@ -190,7 +187,8 @@ q() { printf '%q ' "$@"; }
 
 sync_memguard() {
   for node in "$HEAD" "$WORKER"; do
-    tar -C "$ROOT/scripts" -cf - memguard.sh memguard-start.sh       | ssh "$node" "mkdir -p "$MEMGUARD_DIR" && tar -xf - -C "$MEMGUARD_DIR" && chmod 755 "$MEMGUARD_DIR/memguard.sh" "$MEMGUARD_DIR/memguard-start.sh""
+    tar -C "$ROOT/scripts" -cf - memguard.sh memguard-start.sh \
+      | ssh "$node" "mkdir -p \"$MEMGUARD_DIR\" && tar -xf - -C \"$MEMGUARD_DIR\" && chmod 755 \"$MEMGUARD_DIR/memguard.sh\" \"$MEMGUARD_DIR/memguard-start.sh\""
   done
 }
 
@@ -207,7 +205,7 @@ arm_memguard() {
     wait_s="0"
     warn_gib="$MEMGUARD_WARN_GIB"
   fi
-  ssh "$node" ""$MEMGUARD_DIR/memguard-start.sh" $(printf '%q ' "$NAME" "$phase" "$gib" "$interval" "$wait_s" "$mode" "$warn_gib")"
+  ssh "$node" "\"$MEMGUARD_DIR/memguard-start.sh\" $(printf '%q ' "$NAME" "$phase" "$gib" "$interval" "$wait_s" "$mode" "$warn_gib")"
 }
 
 stop_memguard() {
@@ -318,7 +316,7 @@ case "${1:-}" in
     head_host_ip="${HEAD_HOST_IP:-$MASTER}"
     worker_host_ip="${WORKER_HOST_IP:-${WORKER_SYNC_IP:-}}"
     if [ -z "$worker_host_ip" ]; then
-      worker_host_ip="$(ssh "$WORKER" "ip -4 route get $(printf '%q' "$MASTER") 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i=="src"){print \$(i+1); exit}}'")"
+      worker_host_ip="$(ssh "$WORKER" "ip -4 route get $(printf '%q' "$MASTER") 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i==\"src\"){print \$(i+1); exit}}'")"
     fi
     worker_env_args=("${env_args[@]}")
     [ -n "$worker_host_ip" ] && worker_env_args+=(-e "VLLM_HOST_IP=$worker_host_ip")
