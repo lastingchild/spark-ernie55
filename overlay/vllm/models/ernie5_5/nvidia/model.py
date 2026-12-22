@@ -839,7 +839,13 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
             )
 
         weights = ((name, w) for name, w in weights if is_target(name))
-        return load_ernie5_5_weights(self, weights, self.get_expert_mapping())
+        loaded = load_ernie5_5_weights(self, weights, self.get_expert_mapping())
+        from vllm.distributed import get_tp_group
+
+        tp_group = get_tp_group()
+        if tp_group.world_size > 1 and torch.distributed.is_initialized():
+            torch.distributed.barrier(group=tp_group.cpu_group)
+        return loaded
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return ernie5_5_expert_mapping(self, self.config)
