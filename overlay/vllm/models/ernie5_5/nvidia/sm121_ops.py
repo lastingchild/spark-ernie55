@@ -12,6 +12,25 @@ import torch
 
 _LOADED: Optional[bool] = None
 _ENABLED = os.environ.get("SPARK_ERNIE_SM121_OPS", "1").strip() != "0"
+_OP_CACHE: dict[str, bool] = {}
+
+EXPECTED_SM121_OPS: tuple[str, ...] = (
+    "split_sigmoid_sum",
+    "topk10_routing",
+    "fused_split_sigmoid_topk10_routing",
+    "mxfp4_markov_greedy_pairs",
+    "inv_rope_mxfp8_cast",
+    "gated_mxfp8_cast",
+    "situ_mxfp8_cast",
+    "rmsnorm_mxfp8_cast",
+    "vocab_embed_masked_bf16",
+    "rmsnorm_fp8_quant_deepgemm",
+    "situ_mul_fp8_quant_deepgemm",
+    "mhc_post_mean_bf16",
+    "roce_stage_v4",
+    "roce_copy_sys_to_gpu_v4",
+    "roce_add_sys_bf16_v4",
+)
 
 
 def ensure_sm121_ops_loaded() -> bool:
@@ -46,3 +65,13 @@ def ensure_sm121_ops_loaded() -> bool:
                 continue
     _LOADED = False
     return False
+
+
+def has_sm121_op(op_name: str) -> bool:
+    """Return True when `torch.ops.ernie55_sm121.<op_name>` is loaded and enabled."""
+    cached = _OP_CACHE.get(op_name)
+    if cached is not None:
+        return cached
+    ok = ensure_sm121_ops_loaded() and hasattr(torch.ops.ernie55_sm121, op_name)
+    _OP_CACHE[op_name] = ok
+    return ok

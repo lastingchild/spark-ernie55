@@ -856,6 +856,16 @@ class YTreeManager:
             int(vocab_start),
             PART_BLOCK=triton.next_power_of_2(num_parts),
         )
+        return self.compute_alt_cont_from_pairs(cols, tp_size, all_gather_last_fn)
+
+    def compute_alt_cont_from_pairs(
+        self,
+        cols: int,
+        tp_size: int,
+        all_gather_last_fn,
+    ) -> torch.Tensor:
+        """Select 1-step C=1 Markov continuation winners from pre-reduced `_alt_pairs[:cols]`."""
+        pairs = self._alt_pairs[:cols]
         gathered = all_gather_last_fn(pairs) if tp_size > 1 else pairs
         _alt_cont_select_kernel[(1,)](
             gathered,

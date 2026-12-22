@@ -88,16 +88,23 @@ def _situ_mxfp8_cast(
     gate_up: torch.Tensor, beta: float, linear_beta: float | None
 ):
     from vllm.models.deepseek_v4_1.tilelang.linear import empty_mxfp8
+    from .sm121_ops import has_sm121_op
 
     gu_2d = gate_up if gate_up.is_contiguous() else gate_up.contiguous()
     m, two_inter = gu_2d.shape
     inter = two_inter // 2
     assert inter % 128 == 0
-    stub = torch.empty((m, inter), dtype=gu_2d.dtype, device=gu_2d.device)
+    # Zero-alloc contiguous [m, inter] alias sharing gu_2d's live base pointer for provide_mxfp8.
+    stub = gu_2d.view(-1)[: m * inter].view(m, inter)
     out = empty_mxfp8(stub)
     clamp_up = linear_beta is not None and linear_beta > 0.0
     lb = float(linear_beta) if clamp_up else 1.0
     if m > 0:
+        if gu_2d.dtype == torch.bfloat16 and has_sm121_op("situ_mxfp8_cast"):
+            torch.ops.ernie55_sm121.situ_mxfp8_cast(
+                gu_2d, out.values, out.scales, float(beta), lb, bool(clamp_up)
+            )
+            return out
         sf_i32 = out.scales.view(torch.int32)
         _situ_mxfp8_cast_kernel[(m, inter // 128)](
             gu_2d,
@@ -157,11 +164,23 @@ def _rms_norm_mxfp8_cast_kernel(
 
 def _rms_norm_mxfp8_cast(x_2d: torch.Tensor, weight: torch.Tensor, eps: float):
     from vllm.models.deepseek_v4_1.tilelang.linear import empty_mxfp8
+    from .sm121_ops import has_sm121_op
 
     x_c = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
     m, h = x_c.shape
     out = empty_mxfp8(x_c)
     if m > 0:
+        if (
+            h in (1024, 2048, 4096)
+            and x_c.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and weight.is_contiguous()
+            and has_sm121_op("rmsnorm_mxfp8_cast")
+        ):
+            torch.ops.ernie55_sm121.rmsnorm_mxfp8_cast(
+                x_c, weight, out.values, out.scales, float(eps)
+            )
+            return out
         sf_i32 = out.scales.view(torch.int32)
         _rms_norm_mxfp8_cast_kernel[(m,)](
             x_c,

@@ -728,6 +728,19 @@ class DSparkSpeculator(DFlashSpeculator):
                         pairs,
                         top2=use_top2,
                     )
+                elif (
+                    getattr(self.model, "fuses_sm121_mxfp4_markov_greedy", False)
+                    and base_logits is not None
+                    and base_logits.dtype == torch.bfloat16
+                ):
+                    self.model.sm121_mxfp4_markov_greedy_pairs_local(
+                        markov_embed,
+                        base_logits[:, i, :shard_vocab],
+                        pairs,
+                        self._greedy_partial_values,
+                        self._greedy_partial_indices,
+                        top2=use_top2,
+                    )
                 elif self.model.fuses_markov_greedy and (
                     not can_unfuse_markov
                     or _use_fused_markov_greedy_step(tp_size, i, num_reqs)
@@ -1005,6 +1018,38 @@ class DSparkSpeculator(DFlashSpeculator):
         alt_embed = self.model.markov_embed(ru_toks)
         local_head = getattr(self.model, "supports_local_draft_argmax", lambda: False)()
         vocab_parallel = self._vocab_parallel_greedy(local_head)
+        if (
+            vocab_parallel
+            and getattr(self.model, "fuses_sm121_mxfp4_markov_greedy", False)
+            and base.dtype == torch.bfloat16
+            and hasattr(ytree_mgr, "compute_alt_cont_from_pairs")
+        ):
+            _, shard_vocab = self.model.draft_vocab_shard
+            num_parts = (int(shard_vocab) + 2047) // 2048
+            pvals = self._greedy_partial_values
+            pidxs = self._greedy_partial_indices
+            if min(pvals.numel(), pidxs.numel()) < cols * num_parts:
+                alt_scratch = getattr(self, "_ytree_alt_partial_scratch", None)
+                if alt_scratch is None or alt_scratch[0].numel() < cols * num_parts:
+                    alt_scratch = (
+                        torch.empty((cols, num_parts), dtype=torch.float32, device=base.device),
+                        torch.empty((cols, num_parts), dtype=torch.int32, device=base.device),
+                    )
+                    self._ytree_alt_partial_scratch = alt_scratch
+                pvals, pidxs = alt_scratch
+            self.model.sm121_mxfp4_markov_greedy_pairs_local(
+                alt_embed,
+                base[0, 1 : 1 + cols, :shard_vocab],
+                ytree_mgr._alt_pairs[:cols],
+                pvals,
+                pidxs,
+                top2=False,
+            )
+            return ytree_mgr.compute_alt_cont_from_pairs(
+                cols,
+                get_tensor_model_parallel_world_size(),
+                lambda t: tensor_model_parallel_all_gather(t, dim=-1),
+            )
         if vocab_parallel and hasattr(self.model, "markov_bias_local"):
             vocab_start, shard_vocab = self.model.draft_vocab_shard
             bias = self.model.markov_bias_local(alt_embed)[:, :shard_vocab]

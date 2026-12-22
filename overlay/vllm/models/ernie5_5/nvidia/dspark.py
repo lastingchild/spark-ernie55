@@ -1069,6 +1069,48 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
             and hasattr(w2, "mxfp4_in_features")
         )
 
+    @property
+    def fuses_sm121_mxfp4_markov_greedy(self) -> bool:
+        from .sm121_ops import has_sm121_op
+
+        w2 = self.model.markov_head.markov_w2
+        processor = self.logits_processor
+        return (
+            has_sm121_op("mxfp4_markov_greedy_pairs")
+            and processor.scale == 1.0
+            and processor.soft_cap is None
+            and getattr(w2, "mxfp4_in_features", 0) == 256
+            and getattr(w2, "tilelang_vocab_dtype", torch.bfloat16) == torch.bfloat16
+            and processor.head_dtype in (None, torch.bfloat16)
+        )
+
+    def sm121_mxfp4_markov_greedy_pairs_local(
+        self,
+        markov_embed: torch.Tensor,
+        base_logits: torch.Tensor,
+        pairs: torch.Tensor,
+        partial_values: torch.Tensor,
+        partial_indices: torch.Tensor,
+        *,
+        top2: bool = False,
+    ) -> None:
+        w2 = self.model.markov_head.markov_w2
+        vocab_start, shard_vocab = self.draft_vocab_shard
+        x = markov_embed if markov_embed.stride(-1) == 1 else markov_embed.contiguous()
+        b = base_logits if base_logits.stride(-1) == 1 else base_logits.contiguous()
+        torch.ops.ernie55_sm121.mxfp4_markov_greedy_pairs(
+            x,
+            w2.weight,
+            w2.weight_scale,
+            b,
+            int(shard_vocab),
+            int(vocab_start),
+            bool(top2),
+            partial_values,
+            partial_indices,
+            pairs,
+        )
+
     def markov_greedy_pairs_local(
         self,
         markov_embed: torch.Tensor,

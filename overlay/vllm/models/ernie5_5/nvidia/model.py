@@ -461,11 +461,16 @@ def _mhc_post_mean_triton(
         or h % 256 != 0
     ):
         return mhc_post_tilelang(x, residual, post_mix, comb_mix).mean(dim=1)
+    from .sm121_ops import has_sm121_op
+
     r_c = residual if residual.stride(-1) == 1 else residual.contiguous()
     pm_c = post_mix.contiguous()
     cm_c = comb_mix.contiguous()
     out = torch.empty((m, h), dtype=torch.bfloat16, device=x.device)
     if m > 0:
+        if x.stride(-1) == 1 and has_sm121_op("mhc_post_mean_bf16"):
+            torch.ops.ernie55_sm121.mhc_post_mean_bf16(x, r_c, pm_c, cm_c, out)
+            return out
         _mhc_post_mean_kernel[(m, h // 256)](
             x,
             r_c,

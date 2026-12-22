@@ -1774,6 +1774,21 @@ def _run_inv_rope_mxfp8_cast(
     width = num_heads * head_dim
     if head_dim == 512 and nope_dim == 448 and rope_dim == 64:
         if num_tokens > 0:
+            from .sm121_ops import has_sm121_op
+
+            if (
+                o.dtype == torch.bfloat16
+                and o.stride(2) == 1
+                and positions.is_contiguous()
+                and positions.dtype in (torch.int32, torch.int64)
+                and cos_sin_cache.dtype in (torch.float32, torch.bfloat16)
+                and cos_sin_cache.stride(-1) == 1
+                and has_sm121_op("inv_rope_mxfp8_cast")
+            ):
+                torch.ops.ernie55_sm121.inv_rope_mxfp8_cast(
+                    o, positions, cos_sin_cache, xq, xsf
+                )
+                return
             sf_i32 = xsf.view(torch.int32)
             _inv_rope_mxfp8_cast_kernel[(num_tokens, num_heads)](
                 o,
@@ -1979,6 +1994,17 @@ def _gated_mxfp8_cast(
     assert k % 128 == 0
     out = empty_mxfp8(z_2d)
     if m > 0:
+        from .sm121_ops import has_sm121_op
+
+        if (
+            z_2d.dtype == torch.bfloat16
+            and g_2d.dtype == torch.bfloat16
+            and has_sm121_op("gated_mxfp8_cast")
+        ):
+            torch.ops.ernie55_sm121.gated_mxfp8_cast(
+                z_2d, g_2d, out.values, out.scales, bool(apply_sigmoid)
+            )
+            return out
         sf_i32 = out.scales.view(torch.int32)
         _gated_mxfp8_cast_kernel[(m, k // 128)](
             z_2d,

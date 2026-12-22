@@ -186,8 +186,64 @@ def stage_gpu_to_send_slot(src: torch.Tensor, send_addr: int, nbytes: int) -> No
     """Coalesced 16-byte v4.u32 copy from GPU buffer into pinned RDMA send_slot."""
     n_packs = nbytes // 16
     if n_packs > 0:
+        from .sm121_ops import has_sm121_op
+
+        if (
+            src.is_contiguous()
+            and (src.data_ptr() & 15) == 0
+            and (send_addr & 15) == 0
+            and has_sm121_op("roce_stage_v4")
+        ):
+            torch.ops.ernie55_sm121.roce_stage_v4(src, int(send_addr), int(n_packs))
+            return
         _stage_v4_ptx_kernel[(triton.cdiv(n_packs, 512),)](
             src, send_addr, n_packs, BLOCK=512, num_warps=8
+        )
+
+
+def copy_recv_slot_into_gpu(recv_addr: int, dst: torch.Tensor, n_packs: int) -> None:
+    """Coalesced 16-byte system-scope v4.u32 copy from NIC recv_slot into preallocated GPU dst."""
+    if n_packs > 0:
+        from .sm121_ops import has_sm121_op
+
+        if (
+            dst.is_contiguous()
+            and (dst.data_ptr() & 15) == 0
+            and (recv_addr & 15) == 0
+            and has_sm121_op("roce_copy_sys_to_gpu_v4")
+        ):
+            torch.ops.ernie55_sm121.roce_copy_sys_to_gpu_v4(
+                int(recv_addr), dst, int(n_packs)
+            )
+            return
+        _copy_sys_to_gpu_v4_kernel[(triton.cdiv(n_packs, 512),)](
+            recv_addr, dst, n_packs, BLOCK=512, num_warps=8
+        )
+
+
+def add_recv_slot_bf16_into_gpu(
+    mine: torch.Tensor, recv_addr: int, out: torch.Tensor, n_packs: int
+) -> None:
+    """Coalesced 16-byte system-scope BF16x2 vector sum of `mine` + NIC `recv_slot` into `out`."""
+    if n_packs > 0:
+        from .sm121_ops import has_sm121_op
+
+        if (
+            mine.is_contiguous()
+            and out.is_contiguous()
+            and mine.dtype == torch.bfloat16
+            and out.dtype == torch.bfloat16
+            and (mine.data_ptr() & 15) == 0
+            and (out.data_ptr() & 15) == 0
+            and (recv_addr & 15) == 0
+            and has_sm121_op("roce_add_sys_bf16_v4")
+        ):
+            torch.ops.ernie55_sm121.roce_add_sys_bf16_v4(
+                mine, int(recv_addr), out, int(n_packs)
+            )
+            return
+        _add_v4_bf16_kernel[(triton.cdiv(n_packs, 512),)](
+            mine, recv_addr, out, n_packs, BLOCK=512, num_warps=8
         )
 
 
@@ -197,10 +253,7 @@ def copy_recv_slot_to_gpu(
     """Coalesced 16-byte system-scope v4.u32 copy from NIC recv_slot to GPU scratch."""
     dst = get_vha_gpu_scratch(scratch_idx, nbytes, device)
     n_packs = nbytes // 16
-    if n_packs > 0:
-        _copy_sys_to_gpu_v4_kernel[(triton.cdiv(n_packs, 512),)](
-            recv_addr, dst, n_packs, BLOCK=512, num_warps=8
-        )
+    copy_recv_slot_into_gpu(recv_addr, dst, n_packs)
     return dst
 
 
@@ -1103,6 +1156,19 @@ def rmsnorm_fp8_quant_deepgemm(
     q_out = torch.empty((m, h), dtype=torch.float8_e4m3fn, device=x.device)
     s_out = _alloc_tma_scale(m, s_cols, x.device)
     if m > 0:
+        from .sm121_ops import has_sm121_op
+
+        if (
+            h in (512, 1024, 2048, 4096)
+            and x.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and weight.is_contiguous()
+            and has_sm121_op("rmsnorm_fp8_quant_deepgemm")
+        ):
+            torch.ops.ernie55_sm121.rmsnorm_fp8_quant_deepgemm(
+                x, weight, q_out, s_out, float(eps)
+            )
+            return q_out, s_out
         _rmsnorm_fp8_quant_kernel[(m,)](
             x,
             weight,
@@ -1533,6 +1599,13 @@ def situ_mul_fp8_quant_deepgemm(
     clamp_up = linear_beta is not None and linear_beta > 0.0
     lb = float(linear_beta) if clamp_up else 1.0
     if m > 0:
+        from .sm121_ops import has_sm121_op
+
+        if gu.dtype == torch.bfloat16 and has_sm121_op("situ_mul_fp8_quant_deepgemm"):
+            torch.ops.ernie55_sm121.situ_mul_fp8_quant_deepgemm(
+                gu, q_out, s_out, float(beta), lb, bool(clamp_up)
+            )
+            return q_out, s_out
         _situ_mul_fp8_quant_kernel[(m,)](
             gu,
             q_out,
@@ -1781,14 +1854,7 @@ class ErnieSPRows:
                     peer_rows = L
                 ch.wait_op(seq)
                 peer_packs = (peer_rows * row_elems * 2) // 16
-                if peer_packs > 0:
-                    _copy_sys_to_gpu_v4_kernel[(triton.cdiv(peer_packs, 512),)](
-                        recv_addr,
-                        peer_dst,
-                        peer_packs,
-                        BLOCK=512,
-                        num_warps=8,
-                    )
+                copy_recv_slot_into_gpu(recv_addr, peer_dst, peer_packs)
                 return out
         return tensor_model_parallel_all_gather(x.contiguous(), dim=0)[: self.num_tokens]
 
@@ -1803,6 +1869,9 @@ class ErnieSPRows:
             or input_ids.ndim != 1
         ):
             return self.slice_local(embed(input_ids))
+        from .sm121_ops import has_sm121_op
+
+        si = getattr(embed, "shard_indices", None)
         if getattr(embed, "use_fused_embedding", False):
             local = torch.empty(
                 (self.num_tokens, embed.embedding_dim),
@@ -1810,12 +1879,36 @@ class ErnieSPRows:
                 device=embed.weight.device,
             )
             embed._fused_embedding(input_ids, out=local)
+        elif (
+            si is not None
+            and si.num_added_elements == 0
+            and getattr(embed, "weight", None) is not None
+            and embed.weight.dtype == torch.bfloat16
+            and embed.weight.is_contiguous()
+            and (embed.embedding_dim & 7) == 0
+            and input_ids.is_contiguous()
+            and input_ids.dtype in (torch.int32, torch.int64)
+            and has_sm121_op("vocab_embed_masked_bf16")
+        ):
+            local = torch.empty(
+                (self.num_tokens, embed.embedding_dim),
+                dtype=torch.bfloat16,
+                device=embed.weight.device,
+            )
+            torch.ops.ernie55_sm121.vocab_embed_masked_bf16(
+                input_ids,
+                embed.weight,
+                local,
+                int(si.org_vocab_start_index),
+                int(si.org_vocab_end_index),
+                int(min(input_ids.numel(), self.num_tokens)),
+            )
         else:
             from vllm.model_executor.layers.vocab_parallel_embedding import (
                 get_masked_input_and_mask,
             )
 
-            si = embed.shard_indices
+            assert si is not None
             masked_input, input_mask = get_masked_input_and_mask(
                 input_ids,
                 si.org_vocab_start_index,
@@ -2313,14 +2406,7 @@ class ErnieSPRows:
         assert ch is not None
         ch.wait_op(h.seq)
         peer_packs = h.peer_nbytes // 16
-        if peer_packs > 0:
-            _copy_sys_to_gpu_v4_kernel[(triton.cdiv(peer_packs, 512),)](
-                h.recv_addr,
-                h.peer_dst,
-                peer_packs,
-                BLOCK=512,
-                num_warps=8,
-            )
+        copy_recv_slot_into_gpu(h.recv_addr, h.peer_dst, peer_packs)
 
     def stash_shared_dbo(
         self,
@@ -2484,9 +2570,7 @@ class ErnieSPRows:
             (L, *mine_rt.shape[1:]), dtype=mine_rt.dtype, device=dev
         )
         rt_my_packs = rt_my_nbytes // 16
-        _add_v4_bf16_kernel[(triton.cdiv(rt_my_packs, 512),)](
-            mine_rt, recv_rt_addr, out_rt, rt_my_packs, BLOCK=512, num_warps=8
-        )
+        add_recv_slot_bf16_into_gpu(mine_rt, recv_rt_addr, out_rt, rt_my_packs)
         if my_rows < L:
             out_rt[my_rows:].zero_()
         return out_rt
@@ -2550,14 +2634,7 @@ class ErnieSPRows:
         if send_nbytes <= 0 or send_nbytes > ch.slot_bytes or my_nbytes > ch.slot_bytes:
             return False
         seq, send_addr, recv_addr = ch.begin_op(send_nbytes)
-        send_packs = send_nbytes // 16
-        _stage_v4_ptx_kernel[(triton.cdiv(send_packs, 512),)](
-            send_c,
-            send_addr,
-            send_packs,
-            BLOCK=512,
-            num_warps=8,
-        )
+        stage_gpu_to_send_slot(send_c, send_addr, send_nbytes)
         ch.ring_doorbell(seq, send_nbytes)
         ch.stashed_shared_rs = AsyncRSHandle(
             seq=seq,
@@ -2691,14 +2768,7 @@ class ErnieSPRows:
         mine = xc[:L] if self.rank == 0 else xc[L:T]
         send = xc[L:T] if self.rank == 0 else xc[:L]
         seq, send_addr, recv_addr = ch.begin_op(send_nbytes)
-        send_packs = send_nbytes // 16
-        _stage_v4_ptx_kernel[(triton.cdiv(send_packs, 512),)](
-            send,
-            send_addr,
-            send_packs,
-            BLOCK=512,
-            num_warps=8,
-        )
+        stage_gpu_to_send_slot(send, send_addr, send_nbytes)
         ch.ring_doorbell(seq, send_nbytes)
         return AsyncRSHandle(
             seq=seq,
@@ -2719,14 +2789,7 @@ class ErnieSPRows:
             device=h.mine.device,
         )
         my_packs = (h.my_rows * h.mine[0].numel() * 2) // 16
-        _add_v4_bf16_kernel[(triton.cdiv(my_packs, 512),)](
-            h.mine,
-            h.recv_addr,
-            out,
-            my_packs,
-            BLOCK=512,
-            num_warps=8,
-        )
+        add_recv_slot_bf16_into_gpu(h.mine, h.recv_addr, out, my_packs)
         if h.my_rows < h.local_rows:
             out[h.my_rows :].zero_()
         return out
@@ -2923,9 +2986,7 @@ class ErnieSPRows:
         ch.wait_op(seq)
         out = torch.empty((L, out_dim), dtype=torch.bfloat16, device=q_peer.device)
         my_packs = my_nbytes // 16
-        _add_v4_bf16_kernel[(triton.cdiv(my_packs, 512),)](
-            mine_out, recv_addr, out, my_packs, BLOCK=512, num_warps=8
-        )
+        add_recv_slot_bf16_into_gpu(mine_out, recv_addr, out, my_packs)
         if my_rows < L:
             out[my_rows:].zero_()
         return out
