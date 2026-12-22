@@ -144,10 +144,11 @@ fi
 for m in ${EXTRA_MOUNTS:-}; do run_args+=(-v "$m"); done
 
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.89}"
-# 22.00 GiB hard KV pool cap (~2.34M persistent 1M-context tokens / 2.23x @ MAX_NUM_BATCHED_TOKENS=16896
-# after reserving 2*16,896 async-scheduled unsettled SWA blocks across HCA+draft groups; ~3.0M persistent
-# tokens if KV_CACHE_MAX_BYTES=27917287424 [26 GiB] on clean-reboot hosts or MAX_NUM_BATCHED_TOKENS=8448).
-KV_CACHE_MAX_BYTES="${KV_CACHE_MAX_BYTES:-23622320128}"
+# 21.00 GiB hard KV pool cap (~2.19M persistent 1M-context tokens @ MAX_NUM_BATCHED_TOKENS=16896
+# after reserving 2*16,896 async-scheduled unsettled SWA blocks across HCA+draft groups),
+# keeping >1.0 GiB startup memguard headroom alongside DirectMesh and 12-bit packed MoE gates
+# (22.00 GiB dipped to 3.96 GiB during the 1s post-CUDA-graph dummy warmup spike under 4 GiB startup guard).
+KV_CACHE_MAX_BYTES="${KV_CACHE_MAX_BYTES:-22548578304}"
 ERNIE_NON_KV_RSS_GIB="${ERNIE_NON_KV_RSS_GIB:-84.0}"
 MIN_STEADY_HEADROOM_GIB="${MIN_STEADY_HEADROOM_GIB:-8.0}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
