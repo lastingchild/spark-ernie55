@@ -36,6 +36,7 @@ EXPECTED_SM121_OPS: tuple[str, ...] = (
     "sigmoid_mul_fp8_quant_deepgemm",
     "sp_unpack_peer_fp8_dbo",
     "dsa_sparse_mla_extend_bf16",
+    "build_moe_w2_window_tiles",
 )
 
 

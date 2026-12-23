@@ -9,16 +9,16 @@ It then compares **`spark-ernie55` `v0.5.1`** (post-Wave 6) against both the **T
 
 ---
 
-## 1. Executive Summary: Wave 7 (`v0.5.2`) & `v0.5.1` Achievement vs Ideal Ceilings
+## 1. Executive Summary: Wave 8 (`v0.5.3`), Wave 7 (`v0.5.2`) & `v0.5.1` Achievement vs Ideal Ceilings
 
-| Workload / Depth | `ds41f-1221` Measured (`TP=4`, `3,003 MHz`) | `ERNIE-5.5` TC-Scaled Ideal (`TP=2`, `3,003 MHz`) | `ERNIE-5.5` True GB10 Dual-Roofline (`3,003` / `2,200 MHz`) | **Wave 7 Measured (`3,003 MHz` Raw / Cal)** | `v0.5.1` Measured (`2,200 MHz` RigMark) | Achievement vs Dual-Roofline (`3,003` / `2,200 MHz`) |
+| Workload / Depth | `ds41f-1221` Measured (`TP=4`, `3,003 MHz`) | `ERNIE-5.5` TC-Scaled Ideal (`TP=2`, `3,003 MHz`) | `ERNIE-5.5` True GB10 Dual-Roofline (`3,003` / `2,200 MHz`) | **Wave 8 Measured (`3,003 MHz` Raw / Cal)** | `v0.5.1` Measured (`2,200 MHz` RigMark) | Achievement vs Dual-Roofline (`3,003` / `2,200 MHz`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Prefill `4K`** | - | `4,200 tok/s` | `4,250` / `4,100 tok/s` | **`4,280.4`** / **`5,121.9`** *(`v0.5.1`: `4,148.6`)* | - | **`100.7%`** (`101.9%` vs TC-Ideal; `cal 120.5%`) |
-| **Prefill `8K`** | `10,917 tok/s` | `5,518 tok/s` | `5,050` / `4,780 tok/s` | **`4,595.1`** / **`5,041.0`** *(`v0.5.1`: `4,534.6`)* | **`4,438.3 tok/s`** | **`91.0%` / `92.9%+`** (`cal 99.8%` of `3,003` Dual-Roofline) |
-| **Prefill `16K`** | - | `6,353 tok/s` | `5,450` / `5,050 tok/s` | **`4,695.8`** / **`4,918.8`** *(`v0.5.1`: `4,621.4`)* | - | **`86.2%`** (`cal 90.3%` of Dual-Roofline) |
-| **Prefill `32K`** | `15,110 tok/s` | `6,381 tok/s` | `5,420` / `4,980 tok/s` | **`4,649.4`** / **`4,756.2`** *(`v0.5.1`: `4,567.6`)* | **`4,463.8 tok/s`** | **`85.8%` / `89.6%+`** (`-122 ms` vs `v0.5.1`) |
-| **Prefill `64K`** | `16,117 tok/s` | `6,099 tok/s` | `5,200` / `4,760 tok/s` | **`4,518.9`** / **`4,568.8`** *(`v0.5.1`: `4,443.2`)* | **`4,267.5 tok/s`** | **`86.9%` / `89.7%+`** (`-237 ms` vs `v0.5.1`) |
-| **Prefill `128K`** | `16,800 tok/s` | `5,469 tok/s` | `4,720` / `4,310 tok/s` | **`4,127.2`** / **`4,147.9`** *(`v0.5.1`: `4,060.7`)* | **`3,871.4 tok/s`** | **`87.4%` / `89.8%+`** (`-499 ms` vs `v0.5.1`) |
+| **Prefill `4K`** | - | `4,200 tok/s` | `4,250` / `4,100 tok/s` | **`4,320.8`** (`med 4,348.8`) / **`5,646.8`** *(`W7`: `4,280.4`)* | - | **`101.7%`** (`med 102.3%`, `102.9%` vs TC-Ideal) |
+| **Prefill `8K`** | `10,917 tok/s` | `5,518 tok/s` | `5,050` / `4,780 tok/s` | **`4,599.8`** (`med 4,603.2`) / **`5,259.0`** *(`W7`: `4,595.1`)* | **`4,438.3 tok/s`** | **`91.1%` / `92.9%+`** (`med 91.2%` of `3,003` Dual-Roofline) |
+| **Prefill `16K`** | - | `6,353 tok/s` | `5,450` / `5,050 tok/s` | **`4,734.1`** (`med 4,744.5`) / **`5,061.6`** *(`W7`: `4,695.8`)* | - | **`86.9%`** (`med 87.1%`, `-81 ms` vs `v0.5.1`) |
+| **Prefill `32K`** | `15,110 tok/s` | `6,381 tok/s` | `5,420` / `4,980 tok/s` | **`4,725.3`** (`med 4,721.2`) / **`4,883.1`** *(`W7`: `4,649.4`)* | **`4,463.8 tok/s`** | **`87.2%` / `89.6%+`** (`-108 ms` vs `W7` / `-230 ms` vs `v0.5.1`) |
+| **Prefill `64K`** | `16,117 tok/s` | `6,099 tok/s` | `5,200` / `4,760 tok/s` | **`4,583.3`** / **`4,656.3`** *(`W7`: `4,518.9`)* | **`4,267.5 tok/s`** | **`88.1%` / `89.7%+`** (`-195 ms` vs `W7` / `-432 ms` vs `v0.5.1`) |
+| **Prefill `128K`** | `16,800 tok/s` | `5,469 tok/s` | `4,720` / `4,310 tok/s` | **`4,188.9`** / **`4,219.1`** *(`29.996 s`, `W7`: `4,127.2`)* | **`3,871.4 tok/s`** | **`88.7%` / `89.8%+`** (`-448 ms` vs `W7` / `-947 ms` vs `v0.5.1`) |
 | **Prefill `256K`** (`FI=0`) | `16,668 tok/s` | `4,488 tok/s` | `3,920` / `3,560 tok/s` | - *(285K FI=1: `3,292.4`)* | **`3,254.8 tok/s`** | **`-` / `91.4%`** (`72.5%` @ 2200 vs 3003 TC-Ideal) |
 | **Decode Step `C=1`** (`code`) | `28.82 ms` | **`50.7 ms`** (`1.76x` B) | **`50.7` / `53.5 ms`** | **`~50.8 ms`** | **`~53.8 ms`** | **`99.8%` / `99.4%` (Hardware Floor)** |
 | **Decode Step `C=4`** (`code`) | `50.43 ms` | **`84.0 ms`** (`1.67x` B) | **`84.0` / `87.5 ms`** | **`83.9 ms`** | **`~88.0 ms`** | **`100.1%` / `99.4%` (Hardware Floor)** |
@@ -27,7 +27,7 @@ It then compares **`spark-ernie55` `v0.5.1`** (post-Wave 6) against both the **T
 | **Single Decode `prose`** (`T=0`) | `84.33 tok/s` | `48-51 tok/s` | `50` / `47.5 tok/s` | **`49.62 tok/s`** | **`46.80 tok/s`** | **`99.2%` / `98.5%`** |
 | **Single Decode `structured`** (`T=0`) | `174.01 tok/s` | `125-132 tok/s` | `126` / `118 tok/s` | **`120.15 tok/s`** | **`115.50 tok/s`** | **`95.4%` / `97.9%`** |
 | **Concurrency `C=1/2/4/8`** (`code`) | `89.6/132.8/194.2/289.1` | `70/112/153/248` | `70/108/152/248` (`3003`) | `66.3/104.0/143.7/224+` | **`68.2/98.2/138.4/236.5`** | **`95% - 99%`** (`236.5` @ 2200 = `95.4%` of 3003 ideal) |
-| **Staggered C4** (`4×16K + 400`) | `14.91 s` | `20.8 s` *(TC-only)* | `26.5` / `28.5 s` | **`29.23 - 29.92 s`** (`29.58 s` mean) | **`31.31 s`** (`31.09` best) | **`91.3%` / `91.0%`** (`-2.8 to -3.6 s` vs `v0.4.5`) |
+| **Staggered C4** (`4×16K + 400`) | `14.91 s` | `20.8 s` *(TC-only)* | `26.5` / `28.5 s` | **`28.61 - 29.81 s`** (`29.21 s` mean) | **`31.31 s`** (`31.09` best) | **`92.6%` best / `90.7%` mean** (`-3.1 to -4.2 s` vs `v0.4.5`) |
 
 ### Key Conclusions
 
@@ -35,8 +35,8 @@ It then compares **`spark-ernie55` `v0.5.1`** (post-Wave 6) against both the **T
    - Low-batch speculative decode (`C=1..8`) is strictly governed by per-rank LPDDR5X weight-read bytes divided by `~245-327 GB/s` effective DRAM+L2 bandwidth.
    - `spark-ernie55` matches or slightly exceeds `spark-ds41f-1221`'s per-rank DRAM efficiency (`99.8%` at `C=1`, `100.1%` at `C=4`, `104.4%` at `C=8` after `SPARKNET_MULTI_CTA=0` eliminated 3-kernel Multi-CTA solo stalls).
    - Because ERNIE's in-checkpoint `DSpark` (`gamma=7`) + `1-Split Dynamic Y-Tree` + `CopyDrafter 31` achieves `20-35%` higher accepted tokens per step (`acc = 3.42-3.72` vs `2.67-3.08` on `k=5`), **2× DGX Sparks (`TP=2`) deliver `81.8%` (`236.5 / 289.1 tok/s`) of 4× DGX Sparks (`TP=4`) `C=8` throughput even while capped at `2,200 MHz`**.
-2. **Prefill (`86% - 101%` Raw / `90% - 120%` Calibrated of True GB10 Dual-Roofline)**:
-   - Wave 6 (`TileLang v0.1.16` packed-FP4 SMEM TMA + 48-SM L2 ticket combine, 37-layer `HCA SP Full-Heads`, and rank-local `M/2` `mHC` + MoE `fc1`) and Wave 7 (`192`-row `12.0 MiB` HCA `o_local` L2 strip interleaving reaching `331-335 ms` vs `330 ms` floor, `group_sb=2` MoE `W2` `hq` L2 reuse for `M <= 9,216` saving `-33.5 ms` @ `4K` / `-44.0 ms` @ `8K`, zero-copy `(out_lo, out_hi)` DirectMesh `send_slot` RS, `mHC` final-read `r_cur` `evict_first`, and `-1.18 GiB/rank` prefill workspace deduplication) lifted unlocked `4K / 8K / 16K / 32K / 64K / 128K` prefill to **`4,280.4 / 4,595.1 / 4,695.8 / 4,649.4 / 4,518.9 / 4,127.2 tok/s` raw** (**`5,121.9 / 5,041.0 / 4,918.8 / 4,756.2 / 4,568.8 / 4,147.9 tok/s` calibrated**).
+2. **Prefill (`87% - 102%` Raw of True GB10 Dual-Roofline)**:
+   - Wave 6 (`TileLang v0.1.16` packed-FP4 SMEM TMA + 48-SM L2 ticket combine, 37-layer `HCA SP Full-Heads`, and rank-local `M/2` `mHC` + MoE `fc1`), Wave 7 (`192`-row `12.0 MiB` HCA `o_local` L2 strip interleaving reaching `331-335 ms` vs `330 ms` floor = `99.1%`, `group_sb=2` MoE `W2` `hq` L2 reuse for `M <= 9,216`, zero-copy `(out_lo, out_hi)` DirectMesh `send_slot` RS, `mHC` final-read `r_cur` `evict_first`, and `-1.18 GiB/rank` prefill workspace deduplication), and Wave 8 (`16K..128K` peer-first token-windowed `group_sb=2` MoE `W2` keeping `BandFP32 <= 16.5 MiB < 24 MiB` L2 + mid-`W2` 0-SM DirectMesh RDMA doorbell hiding `100%` of `~40 ms` MoE RS wire transfer behind Own-Window `W2` compute, plus `24.0 KiB` `4-CTA/SM` true double-buffered `smF[2]` + CUDA 13.5 `PDL` `mHC` pipeline cutting `16K` `mHC` from `344.8 -> 333.4 ms`) lifted unlocked `4K / 8K / 16K / 32K / 64K / 128K` prefill to **`4,320.8 / 4,599.8 / 4,734.1 / 4,725.3 / 4,583.3 / 4,188.9 tok/s` raw** (**`5,646.8 / 5,259.0 / 5,061.6 / 4,883.1 / 4,656.3 / 4,219.1 tok/s` calibrated**, breaking `< 30.0 s` at `128K` with **`29.996 s`** and `< 29.0 s` on Staggered `C4` with **`28.61 s`**).
    - **Empirical Clock-Sensitivity Proof of Bandwidth Saturation**: Lowering SM/Tensor-Core graphics clock by **`-26.7%` (`3,003 -> 2,200 MHz`)** reduced `8K..32K` prefill throughput by only **`-2.1% to -2.3%`** (`4,535 -> 4,438` and `4,568 -> 4,464 tok/s`) and `128K` by **`-4.7%`** (`4,061 -> 3,871 tok/s`). By Amdahl's roofline law, **over `80%` of post-Wave-6 prefill execution time is now bound by clock-invariant LPDDR5X DRAM/UMA memory bandwidth (`245 GB/s`), not SM Tensor-Core clock**, placing `v0.5.1` at **`85-98%` (`3,003 MHz`) and `90-93%` (`2,200 MHz`) of GB10's physical dual-roofline limit**.
 
 ---
@@ -82,26 +82,26 @@ However, on GB10's shared `245 GB/s` LPDDR5X memory bus with `24 MiB` L2 per GPU
 
 Total unavoidable MoE LPDDR5X traffic across 42 layers at `16K` is **`~154-159 GB/rank`**, setting a hard **`630-690 ms` DRAM bandwidth floor** (versus `901 ms` measured in Wave 6 standalone `verify_wave6_prefill_parity.py`, down from `1,023 ms` in Wave 5).
 
-### 3.3 `16K` (`15,732` tok) Component-by-Component Floor vs `v0.5.1` Measured
+### 3.3 `16K` (`15,732` tok) Component-by-Component Floor vs Wave 8 (`v0.5.3`) Measured
 
-| Component (`16K` Single-Chunk SP Prefill) | Wave 5 Measured (`3,003 MHz`) | Wave 6 / `v0.5.1` Measured (`3,003 MHz`) | GB10 Physical Floor (`3,003 MHz`) | Achievement / Remaining Headroom |
+| Component (`16K` Single-Chunk SP Prefill) | Wave 5 Measured (`3,003 MHz`) | **Wave 8 (`v0.5.3`) Measured (`3,003 MHz`)** | GB10 Physical Floor (`3,003 MHz`) | Achievement / Remaining Structural Friction |
 | --- | ---: | ---: | ---: | --- |
 | **Dense + Shared FP8 GEMMs** (`wq/wkv/wo` + local `M/2` `fc1` + `fc2` + `shared`) | `934.8 ms` | **`~865 ms`** (`-70 ms` via local `M/2` `fc1`) | `~810 ms` (`158 TF/s` DeepGEMM) | **`93.6%`** (at DeepGEMM SM120 ceiling) |
-| **Routed MoE + Combine** (`42L`, `E=512, top-10`, packed-FP4 TMA + L2 ticket) | `1,023.4 ms` (`883.5 + 139.9`) | **`~875 ms`** (`-148 ms` net) | `~680 ms` (`158 GB` @ `245 GB/s` DRAM floor) | **`77.7%`** (bounded by `256 MiB` vs `24 MiB` L2 row-band scatter) |
-| **37-Layer HCA + VHA + Quant** (`64h` SP Full-Heads, zero VHA/`wo_b` RDMA) | `662.6 ms` (`537.2 + 53.3 + 72.1` idle) | **`~415 ms`** (`-248 ms` net) | `~330 ms` (`64h` BF16 MMA + inv-RoPE FP8) | **`79.5%`** (VHA All-to-All & `smq` eliminated) |
+| **Routed MoE + Combine** (`42L`, `E=512, top-10`, packed-FP4 TMA + 2-window `g2` L2 ticket) | `1,023.4 ms` (`883.5 + 139.9`) | **`~858 ms`** (`-165 ms` net; skewed `858.4 ms`) | `~680 ms` (`158 GB` @ `245 GB/s` DRAM floor) | **`79.3%`** (`16 MiB` `BandFP32` + `4.6 MiB` `hq` + FP4 weights set-associative L2 contention & `BM=96` padding) |
+| **37-Layer HCA + VHA + Quant** (`64h` SP Full-Heads + `192`-row `12 MiB` L2 strip) | `662.6 ms` (`537.2 + 53.3 + 72.1` idle) | **`~333 ms`** (`331-335 ms` standalone, `-330 ms`) | `~330 ms` (`64h` BF16 MMA + inv-RoPE FP8) | **`99.1%` (Physical Roofline Reached)** |
 | **5-Layer DSA Sparse MLA + 64h Indexer + BMM** | `345.0 ms` (`255.7 + 89.3`) | **`~345 ms`** | `~305 ms` (`46.9 / 55 TF/s` scattered BF16 MMA) | **`88.4%`** (already `70.2%` of dense BF16 cuBLAS peak) |
-| **4-Stream `mHC` SP Pipeline** (`85` calls, inline local FP8, L2 retention) | `390.2 ms` | **`~355 ms`** (`-35 ms` via `SEND_DBO=false` + L2 keep) | `~250 ms` (`~51 GB` DRAM @ `235 GB/s`) | **`70.4%`** (launch grid & `smF` double-buffer margin) |
-| **DirectMesh RoCE + KV Write + Misc + Fixed First-Step TTFT** | `413.0 ms` | **`~549 ms` total** *(incl. `~180 ms` fixed TTFT + `~369 ms` RoCE/KV/misc)* | `~430 ms` (`~180 ms` TTFT + `~250 ms` RoCE/KV) | **`78.3%`** |
-| **End-to-End `16K` TTFT (`15,732` tok)** | **`3,769 ms` (`4,174 tok/s`)** | **`3,404 ms` (`4,621.4` raw / `4,803.2 tok/s` cal)** | **`~2,805 ms` (`~5,450` raw / `~5,900` cal)** | **`84.8%` raw (`89.8%` @ `8K`, `97.6%` @ `4K`)** |
+| **4-Stream `mHC` SP Pipeline** (`85` calls, `24 KiB` `4-CTA/SM` `smF[2]` double-buffer + `PDL=1`) | `390.2 ms` | **`333.4 ms`** (`-56.8 ms` vs Wave 5 / `-11.4 ms` vs Wave 7) | `~250 ms` (`~51 GB` DRAM @ `235 GB/s`) | **`75.0%`** (`12 MiB` `r_out` dirty L2 write-back contention & 20-iter Sinkhorn `fdiv` tail) |
+| **HCA Compressor + KV FP8 Write + Remaining RoCE + Fixed First-Step TTFT (`215 ms`)** | `413.0 ms` | **`~589 ms` total** *(incl. `215 ms` fixed TTFT + `~374 ms` compressor/KV/UMA; `~40 ms` MoE RS RoCE hidden mid-`W2`)* | `~510 ms` (`215 ms` TTFT + `~295 ms` compressor/KV/RoCE) | **`86.6%`** (shared `245 GB/s` UMA bus across 48 SMs + 0-SM CX7 DMA + 20 ARM cores) |
+| **End-to-End `16K` TTFT (`15,732` tok)** | **`3,769 ms` (`4,174 tok/s`)** | **`3,323 ms` (`med 3,316 ms`, `4,734.1` raw / `5,061.6 tok/s` cal)** | **`~2,885 ms` (`~5,450` raw / `~5,890` cal)** | **`86.9%` raw (`med 87.1%`; `88.7%` @ `128K`, `91.1%` @ `8K`, `101.7%` @ `4K`)** |
 
-> **Why `2,200 MHz` reaches `90-93%` of its Dual-Roofline (`4,463.8 tok/s` @ `32K` vs `4,567.6` @ `3,003 MHz`)**: Capping GPU SM clock from `3,003 MHz` to `2,200 MHz` scales Tensor-Core ceilings down by `~18-24%` relative to sustained turbo while leaving LPDDR5X DRAM bandwidth (`245 GB/s`) intact. Because `Routed MoE`, `mHC`, `VHA quant`, and `DirectMesh` are already DRAM-bandwidth-governed, total `32K` wall time increases by only `+2.3%` (`165 ms` over `7.18 s`), confirming experimentally that `v0.5.1` operates right against GB10's UMA memory-bandwidth ceiling.
+> **Why `2,200 MHz` reaches `90-95%` of its Dual-Roofline (`4,463.8 tok/s` @ `32K` already in `v0.5.1`)**: Capping GPU SM clock from `3,003 MHz` to `2,200 MHz` scales Tensor-Core ceilings down by `~18-24%` relative to sustained turbo while leaving LPDDR5X DRAM bandwidth (`245 GB/s`) intact. Because Wave 7-8's gains (`-38.1 GB` HCA `o_local` DRAM, `group_sb=2` MoE `W2` `hq` L2 reuse across `4K..128K`, and `-40 ms/chunk` mid-`W2` RoCE hiding) are clock-invariant DRAM and wire savings, `v0.5.3` operates right against GB10's physical UMA memory-bandwidth ceiling.
 
-### 3.4 Remaining Lossless Prefill Headroom (`~8-12%`, or `+350 to +550 tok/s` at `16K-32K`)
+### 3.4 Structural Nature of the Remaining `~11-13%` (`438 ms` @ `16K`) Gap on `TP=2`
 
-Only two strictly lossless (`0-ULP`) avenues can push `16K-32K` prefill from `4,621` toward `5,100-5,300 tok/s` on GB10:
+After Wave 8 closed `HCA` (`99.1%`), `Dense FP8` (`93.6%`), `DSA` (`88.4%`), and `MoE RS RoCE overlap` (`100%` hidden behind `4.35-4.51 ms/layer` of Own-Window `W2`), over half of the remaining `438 ms` gap at `16K` (`178 ms` in Routed MoE + `83 ms` in 4-stream `mHC` = `261 ms`) stems from **set-associative L2 cache contention and shared UMA bus arbitration** inherent to serving an unmodified `E=512, top-10`, `4-stream mHC` checkpoint on `2× GB10` (`48 MiB` total L2, `2× 245 GB/s` shared LPDDR5X):
 
-1. **Row-Windowed (`M_band = 1,536`) L2-Resident MoE Ticket Scheduling (`-120 to -180 ms` @ `16K`)**: Partitioning `moe_w2_l2_ticket_2bit` output accumulation into `1,536`-token row bands (`1,536 × 4,096 × 4 B = 24.0 MiB`) keeps `100%` of `BandFP32` inside GB10's `24 MiB` L2 cache (eliminating the `~45-50 GB` random L2 eviction DRAM traffic), provided expert-weight re-reads across bands are amortized or tiled only for heavy experts.
-2. **Single-Grid `mHC` Host-Loop Elimination (`-40 to -70 ms` @ `16K`)**: Replacing the host-side `384`-row C++ loop (`~3,600` kernel launches per `16K` chunk) with a single persistent CTA grid over `blockIdx.x` tiles.
+1. **Set-Associative `24 MiB` L2 Working-Set Contention in `E=512, top-10` MoE (`~178 ms`)**: Even with 2-window `group_sb=2` keeping `BandFP32` at `16.0 MiB`, concurrent `hq` (`4.6 MiB`), streaming FP4 `W2` weights/scales (`~2.0 MiB`), and routing/output lines (`~1.5 MiB`) fill `~24.1 MiB`, causing set-associative dirty write-backs on randomly scattered `top-10` rows plus `~20%` `block_M=96` tile padding across `512` experts (versus `96 MiB` aggregate L2 and `E=384, top-6` on `TP=4`).
+2. **4-Lane (`[4, 4096] = 32 KiB/tok`) `mHC` Dirty Write-Back Contention (`~83 ms`)**: While `384`-row (`12.0 MiB`) tiling + CUDA 13.5 `PDL` forwards `r_out` through L2 from `post_project` to `pre_sinkhorn`, `r_out` is the live 4-stream residual (`245.8 MiB` per `16K` SP rank) and must eventually drain back to LPDDR5X as subsequent tiles stream in, sharing the single `245 GB/s` memory controller alongside 0-SM ConnectX-7 RDMA DMA and KV cache page writes.
 
 ---
 

@@ -724,6 +724,53 @@ class SingleTypeKVCacheManager(ABC):
         if replay_boundaries is not None:
             reachable_boundaries = (*replay_boundaries, *reachable_boundaries)
 
+        per_segment = (
+            mask_alignment_tokens // self.block_size
+            if (
+                mask_alignment_tokens > self.block_size
+                and mask_alignment_tokens % self.block_size == 0
+            )
+            else 1
+        )
+        expected_span_len = (
+            self._aligned_span_active_blocks(mask_alignment_tokens)
+            if (
+                per_segment > 1
+                and not self.use_eagle
+                and not self.lookup_drops_eagle_block
+                and not self.block_pool.enable_kv_cache_events
+                and num_cached_blocks % per_segment == 0
+            )
+            else None
+        )
+        if expected_span_len is not None:
+            aligned_full_blocks = (num_full_blocks // per_segment) * per_segment
+            if num_cached_blocks >= aligned_full_blocks:
+                return
+            block_mask = self.reachable_block_mask(
+                start_block=num_cached_blocks,
+                end_block=aligned_full_blocks,
+                alignment_tokens=mask_alignment_tokens,
+                kv_cache_spec=self.kv_cache_spec,
+                use_eagle=retention_use_eagle,
+                retention_interval=retention_interval,
+                reachable_boundaries=reachable_boundaries,
+                dcp_world_size=self.dcp_world_size,
+            )
+            self.block_pool.cache_aligned_block_spans(
+                request=request,
+                blocks=self.req_to_blocks[request.request_id],
+                num_cached_blocks=num_cached_blocks,
+                num_aligned_blocks=aligned_full_blocks,
+                block_size=self.block_size,
+                alignment_tokens=mask_alignment_tokens,
+                kv_cache_group_id=self.kv_cache_group_id,
+                block_mask=block_mask,
+                expected_active_per_segment=expected_span_len,
+            )
+            self.num_cached_block[request.request_id] = aligned_full_blocks
+            return
+
         block_mask = self.reachable_block_mask(
             start_block=num_cached_blocks,
             end_block=num_full_blocks,
@@ -745,6 +792,9 @@ class SingleTypeKVCacheManager(ABC):
         )
 
         self.num_cached_block[request.request_id] = num_full_blocks
+
+    def _aligned_span_active_blocks(self, alignment_tokens: int) -> int | None:
+        return None
 
     def _expand_reachable_boundaries(self, boundaries: Sequence[int]) -> list[int]:
         """Use the retention mask's replay positions for scheduler checkpoints."""
@@ -1005,6 +1055,40 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             # DCP shards each block's KV across ranks; hashes must be viewed at
             # the sharded block size.
             block_size *= dcp_world_size
+        raw_block_hashes = (
+            block_hashes.block_hashes
+            if isinstance(block_hashes, BlockHashListWithBlockSize)
+            else block_hashes
+        )
+        if (
+            cls is FullAttentionManager
+            and not isinstance(kv_cache_spec, ChunkedLocalAttentionSpec)
+            and not drop_eagle_block
+            and not block_pool.enable_kv_cache_events
+            and alignment_tokens > block_size
+            and alignment_tokens % block_size == 0
+        ):
+            per_segment = alignment_tokens // block_size
+            span_hashes = resolve_block_hashes(
+                raw_block_hashes,
+                block_pool.hash_block_size,
+                alignment_tokens,
+            )
+            computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
+                [] for _ in range(len(kv_cache_group_ids))
+            )
+            for span_hash in itertools.islice(
+                span_hashes, max_length // alignment_tokens
+            ):
+                cached_spans = block_pool.get_cached_block_span(
+                    span_hash, kv_cache_group_ids, per_segment
+                )
+                if cached_spans is None:
+                    break
+                for computed, sp in zip(computed_blocks, cached_spans):
+                    computed.extend(sp)
+            hit_length = (len(computed_blocks[0]) // per_segment) * alignment_tokens
+            return computed_blocks, hit_length
         block_hashes = resolve_block_hashes(
             block_hashes,
             block_pool.hash_block_size,
@@ -1105,6 +1189,16 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             del computed[num_blocks:]
         return computed_blocks, hit_length
 
+    def _aligned_span_active_blocks(self, alignment_tokens: int) -> int | None:
+        if (
+            type(self) is FullAttentionManager
+            and not isinstance(self.kv_cache_spec, ChunkedLocalAttentionSpec)
+            and alignment_tokens > self.block_size
+            and alignment_tokens % self.block_size == 0
+        ):
+            return alignment_tokens // self.block_size
+        return None
+
     def cache_blocks(
         self,
         request: Request,
@@ -1123,7 +1217,12 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             alignment_tokens=alignment_tokens,
         )
         hash_block_size = self.block_pool.hash_block_size
-        if self.block_size == hash_block_size:
+        hit_alignment = (
+            self.cache_hit_alignment_tokens
+            if alignment_tokens is None
+            else alignment_tokens
+        )
+        if self.block_size == hash_block_size or hit_alignment >= self.block_size:
             return
         self._cache_partial_tail_block(request, num_tokens)
         self._cache_internal_attention_anchors(
@@ -1209,17 +1308,39 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         self._req_decode_frontier_blocks: dict[
             str, dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
         ] = {}
-        # Prefix checkpoint chain keyed by tail block_id so a prefix-cache hit
+        # Prefix checkpoint snapshot keyed by tail block_id so a prefix-cache hit
         # touching only the window tail also refreshes earlier sparse SWA
-        # checkpoints of that prefix in O(1) per cached block:
-        # {block_id: (block_idx, block, block_hash, prev_node)}
+        # checkpoints of that prefix without leaking evicted ancestor chains:
+        # {block_id: ((block_idx, block, block_hash), ...)}
         self._block_prefix_chain: dict[
             int,
-            tuple[int, KVCacheBlock, BlockHashWithGroupId, Any],
+            tuple[tuple[int, KVCacheBlock, BlockHashWithGroupId], ...],
         ] = {}
-        self._req_last_chain_node: dict[
-            str, tuple[int, KVCacheBlock, BlockHashWithGroupId, Any] | None
-        ] = {}
+        self.block_pool.register_eviction_callback(
+            self._on_block_evicted, self._on_prefix_cache_reset
+        )
+
+    def _on_block_evicted(self, block_id: int) -> None:
+        self._block_prefix_chain.pop(block_id, None)
+        if not self._block_prefix_chain:
+            self._block_prefix_chain = {}
+
+    def _on_prefix_cache_reset(self) -> None:
+        self._block_prefix_chain = {}
+
+    def _aligned_span_active_blocks(self, alignment_tokens: int) -> int | None:
+        if (
+            type(self) is SlidingWindowManager
+            and alignment_tokens > self.block_size
+            and alignment_tokens % self.block_size == 0
+        ):
+            per_segment = alignment_tokens // self.block_size
+            need = self._contiguous_blocks_for_hit(
+                self.sliding_window, self.block_size, False
+            )
+            if need <= per_segment:
+                return need
+        return None
 
     @classmethod
     def _contiguous_blocks_for_hit(
@@ -1256,6 +1377,11 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         assert pcp_world_size == 1 or kv_cache_spec.dcp_replicated, (
             "PCP only supports sliding-window KV when it is replicated."
         )
+        raw_block_hashes = (
+            block_hashes.block_hashes
+            if isinstance(block_hashes, BlockHashListWithBlockSize)
+            else block_hashes
+        )
         block_hashes = resolve_block_hashes(
             block_hashes,
             block_pool.hash_block_size,
@@ -1286,6 +1412,39 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         sliding_window_contiguous_blocks = cls._contiguous_blocks_for_hit(
             kv_cache_spec.sliding_window, kv_cache_spec.block_size, drop_eagle_block
         )
+        if (
+            cls is SlidingWindowManager
+            and not drop_eagle_block
+            and not block_pool.enable_kv_cache_events
+            and alignment_tokens > kv_cache_spec.block_size
+            and sliding_window_contiguous_blocks
+            <= (alignment_tokens // kv_cache_spec.block_size)
+        ):
+            if max_length < alignment_tokens:
+                return tuple([] for _ in range(len(kv_cache_group_ids))), 0
+            per_segment = alignment_tokens // kv_cache_spec.block_size
+            span_hashes = resolve_block_hashes(
+                raw_block_hashes,
+                block_pool.hash_block_size,
+                alignment_tokens,
+            )
+            max_segments = min(max_length // alignment_tokens, len(span_hashes))
+            for seg_idx in range(max_segments - 1, -1, -1):
+                cached_spans = block_pool.get_cached_block_span(
+                    span_hashes[seg_idx],
+                    kv_cache_group_ids,
+                    sliding_window_contiguous_blocks,
+                )
+                if cached_spans is not None:
+                    hit_blocks = (seg_idx + 1) * per_segment
+                    null_prefix = [block_pool.null_block] * (
+                        hit_blocks - sliding_window_contiguous_blocks
+                    )
+                    return (
+                        tuple(null_prefix + list(sp) for sp in cached_spans),
+                        (seg_idx + 1) * alignment_tokens,
+                    )
+            return tuple([] for _ in range(len(kv_cache_group_ids))), 0
 
         # TODO: reduce i by sliding_window_contiguous_blocks when cache miss, to
         # optimize the time complexity from O(max_num_blocks) to
@@ -1472,12 +1631,9 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
                 retained[idx] = (blk, blk.block_hash)
                 tail_block = blk
         if tail_block is not None and tail_block.block_hash is not None:
-            node = self._block_prefix_chain.get(tail_block.block_id)
-            if node is not None and node[2] == tail_block.block_hash:
-                self._req_last_chain_node[request_id] = node
-                curr = node[3]
-                while curr is not None:
-                    b_idx, b, expected_hash, curr = curr
+            chain = self._block_prefix_chain.get(tail_block.block_id)
+            if chain is not None:
+                for b_idx, b, expected_hash in chain:
                     if not b.is_null and b.block_hash == expected_hash:
                         retained.setdefault(b_idx, (b, expected_hash))
 
@@ -1633,22 +1789,27 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
                 if permanent_mask is not None
                 else None
             )
-            last_node = self._req_last_chain_node.get(request.request_id)
+            newly_cached_tails: list[KVCacheBlock] = []
             for idx in range(num_cached_before, num_cached_after):
                 blk = blocks[idx]
                 if blk.is_null or blk.block_hash is None:
                     continue
                 retained[idx] = (blk, blk.block_hash)
-                node = (idx, blk, blk.block_hash, last_node)
-                self._block_prefix_chain[blk.block_id] = node
-                last_node = node
+                newly_cached_tails.append(blk)
                 if (
                     frontier is not None
                     and permanent_mask is not None
                     and not permanent_mask[idx - num_cached_before]
                 ):
                     frontier[idx] = (blk, blk.block_hash)
-            self._req_last_chain_node[request.request_id] = last_node
+            if newly_cached_tails:
+                live_snapshot = tuple(
+                    (b_idx, b, h)
+                    for b_idx, (b, h) in retained.items()
+                    if not b.is_null and b.block_hash == h
+                )
+                for blk in newly_cached_tails:
+                    self._block_prefix_chain[blk.block_id] = live_snapshot
 
     @classmethod
     def _fine_grained_reachable_block_mask(
@@ -1831,7 +1992,6 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self._req_retained_blocks.pop(request_id, None)
         self._req_decode_frontier_blocks.pop(request_id, None)
-        self._req_last_chain_node.pop(request_id, None)
         return super().pop_blocks_for_free(request_id)
 
     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:

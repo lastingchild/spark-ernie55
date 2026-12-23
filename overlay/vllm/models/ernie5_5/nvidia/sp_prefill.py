@@ -2838,8 +2838,8 @@ class ErnieSPRows:
             sh_recv_gpu,
         )
         if self.rank == 0:
-            return mine_rt, send_rt_view, L
-        return send_rt_view, mine_rt, L
+            return mine_rt, send_rt_view, L, True
+        return send_rt_view, mine_rt, L, False
 
     def ring_direct_l2_ticket_routed_rs(self) -> None:
         """Ring 0-SM RDMA doorbell immediately after ``moe_w2_l2_ticket_2bit`` finishes."""

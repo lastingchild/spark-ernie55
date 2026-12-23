@@ -1889,6 +1889,7 @@ def moe_w2_l2_ticket_2bit(
     block_M: int = 96,
     a_evict: str | None = "evict_first",
     group_sb: int = 1,
+    windowed: bool = False,
 ):
     """Persistent 512-thread packed-FP4 SMEM TMA W2 GEMM fused with L2-resident
     FP32 ticket-ordered combine and 2bit_narrow (+ 4-bit fallback) scale decode
@@ -1930,19 +1931,71 @@ def moe_w2_l2_ticket_2bit(
     sfb_tile_count = slabs * k_blocks
     sfb_warp_iters = tilelang.cdiv(sfb_tile_count, num_warps)
 
-    M, sh_rows, out_lo_rows, out_hi_rows, tiles, code_rows = T.dynamic(
-        "M, sh_rows, out_lo_rows, out_hi_rows, tiles, code_rows"
+    M, sh_rows, out_lo_rows, out_hi_rows, tiles, win_tiles, code_rows = T.dynamic(
+        "M, sh_rows, out_lo_rows, out_hi_rows, tiles, win_tiles, code_rows"
     )
     b_shape = (num_experts * n_slabs * k_full, slab_N, block_K)
     bt_shape = (num_experts * n_slabs, slab_N, tail // 2) if tail > 0 else None
+    chunks_per_c = c_rows // chunk_a
 
     @T.macro
-    def load_a_tile(A, A_shared, sm_tok, loaded, t, k_idx, stage_idx, gs):
+    def init_tile_routes(
+        Order,
+        SFA,
+        SFA_all,
+        sm_tok,
+        sm_slot,
+        sm_chunk_live,
+        t,
+        tok_lo,
+        tok_hi,
+        tx,
+    ):
+        if tx < n_achunks:
+            sm_chunk_live[tx] = 0
+        T.sync_threads()
+        if tx < block_M:
+            route = Order[t * block_M + tx]
+            if windowed:
+                raw_tok = route // topk
+                if (route >= 0) & (raw_tok >= tok_lo) & (raw_tok < tok_hi):
+                    sm_tok[tx] = raw_tok - tok_lo
+                    sm_slot[tx] = T.cast(route % topk, T.uint8)
+                    sm_chunk_live[tx // chunk_a] = 1
+                else:
+                    sm_tok[tx] = -1
+                    sm_slot[tx] = T.uint8(0)
+            else:
+                if route >= 0:
+                    sm_tok[tx] = route // topk
+                    sm_slot[tx] = T.cast(route % topk, T.uint8)
+                    sm_chunk_live[tx // chunk_a] = 1
+                else:
+                    sm_tok[tx] = -1
+                    sm_slot[tx] = T.uint8(0)
+        T.sync_threads()
+        for sc in T.unroll(sfa_copies):
+            sidx = sc * threads + tx
+            if sidx < sfa_total:
+                r_s = sidx // k_blocks
+                k_s = sidx % k_blocks
+                SFA_all[k_s, r_s, 0] = T.if_then_else(
+                    sm_tok[r_s] >= 0,
+                    SFA[t * block_M + r_s, k_s],
+                    T.uint32(0),
+                )
+
+    @T.macro
+    def load_a_tile(A, A_shared, sm_tok, sm_chunk_live, loaded, t, k_idx, stage_idx, gs):
         if group_sb > 1 and a_evict == "evict_first":
             if gs + 1 < group_sb:
                 if use_cond_a:
                     for ac in T.unroll(n_achunks):
-                        if (ac == 0) | (sm_tok[ac * chunk_a] >= 0):
+                        if (
+                            sm_chunk_live[ac] != 0
+                            if windowed
+                            else ((ac == 0) | (sm_tok[ac * chunk_a] >= 0))
+                        ):
                             T.tma_copy(
                                 A[
                                     t * block_M + ac * chunk_a : t * block_M
@@ -1968,7 +2021,11 @@ def moe_w2_l2_ticket_2bit(
             else:
                 if use_cond_a:
                     for ac in T.unroll(n_achunks):
-                        if (ac == 0) | (sm_tok[ac * chunk_a] >= 0):
+                        if (
+                            sm_chunk_live[ac] != 0
+                            if windowed
+                            else ((ac == 0) | (sm_tok[ac * chunk_a] >= 0))
+                        ):
                             T.tma_copy(
                                 A[
                                     t * block_M + ac * chunk_a : t * block_M
@@ -1996,7 +2053,11 @@ def moe_w2_l2_ticket_2bit(
         else:
             if use_cond_a:
                 for ac in T.unroll(n_achunks):
-                    if (ac == 0) | (sm_tok[ac * chunk_a] >= 0):
+                    if (
+                        sm_chunk_live[ac] != 0
+                        if windowed
+                        else ((ac == 0) | (sm_tok[ac * chunk_a] >= 0))
+                    ):
                         T.tma_copy(
                             A[
                                 t * block_M + ac * chunk_a : t * block_M
@@ -2074,6 +2135,7 @@ def moe_w2_l2_ticket_2bit(
         C_chunk,
         sm_tok,
         sm_slot,
+        sm_chunk_live,
         BandFP32,
         Tickets,
         Shared,
@@ -2088,7 +2150,17 @@ def moe_w2_l2_ticket_2bit(
         tx,
     ):
         for ch in T.unroll(c_chunks):
-            if (ch == 0) | (sm_tok[ch * c_rows] >= 0):
+            if (
+                (
+                    sum(
+                        sm_chunk_live[ch * chunks_per_c + k_c]
+                        for k_c in range(chunks_per_c)
+                    )
+                    > 0
+                )
+                if (windowed and use_cond_a)
+                else ((ch == 0) | (sm_tok[ch * c_rows] >= 0))
+            ):
                 if ch > 0:
                     T.sync_threads()
                 for i, j in T.Parallel(block_M, block_N):
@@ -2119,7 +2191,7 @@ def moe_w2_l2_ticket_2bit(
                 )
 
     @T.macro
-    def body(
+    def body_w2_ticket(
         A,
         SFA,
         B,
@@ -2139,6 +2211,9 @@ def moe_w2_l2_ticket_2bit(
         OutHi,
         split_row,
         has_shared,
+        WinTiles,
+        tok_lo,
+        tok_hi,
     ):
         with T.Kernel(num_sms, threads=threads) as (sm_id,):
             T.import_source(_W2_L2_TICKET_HEADER + "\n" + _TWO_BIT_NARROW_WS_HEADER)
@@ -2154,6 +2229,7 @@ def moe_w2_l2_ticket_2bit(
             C_chunk = T.alloc_shared((c_rows, c_stride), T.bfloat16)
             sm_tok = T.alloc_shared((block_M,), T.int32)
             sm_slot = T.alloc_shared((block_M,), T.uint8)
+            sm_chunk_live = T.alloc_shared((n_achunks,), T.int32)
             tile_s = T.alloc_shared((1,), T.int32)
             C_local = T.alloc_fragment((block_M, block_N), T.float32)
             loaded = T.alloc_barrier([32] * stages)
@@ -2184,31 +2260,25 @@ def moe_w2_l2_ticket_2bit(
                             T.int32,
                         )
                     T.sync_threads()
-                    t = tile_s[0]
-                    if t >= num_tiles:
+                    pop_idx = tile_s[0]
+                    if pop_idx >= num_tiles:
                         done = 1
                     else:
+                        t = WinTiles[pop_idx] if windowed else pop_idx
                         expert = TileExpert[t]
                         if expert >= 0:
-                            if tx < block_M:
-                                route = Order[t * block_M + tx]
-                                if route >= 0:
-                                    sm_tok[tx] = route // topk
-                                    sm_slot[tx] = T.cast(route % topk, T.uint8)
-                                else:
-                                    sm_tok[tx] = -1
-                                    sm_slot[tx] = T.uint8(0)
-                            T.sync_threads()
-                            for sc in T.unroll(sfa_copies):
-                                sidx = sc * threads + tx
-                                if sidx < sfa_total:
-                                    r_s = sidx // k_blocks
-                                    k_s = sidx % k_blocks
-                                    SFA_all[k_s, r_s, 0] = T.if_then_else(
-                                        sm_tok[r_s] >= 0,
-                                        SFA[t * block_M + r_s, k_s],
-                                        T.uint32(0),
-                                    )
+                            init_tile_routes(
+                                Order,
+                                SFA,
+                                SFA_all,
+                                sm_tok,
+                                sm_slot,
+                                sm_chunk_live,
+                                t,
+                                tok_lo,
+                                tok_hi,
+                                tx,
+                            )
                             nc = T.cast(Narrow[expert], T.int32)
                             is_narrow = nc & 1
                             unit_base = nc >> 1
@@ -2216,7 +2286,17 @@ def moe_w2_l2_ticket_2bit(
 
                             for gs in T.serial(group_sb):
                                 bx = mb * group_sb + gs
-                                load_a_tile(A, A_shared, sm_tok, loaded, t, 0, 0, gs)
+                                load_a_tile(
+                                    A,
+                                    A_shared,
+                                    sm_tok,
+                                    sm_chunk_live,
+                                    loaded,
+                                    t,
+                                    0,
+                                    0,
+                                    gs,
+                                )
                                 for q in T.unroll(slabs):
                                     tile0 = (
                                         expert * n_slabs + bx * slabs + q
@@ -2276,6 +2356,7 @@ def moe_w2_l2_ticket_2bit(
                                                 A,
                                                 A_shared,
                                                 sm_tok,
+                                                sm_chunk_live,
                                                 loaded,
                                                 t,
                                                 nxt,
@@ -2357,6 +2438,7 @@ def moe_w2_l2_ticket_2bit(
                                     C_chunk,
                                     sm_tok,
                                     sm_slot,
+                                    sm_chunk_live,
                                     BandFP32,
                                     Tickets,
                                     Shared,
@@ -2377,7 +2459,59 @@ def moe_w2_l2_ticket_2bit(
                                 T.sync_threads()
                 T.sync_threads()
 
-    if tail > 0:
+    if windowed:
+        assert tail == 0, "windowed moe_w2_l2_ticket_2bit requires K % block_K == 0"
+
+        @T.prim_func
+        def w2_l2_ticket_2bit(
+            A: T.Tensor((tiles * block_M, K), T.float8_e4m3fn),
+            SFA: T.Tensor((tiles * block_M, sf_words), T.uint32),
+            B: T.Tensor(b_shape, T.float4_e2m1fn),
+            SFB: T.Tensor((code_rows, slab_N // 2), T.uint16),
+            SFB8: T.Tensor((code_rows, slab_N), T.uint8),
+            Narrow: T.Tensor((num_experts,), T.uint16),
+            SFBase: T.Tensor((num_experts, N), T.uint8),
+            Order: T.Tensor((tiles * block_M,), T.int32),
+            TileExpert: T.Tensor((tiles,), T.int32),
+            NumTiles: T.Tensor((1,), T.int32),
+            Shared: T.Tensor((sh_rows, N), T.bfloat16),
+            BandFP32: T.Tensor((group_sb, M, 256), T.float32),
+            Tickets: T.Tensor((group_sb, M), T.uint32),
+            WorkCtrs: T.Tensor((macro_bands,), T.uint32),
+            Out: T.Tensor((out_lo_rows, N), T.bfloat16),
+            OutHi: T.Tensor((out_hi_rows, N), T.bfloat16),
+            split_row: T.int32,
+            has_shared: T.int32,
+            WinTiles: T.Tensor((win_tiles,), T.int32),
+            tok_lo: T.int32,
+            tok_hi: T.int32,
+        ):
+            body_w2_ticket(
+                A,
+                SFA,
+                B,
+                None,
+                SFB,
+                SFB8,
+                Narrow,
+                SFBase,
+                Order,
+                TileExpert,
+                NumTiles,
+                Shared,
+                BandFP32,
+                Tickets,
+                WorkCtrs,
+                Out,
+                OutHi,
+                split_row,
+                has_shared,
+                WinTiles,
+                tok_lo,
+                tok_hi,
+            )
+
+    elif tail > 0:
 
         @T.prim_func
         def w2_l2_ticket_2bit(
@@ -2401,7 +2535,7 @@ def moe_w2_l2_ticket_2bit(
             split_row: T.int32,
             has_shared: T.int32,
         ):
-            body(
+            body_w2_ticket(
                 A,
                 SFA,
                 B,
@@ -2421,6 +2555,9 @@ def moe_w2_l2_ticket_2bit(
                 OutHi,
                 split_row,
                 has_shared,
+                TileExpert,
+                0,
+                0,
             )
 
     else:
@@ -2446,7 +2583,7 @@ def moe_w2_l2_ticket_2bit(
             split_row: T.int32,
             has_shared: T.int32,
         ):
-            body(
+            body_w2_ticket(
                 A,
                 SFA,
                 B,
@@ -2466,6 +2603,9 @@ def moe_w2_l2_ticket_2bit(
                 OutHi,
                 split_row,
                 has_shared,
+                TileExpert,
+                0,
+                0,
             )
 
     return w2_l2_ticket_2bit
@@ -4037,6 +4177,19 @@ class MoeExpertsV41Plan:
                         a_evict="evict_first",
                         group_sb=2,
                     )
+                    if inter % FP4_TMA_K == 0:
+                        kernels["prefill_down_l2_ticket_win_g2"] = prepare.call(
+                            moe_w2_l2_ticket_2bit,
+                            num_experts,
+                            hidden,
+                            inter,
+                            topk,
+                            48,
+                            block_M,
+                            a_evict="evict_first",
+                            group_sb=2,
+                            windowed=True,
+                        )
                 if sub_b % 4 == 0 and (
                     os.environ.get("SPARK_ERNIE_MOE_W2_GROUP_SB", "auto")
                     .strip()
@@ -4168,6 +4321,20 @@ class MoeExpertsV41Plan:
             if k2 is not None:
                 return k2, 2
         return getattr(self, "prefill_down_l2_ticket", None), 1
+
+    def _ensure_l2_window_tile_buffers(self, max_tiles: int, device: torch.device):
+        stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+        key = ("win_tiles", device, stream_id)
+        entry = _L2_TICKET_STREAM_BUFFERS.get(key)
+        cap = max(max_tiles, 4096)
+        if entry is None or entry[0].shape[0] < max_tiles:
+            entry = (
+                torch.empty((cap,), dtype=torch.int32, device=device),
+                torch.empty((cap,), dtype=torch.int32, device=device),
+                torch.empty((2,), dtype=torch.int32, device=device),
+            )
+            _L2_TICKET_STREAM_BUFFERS[key] = entry
+        return entry[0][:max_tiles], entry[1][:max_tiles], entry[2]
 
     def _ensure_l2_ticket_buffers(
         self,
@@ -4396,30 +4563,137 @@ class MoeExpertsV41Plan:
         if callable(shared):
             shared = shared()
         split_targets = split_out_hook() if split_out_hook is not None else None
+        peer_first_hi = True
         if split_targets is not None:
-            out_lo, out_hi, split_row = split_targets
+            if len(split_targets) == 4:
+                out_lo, out_hi, split_row, peer_first_hi = split_targets
+            else:
+                out_lo, out_hi, split_row = split_targets
         else:
             out_lo, out_hi, split_row = out, out, rows
         has_sh = 1 if shared is not None else 0
         sh_buf = shared if shared is not None else out_lo
-        l2_ticket_kernel(
-            hq,
-            h_words,
-            *_present(down),
-            order,
-            tile_expert,
-            layout["num_tiles"],
-            sh_buf,
-            band_fp32,
-            tickets,
-            work_ctrs,
-            out_lo,
-            out_hi,
-            int(split_row),
-            int(has_sh),
+
+        win_rs_mode = (
+            os.environ.get("SPARK_ERNIE_MOE_W2_WINDOW_RS", "1").strip().lower()
         )
-        if post_w2_hook is not None:
-            post_w2_hook()
+        g2_max = int(os.environ.get("SPARK_ERNIE_MOE_W2_G2_MAX_ROWS", "9216"))
+        win_k = getattr(self, "prefill_down_l2_ticket_win_g2", None)
+        lo_rows = int(split_row)
+        hi_rows = rows - lo_rows
+        use_win_rs = (
+            win_rs_mode not in ("0", "off", "false")
+            and win_k is not None
+            and split_targets is not None
+            and lo_rows > 0
+            and hi_rows > 0
+            and (
+                win_rs_mode in ("force", "always", "2")
+                or (rows > g2_max and max(lo_rows, hi_rows) <= g2_max)
+            )
+        )
+        if use_win_rs:
+            max_t = int(tile_expert.shape[0])
+            tiles_lo, tiles_hi, win_counts = self._ensure_l2_window_tile_buffers(
+                max_t, dev
+            )
+            if hasattr(torch.ops, "ernie55_sm121") and hasattr(
+                torch.ops.ernie55_sm121, "build_moe_w2_window_tiles"
+            ):
+                torch.ops.ernie55_sm121.build_moe_w2_window_tiles(
+                    order,
+                    layout["num_tiles"],
+                    int(self.prefill_block_M),
+                    int(self.topk),
+                    lo_rows,
+                    tiles_lo,
+                    tiles_hi,
+                    win_counts,
+                )
+            else:
+                ord_2d = order.view(max_t, self.prefill_block_M)
+                valid_m = ord_2d >= 0
+                tok_2d = torch.div(ord_2d, self.topk, rounding_mode="floor")
+                nt_mask = (
+                    torch.arange(max_t, dtype=torch.int32, device=dev)
+                    < layout["num_tiles"][0]
+                )
+                has_lo_m = (valid_m & (tok_2d < lo_rows)).any(dim=1) & nt_mask
+                has_hi_m = (valid_m & (tok_2d >= lo_rows)).any(dim=1) & nt_mask
+                lo_idx = torch.nonzero(has_lo_m, as_tuple=False).flatten().to(torch.int32)
+                hi_idx = torch.nonzero(has_hi_m, as_tuple=False).flatten().to(torch.int32)
+                tiles_lo[: lo_idx.numel()].copy_(lo_idx)
+                tiles_hi[: hi_idx.numel()].copy_(hi_idx)
+                win_counts[0] = lo_idx.numel()
+                win_counts[1] = hi_idx.numel()
+
+            win_mb = (self.hidden // 256) // 2
+            down_args = _present(down)
+
+            def _run_win(
+                w_rows: int,
+                w_tiles: torch.Tensor,
+                w_cnt: torch.Tensor,
+                t_lo: int,
+                t_hi: int,
+                w_out: torch.Tensor,
+            ) -> None:
+                b_fp32, tks, w_ctrs = self._ensure_l2_ticket_buffers(
+                    w_rows, 2, win_mb, dev
+                )
+                w_ctrs.zero_()
+                w_sh = sh_buf[t_lo:t_hi] if shared is not None else w_out
+                win_k(
+                    hq,
+                    h_words,
+                    *down_args,
+                    order,
+                    tile_expert,
+                    w_cnt,
+                    w_sh,
+                    b_fp32,
+                    tks,
+                    w_ctrs,
+                    w_out,
+                    w_out,
+                    int(w_rows),
+                    int(has_sh),
+                    w_tiles,
+                    int(t_lo),
+                    int(t_hi),
+                )
+
+            if peer_first_hi:
+                _run_win(hi_rows, tiles_hi, win_counts[1:2], lo_rows, rows, out_hi)
+                if post_w2_hook is not None:
+                    post_w2_hook()
+                    post_w2_hook = None
+                _run_win(lo_rows, tiles_lo, win_counts[0:1], 0, lo_rows, out_lo)
+            else:
+                _run_win(lo_rows, tiles_lo, win_counts[0:1], 0, lo_rows, out_lo)
+                if post_w2_hook is not None:
+                    post_w2_hook()
+                    post_w2_hook = None
+                _run_win(hi_rows, tiles_hi, win_counts[1:2], lo_rows, rows, out_hi)
+        else:
+            l2_ticket_kernel(
+                hq,
+                h_words,
+                *_present(down),
+                order,
+                tile_expert,
+                layout["num_tiles"],
+                sh_buf,
+                band_fp32,
+                tickets,
+                work_ctrs,
+                out_lo,
+                out_hi,
+                int(split_row),
+                int(has_sh),
+            )
+            if post_w2_hook is not None:
+                post_w2_hook()
         if rows > 64:
             from vllm.models.ernie5_5.nvidia.l2_discard import discard_dead_l2
 
