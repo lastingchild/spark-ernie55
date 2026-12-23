@@ -24,9 +24,27 @@ PROMPTS = [
 ]
 
 
-def query(url: str, prompt: str, max_tokens: int) -> tuple[list[str], list[float], int]:
+def resolve_model(url: str, requested: str | None) -> str:
+    if requested:
+        return requested
+    try:
+        with urllib.request.urlopen(f"{url.rstrip('/')}/v1/models", timeout=10) as resp:
+            data = json.loads(resp.read()).get("data") or []
+        ids = [m["id"] for m in data if isinstance(m, dict) and m.get("id")]
+        if "ernie" in ids:
+            return "ernie"
+        if ids:
+            return ids[0]
+    except Exception:
+        pass
+    return "ernie"
+
+
+def query(
+    url: str, prompt: str, max_tokens: int, model: str = "ernie"
+) -> tuple[list[str], list[float], int]:
     body = {
-        "model": "ernie",
+        "model": model,
         "prompt": prompt,
         "temperature": 0.0,
         "max_tokens": max_tokens,
@@ -56,28 +74,30 @@ def compare(
 
 
 def run_batch(
-    url: str, items: list[tuple[str, str]], max_tokens: int
+    url: str, items: list[tuple[str, str]], max_tokens: int, model: str = "ernie"
 ) -> list[tuple[str, tuple[list[str], list[float], int]]]:
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(items)) as ex:
-        futs = [(n, ex.submit(query, url, t, max_tokens)) for n, t in items]
+        futs = [(n, ex.submit(query, url, t, max_tokens, model)) for n, t in items]
         return [(n, f.result()) for n, f in futs]
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8100")
+    ap.add_argument("--model", default="", help="Served model ID (auto-detected if omitted)")
     ap.add_argument("--quick", action="store_true", help="Skip Check 4 (160 tok)")
     args = ap.parse_args()
+    model = resolve_model(args.url, args.model)
 
     # Check 1: C=1 references at max_tokens=160 (prefix 64 used for Checks 2-3)
     ref_len = 64 if args.quick else 160
     refs = {}
     sum_pt = 0
     for name, text in PROMPTS:
-        toks, lps, pt = query(args.url, text, ref_len)
+        toks, lps, pt = query(args.url, text, ref_len, model)
         refs[name] = (toks, lps, pt)
         sum_pt += pt
-    print(f"Check 1 (C=1 refs): {len(refs)} prompts, sum_pt={sum_pt} (<=64: {sum_pt <= 64}), ref_len={ref_len}")
+    print(f"Check 1 (C=1 refs, model={model}): {len(refs)} prompts, sum_pt={sum_pt} (<=64: {sum_pt <= 64}), ref_len={ref_len}")
     assert sum_pt <= 64, f"Total prompt tokens {sum_pt} exceeds 64!"
 
     overall_pass = True
@@ -85,7 +105,7 @@ def main() -> None:
 
     # Check 2: C=2 & C=3 concurrent (max_tokens=64)
     for k in (2, 3):
-        res = run_batch(args.url, PROMPTS[:k], 64)
+        res = run_batch(args.url, PROMPTS[:k], 64, model)
         ok, dlp = True, 0.0
         for n, g in res:
             ref64 = (refs[n][0][:64], refs[n][1][:64], refs[n][2])
@@ -97,7 +117,7 @@ def main() -> None:
         worst_dlp = max(worst_dlp, dlp)
 
     # Check 3: C=4 concurrent (max_tokens=64)
-    res4 = run_batch(args.url, PROMPTS, 64)
+    res4 = run_batch(args.url, PROMPTS, 64, model)
     ok3, dlp3 = True, 0.0
     for n, g in res4:
         ref64 = (refs[n][0][:64], refs[n][1][:64], refs[n][2])
@@ -110,7 +130,7 @@ def main() -> None:
 
     # Check 4: C=4 concurrent (max_tokens=160 -> seq > 128 DSA/HCA active)
     if not args.quick:
-        res4_long = run_batch(args.url, PROMPTS, 160)
+        res4_long = run_batch(args.url, PROMPTS, 160, model)
         ok4, dlp4 = True, 0.0
         for n, g in res4_long:
             eq, d = compare(refs[n], g)

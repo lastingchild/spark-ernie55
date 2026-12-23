@@ -1006,8 +1006,10 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
             ):
                 from .hca_sm120 import (
                     _get_hca_bf16_kernel,
+                    _get_hca_bf16_local_64h_kernel,
                     _get_hca_fused_kernel,
                     _hca_bf16_1tok_1sync_kernel,
+                    _hca_bf16_local_64h_kernel,
                     _hca_fused_vha_ut_kernel,
                 )
 
@@ -1029,6 +1031,14 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
                         hca_q_eps,
                     )
                 )
+                extra_calls.append(
+                    prepare.call(
+                        _hca_bf16_local_64h_kernel,
+                        hca_heads * 2,
+                        hca_sm_scale,
+                        hca_q_eps,
+                    )
+                )
                 for s_blk, c_blk in hca_blk_pairs:
                     extra_calls.append(
                         prepare.call(
@@ -1046,6 +1056,11 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
                     _get_hca_bf16_kernel(
                         hca_heads,
                         hca_rank_vha,
+                        hca_sm_scale,
+                        hca_q_eps,
+                    )
+                    _get_hca_bf16_local_64h_kernel(
+                        hca_heads * 2,
                         hca_sm_scale,
                         hca_q_eps,
                     )
@@ -1449,7 +1464,11 @@ class Ernie5_5ForCausalLM(
         return loaded
 
     def process_weights_after_loading(self) -> None:
-        from .attention import Ernie5_5Compressor, Ernie5_5DSAAttention
+        from .attention import (
+            Ernie5_5Compressor,
+            Ernie5_5DSAAttention,
+            Ernie5_5HCAAttentionMixin,
+        )
 
         fold_vha(self)
         self.model.finalize_mhc_broadcast_weights()
@@ -1465,8 +1484,20 @@ class Ernie5_5ForCausalLM(
             if isinstance(m, Ernie5_5DSAAttention)
             and m.prepare_merged_qb_ogate() is not None
         )
-        if merged_moe or merged_dsa:
+        sp_full_hca = sum(
+            1
+            for m in self.modules()
+            if isinstance(m, Ernie5_5HCAAttentionMixin) and m.prepare_sp_full_heads()
+        )
+        if merged_moe or merged_dsa or sp_full_hca:
             torch.cuda.empty_cache()
+        if sp_full_hca:
+            from vllm.logger import init_logger
+
+            init_logger(__name__).info_once(
+                "Prepared %d HCA layers for TP=2 SP Full-Heads prefill (zero VHA/wo_b RDMA).",
+                sp_full_hca,
+            )
         packed_gates = sum(
             1
             for m in self.modules()

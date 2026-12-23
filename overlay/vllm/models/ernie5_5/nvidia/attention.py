@@ -925,6 +925,111 @@ _SM121_SIGMOID_QUANT_MODE = (
 _DSA_VHA_2SLICE = (
     os.environ.get("SPARK_ERNIE_DSA_VHA_2SLICE", "0").strip() != "0"
 )
+_HCA_SP_FULL_HEADS = (
+    os.environ.get("SPARK_ERNIE_HCA_SP_FULL_HEADS", "1").strip() != "0"
+)
+
+
+@triton.jit
+def _vha_local64_fp8_inv_rope_quant_kernel(
+    o_ptr,
+    u_ptr,
+    v_ptr,
+    positions_ptr,
+    cos_sin_ptr,
+    out_ptr,
+    scale_i32_ptr,
+    num_tokens,
+    aligned_tokens,
+    o_stride_token,
+    o_stride_head,
+    cache_stride_pos,
+    out_stride_group,
+    scale_stride_group,
+    scale_stride_k,
+    NUM_HEADS: tl.constexpr,
+    RANK: tl.constexpr,
+    HEADS_PER_GROUP: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NOPE_DIM: tl.constexpr,
+    HALF_ROPE: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    TOKENS_PER_CTA: tl.constexpr = 2,
+):
+    """Rank-local 64-head VHA (o + V @ (U^T @ o)) + inv-RoPE + 1x128 UE8M0 FP8 quant."""
+    pid = tl.program_id(0).to(tl.int64)
+    base_tok = pid * TOKENS_PER_CTA
+    n_tok = num_tokens.to(tl.int64)
+    n_aligned = aligned_tokens.to(tl.int64)
+    heads = tl.arange(0, NUM_HEADS)
+    group = heads // HEADS_PER_GROUP
+    head_in_group = heads % HEADS_PER_GROUP
+    r = tl.arange(0, RANK)
+    u = tl.load(u_ptr + r[:, None] * NUM_HEADS + heads[None, :])
+    v = tl.load(v_ptr + heads[:, None] * RANK + r[None, :])
+    for dt in range(TOKENS_PER_CTA):
+        tok = base_tok + dt
+        if tok < n_aligned:
+            scale_idx = (
+                group * scale_stride_group + head_in_group * scale_stride_k + tok
+            )
+            if tok >= n_tok:
+                tl.store(
+                    scale_i32_ptr + scale_idx, tl.zeros((NUM_HEADS,), dtype=tl.int32)
+                )
+            else:
+                pos = tl.load(positions_ptr + tok)
+                out_rows = (
+                    out_ptr
+                    + group * out_stride_group
+                    + tok * HEADS_PER_GROUP * HEAD_DIM
+                    + head_in_group * HEAD_DIM
+                )
+                packed_scale = tl.zeros((NUM_HEADS,), dtype=tl.int32)
+                for bd in tl.static_range(2):
+                    cols = bd * 256 + tl.arange(0, 256)
+                    o_bf16 = tl.load(
+                        o_ptr
+                        + tok * o_stride_token
+                        + heads[:, None] * o_stride_head
+                        + cols[None, :]
+                    )
+                    # Split 64 heads into two 32-head BF16 partials before summing to
+                    # match TP=2 lossless AllReduce rounding (z = bf16(bf16(z0) + bf16(z1)))
+                    # without any lossy FP8 wire quantization.
+                    z = tl.dot(u, o_bf16, out_dtype=tl.float32).to(tl.bfloat16)
+                    x = o_bf16.to(tl.float32)
+                    y = tl.dot(v, z, acc=x, out_dtype=tl.float32)
+                    if bd * 256 + 256 > NOPE_DIM:
+                        rope = bd * 128 + tl.arange(0, 128) - NOPE_DIM // 2
+                        is_rope = rope >= 0
+                        cs = cos_sin_ptr + pos * cache_stride_pos + tl.maximum(rope, 0)
+                        cos = tl.load(cs, mask=is_rope, other=1.0)[None, :]
+                        sin = tl.load(cs + HALF_ROPE, mask=is_rope, other=0.0)[None, :]
+                        y_even, y_odd = tl.split(tl.reshape(y, (NUM_HEADS, 128, 2)))
+                        y = tl.reshape(
+                            tl.join(
+                                y_even * cos + y_odd * sin,
+                                y_odd * cos - y_even * sin,
+                            ),
+                            (NUM_HEADS, 256),
+                        )
+                    y2 = tl.reshape(y, (NUM_HEADS, 2, 128))
+                    amax = tl.maximum(tl.max(tl.abs(y2), axis=2), 1e-10)
+                    scale = tl.math.exp2(tl.ceil(tl.log2(amax * (1.0 / FP8_MAX))))
+                    y_q = tl.reshape(
+                        tl.clamp(y2 / scale[:, :, None], -FP8_MAX, FP8_MAX),
+                        (NUM_HEADS, 256),
+                    )
+                    tl.store(out_rows[:, None] + cols[None, :], y_q.to(tl.float8e4nv))
+                    exp_bytes = (scale.to(tl.int32, bitcast=True) >> 23) & 0xFF
+                    e0, e1 = tl.split(exp_bytes)
+                    packed_scale = (
+                        packed_scale
+                        | (e0 << ((bd * 2) * 8))
+                        | (e1 << ((bd * 2 + 1) * 8))
+                    )
+                tl.store(scale_i32_ptr + scale_idx, packed_scale)
 
 
 def _launch_vha_tp2_fp8_inv_rope_quant_noz(
@@ -1583,7 +1688,12 @@ def sigmoid_mul_quant_fp8(
             _SM121_SIGMOID_QUANT_MODE in ("1", "true", "all")
             or (_SM121_SIGMOID_QUANT_MODE == "2d" and x.ndim == 2)
         )
-        if use_sm121_smq and x.dtype == torch.bfloat16 and gate.dtype == torch.bfloat16:
+        if (
+            use_sm121_smq
+            and x.dtype == torch.bfloat16
+            and gate.dtype == torch.bfloat16
+            and gate.is_contiguous()
+        ):
             from .sm121_ops import has_sm121_op
 
             if has_sm121_op("sigmoid_mul_fp8_quant_deepgemm"):
@@ -2607,6 +2717,519 @@ class Ernie5_5HCAAttentionMixin:
             self.compressor.__class__ = Ernie5_5Compressor
         # HCA has no indexer, so the gate runs on aux stream 1 during attention.
         self.gate_events = [torch.cuda.Event(), torch.cuda.Event()]
+        self._sp_full_heads: tuple[Any, ...] | None = None
+
+    def prepare_sp_full_heads(self) -> bool:
+        """All-Gather TP=2 HCA weights once so pure-prefill SP runs 64 heads locally
+        with zero VHA All-to-All RDMA and zero ``wo_b`` Reduce-Scatter RDMA, rebinding
+        each rank's decode parameters as zero-copy contiguous views (+52 MiB/layer net).
+        """
+        if getattr(self, "_sp_full_heads", None) is not None:
+            return True
+        if (
+            not _HCA_SP_FULL_HEADS
+            or getattr(self, "indexer", None) is not None
+            or getattr(self, "compressor", None) is None
+            or self.vha.tp_size != 2
+            or self.n_local_heads != 32
+            or self.n_heads != 64
+            or self.n_local_groups != 4
+            or self.n_groups != 8
+            or self.head_dim != 512
+            or self.nope_head_dim != 448
+            or self.rope_head_dim != 64
+            or self.o_lora_rank != 1024
+            or self.q_lora_rank != 1024
+            or self.attn_sink is None
+            or self.wo_a.weight.dtype != torch.float8_e4m3fn
+            or tuple(self.wo_a.weight.shape) != (4, 1024, 4096)
+        ):
+            self._sp_full_heads = None
+            return False
+        wqb_qm = getattr(self.wq_b.quant_method, "prefill_fp8", self.wq_b.quant_method)
+        og_qm = getattr(
+            self.o_gate.quant_method, "prefill_fp8", self.o_gate.quant_method
+        )
+        wob_qm = getattr(self.wo_b.quant_method, "prefill_fp8", self.wo_b.quant_method)
+        if not (
+            hasattr(wqb_qm, "fp8_linear")
+            and hasattr(og_qm, "fp8_linear")
+            and hasattr(wob_qm, "fp8_linear")
+            and getattr(self.wq_b, "bias", None) is None
+            and getattr(self.o_gate, "bias", None) is None
+            and getattr(self.wo_b, "bias", None) is None
+        ):
+            self._sp_full_heads = None
+            return False
+        k_wqb = wqb_qm.fp8_linear
+        k_og = og_qm.fp8_linear
+        k_wob = wob_qm.fp8_linear
+        p_wqb = k_wqb._get_layer_params(self.wq_b)
+        p_og = k_og._get_layer_params(self.o_gate)
+        p_wob = k_wob._get_layer_params(self.wo_b)
+        use_e8 = bool(k_wqb.use_deep_gemm_e8m0)
+        if not (
+            use_e8
+            and k_og.use_deep_gemm_e8m0 == use_e8
+            and k_wob.use_deep_gemm_e8m0 == use_e8
+            and p_wqb.weight.dtype == torch.float8_e4m3fn
+            and p_og.weight.dtype == torch.float8_e4m3fn
+            and p_wob.weight.dtype == torch.float8_e4m3fn
+            and tuple(p_wqb.weight.shape) == (16384, 1024)
+            and tuple(p_og.weight.shape) == (4096, 1024)
+            and tuple(p_wob.weight.shape) == (4096, 4096)
+        ):
+            self._sp_full_heads = None
+            return False
+
+        from vllm.distributed import get_tp_group
+
+        tp_group = get_tp_group()
+        rank = int(self.vha.tp_rank)
+        woa_scale = (
+            self.wo_a.weight_scale
+            if hasattr(self.wo_a, "weight_scale")
+            else self.wo_a.weight_scale_inv
+        )
+
+        wq_b_full = tp_group.all_gather(p_wqb.weight.contiguous(), dim=0).contiguous()
+        s_wqb_full = tp_group.all_gather(p_wqb.block_scale.contiguous(), dim=0)
+        s_wqb_full = (
+            s_wqb_full.T.contiguous().T
+            if p_wqb.block_scale.stride(0) == 1
+            else s_wqb_full.contiguous()
+        )
+        self.wq_b.weight.data = wq_b_full[rank * 16384 : (rank + 1) * 16384]
+        if hasattr(self.wq_b, "tilelang_weight"):
+            self.wq_b.tilelang_weight = self.wq_b.weight
+
+        og_full = tp_group.all_gather(p_og.weight.contiguous(), dim=0).contiguous()
+        s_og_full = tp_group.all_gather(p_og.block_scale.contiguous(), dim=0)
+        s_og_full = (
+            s_og_full.T.contiguous().T
+            if p_og.block_scale.stride(0) == 1
+            else s_og_full.contiguous()
+        )
+        self.o_gate.weight.data = og_full[rank * 4096 : (rank + 1) * 4096]
+        if hasattr(self.o_gate, "tilelang_weight"):
+            self.o_gate.tilelang_weight = self.o_gate.weight
+
+        woa_full = tp_group.all_gather(
+            self.wo_a.weight.data.contiguous(), dim=0
+        ).contiguous()
+        s_woa_full = tp_group.all_gather(woa_scale.data.contiguous(), dim=0)
+        s_woa_full = (
+            s_woa_full.transpose(1, 2).contiguous().transpose(1, 2)
+            if woa_scale.stride(1) == 1
+            else s_woa_full.contiguous()
+        )
+        self.wo_a.weight.data = woa_full[rank * 4 : (rank + 1) * 4]
+        if hasattr(self.wo_a, "tilelang_weight"):
+            self.wo_a.tilelang_weight = self.wo_a.weight
+
+        wob_shards = tp_group.all_gather(
+            p_wob.weight.contiguous().unsqueeze(0), dim=0
+        ).contiguous()
+        s_wob_shards = tp_group.all_gather(
+            p_wob.block_scale.contiguous().unsqueeze(0), dim=0
+        )
+        s_wob_shards = (
+            s_wob_shards.transpose(1, 2).contiguous().transpose(1, 2)
+            if p_wob.block_scale.stride(0) == 1
+            else s_wob_shards.contiguous()
+        )
+        self.wo_b.weight.data = wob_shards[rank]
+        if hasattr(self.wo_b, "tilelang_weight"):
+            self.wo_b.tilelang_weight = self.wo_b.weight
+
+        sink_full = tp_group.all_gather(
+            self.attn_sink.data.contiguous(), dim=0
+        ).contiguous()
+        self.attn_sink.data = sink_full[rank * 32 : (rank + 1) * 32]
+
+        u_full = tp_group.all_gather(self.vha.U.data.contiguous(), dim=0)
+        v_full = tp_group.all_gather(self.vha.V.data.contiguous(), dim=0)
+        u_t_full_bf16 = u_full.t().to(torch.bfloat16).contiguous()
+        v_full_bf16 = v_full.to(torch.bfloat16).contiguous()
+
+        self._sp_full_heads = (
+            wq_b_full,
+            s_wqb_full,
+            og_full,
+            s_og_full,
+            woa_full,
+            s_woa_full,
+            wob_shards,
+            s_wob_shards,
+            sink_full,
+            u_t_full_bf16,
+            v_full_bf16,
+            use_e8,
+        )
+        return True
+
+    def _can_use_sp_full_heads(self, sp: Any) -> bool:
+        if (
+            sp is None
+            or sp.world_size != 2
+            or getattr(self, "_sp_full_heads", None) is None
+            or not _HCA_SP_FULL_HEADS
+            or _STRICT_PREFILL_INVARIANCE
+            or os.environ.get("SPARK_ERNIE_HCA_SP_FULL_HEADS", "1") == "0"
+            or os.environ.get("SPARK_ERNIE_HCA_BF16", "1") == "0"
+            or getattr(self, "kv_mxfp8", False)
+            or self.indexer is not None
+            or self.compressor is None
+            or not self._tma_aligned_scales
+            or self._einsum_recipe[2] != 128
+            or self.compress_ratio != 128
+        ):
+            return False
+        num_tokens = int(sp.num_tokens)
+        L = int(sp.local_rows)
+        s1 = num_tokens - L
+        if L < 256 or s1 < 256:
+            return False
+        from .sp_prefill import can_use_prequant_fp8
+
+        if not can_use_prequant_fp8(self.fused_wqa_wkv):
+            return False
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return False
+        swa_meta_tl = attn_metadata.get(self.swa_cache_layer.prefix)
+        flashmla_meta_tl = attn_metadata.get(self.prefix)
+        if (
+            swa_meta_tl is None
+            or flashmla_meta_tl is None
+            or swa_meta_tl.num_decodes != 0
+            or swa_meta_tl.num_prefills < 1
+            or swa_meta_tl.num_prefill_tokens != num_tokens
+            or swa_meta_tl.prefill_left_visible is not None
+            or swa_meta_tl.prefill_seq_lens_cpu is None
+            or swa_meta_tl.prefill_query_lens_cpu is None
+            or swa_meta_tl.seq_lens is None
+            or swa_meta_tl.query_start_loc is None
+            or swa_meta_tl.slot_mapping is None
+            or swa_meta_tl.slot_mapping.shape[0] < num_tokens
+            or swa_meta_tl.token_to_req_indices is None
+            or swa_meta_tl.is_valid_token is None
+            or flashmla_meta_tl.c128a_prefill_topk_indices is None
+            or flashmla_meta_tl.block_size % 128 != 0
+        ):
+            return False
+        swa_blk_sz = int(swa_meta_tl.block_size)
+        comp_blk_sz = int(flashmla_meta_tl.block_size) // 128
+        if swa_blk_sz <= 0 or comp_blk_sz <= 0:
+            return False
+        swa_kc = self.swa_cache_layer.kv_cache
+        comp_kc_raw = getattr(self, "kv_cache", None)
+        comp_kc = (
+            comp_kc_raw.view(torch.uint8)
+            if comp_kc_raw is not None and comp_kc_raw.dtype == torch.float8_e4m3fn
+            else comp_kc_raw
+        )
+        if (
+            swa_kc.dtype != torch.uint8
+            or swa_kc.ndim not in (3, 4)
+            or swa_kc.stride(-1) != 1
+            or swa_kc.shape[1] != swa_blk_sz
+            or (swa_kc.ndim != 3 and swa_kc.shape[2] != 1)
+            or swa_kc.reshape(swa_kc.shape[0], -1).shape[1] < swa_blk_sz * 584
+            or comp_kc is None
+            or comp_kc.dtype != torch.uint8
+            or comp_kc.ndim not in (3, 4)
+            or comp_kc.stride(-1) != 1
+            or comp_kc.shape[1] != comp_blk_sz
+            or (comp_kc.ndim != 3 and comp_kc.shape[2] != 1)
+            or comp_kc.reshape(comp_kc.shape[0], -1).shape[1] < comp_blk_sz * 584
+        ):
+            return False
+        return True
+
+    def _forward_sp_full_heads(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        sp: Any,
+    ) -> torch.Tensor:
+        from vllm.utils.deep_gemm import fp8_gemm_nt
+
+        from .hca_sm120 import (
+            build_hca_bf16_plan,
+            expand_hca_layer_kv_bf16,
+            hca_fused_qnorm_local_64h_bf16,
+            hca_kv_only_insert,
+        )
+        from .l2_discard import discard_dead_l2
+        from .sp_prefill import (
+            apply_fp8_linear_into,
+            fused_q_fp8_kv_rmsnorm_deepgemm,
+            get_sp_async_roce,
+        )
+
+        assert self._sp_full_heads is not None
+        assert self.compressor is not None
+        (
+            wq_b_full,
+            s_wqb_full,
+            og_full,
+            s_og_full,
+            woa_full,
+            s_woa_full,
+            wob_shards,
+            s_wob_shards,
+            sink_full,
+            u_t_full_bf16,
+            v_full_bf16,
+            use_e8,
+        ) = self._sp_full_heads
+
+        ch = get_sp_async_roce()
+        if ch is not None and ch.ready_fp8_dbo_gather is not None:
+            _ptr, dbo_h, *_ = ch.ready_fp8_dbo_gather
+            ch.ready_fp8_dbo_gather = None
+            if ch.inflight_seq == dbo_h.gh.seq:
+                ch.wait_op(dbo_h.gh.seq)
+
+        dev = hidden_states.device
+        orig_dtype = hidden_states.dtype
+        num_tokens = int(sp.num_tokens)
+        L = int(sp.local_rows)
+        my_rows = L if sp.rank == 0 else num_tokens - L
+        my_sl = slice(0, L) if sp.rank == 0 else slice(L, num_tokens)
+        x_mine = hidden_states[:my_rows]
+
+        # 1) Local front projection (wqa_wkv + q_fp8/kv_rmsnorm + c128_local)
+        qr_kv_mine = torch.empty(
+            (my_rows, self.q_lora_rank + self.head_dim),
+            dtype=orig_dtype,
+            device=dev,
+        )
+        apply_fp8_linear_into(self.fused_wqa_wkv, x_mine, qr_kv_mine)
+        qr_in_m, kv_in_m = qr_kv_mine.split(
+            [self.q_lora_rank, self.head_dim], dim=-1
+        )
+        kv_local = torch.empty((L, self.head_dim), dtype=orig_dtype, device=dev)
+        qr_q_mine, qr_s_mine = fused_q_fp8_kv_rmsnorm_deepgemm(
+            qr_in_m,
+            kv_in_m,
+            kv_local[:my_rows],
+            self.q_norm.weight.data,
+            self.kv_norm.weight.data,
+            self.eps,
+        )
+        if my_rows < L:
+            kv_local[my_rows:].zero_()
+
+        c128_fast = _sp_c128_can_run(self, sp)
+        kv_score_local = torch.mm(
+            hidden_states,
+            self.compressor.fused_wkv_wgate.weight.T,
+            out_dtype=torch.float32,
+        )
+        c128_payload = (
+            _sp_c128_pack_local(self.compressor, kv_score_local, sp)
+            if c128_fast
+            else kv_score_local
+        )
+        c128_bf16 = c128_payload.contiguous().view(torch.bfloat16)
+        pack_cols = self.head_dim + c128_bf16.shape[1]
+        pack_local = torch.empty((L, pack_cols), dtype=torch.bfloat16, device=dev)
+        pack_local[:, : self.head_dim].copy_(kv_local)
+        pack_local[:, self.head_dim :].copy_(c128_bf16)
+        pack_full = torch.empty(
+            (num_tokens, pack_cols), dtype=torch.bfloat16, device=dev
+        )
+        pack_h = sp.start_gather_f16_into(pack_local, pack_full)
+
+        # 2) Overlap 0-SM [kv | c128] RDMA (~8.25 MiB) with local 64-head wq_b + o_gate
+        q_raw_local = torch.empty((my_rows, 32768), dtype=orig_dtype, device=dev)
+        gate_local = torch.empty((my_rows, 8192), dtype=orig_dtype, device=dev)
+        torch.ops.vllm.fp8_gemm_nt_op(
+            qr_q_mine, qr_s_mine, wq_b_full, s_wqb_full, q_raw_local, use_e8
+        )
+        torch.ops.vllm.fp8_gemm_nt_op(
+            qr_q_mine, qr_s_mine, og_full, s_og_full, gate_local, use_e8
+        )
+
+        # 3) Finish [kv | c128] gather and populate full SWA + C128 KV caches
+        if pack_h is not None:
+            sp.finish_gather_f16_into(pack_h)
+        else:
+            pack_full = sp.gather(pack_local)[:num_tokens]
+        kv_full = pack_full[:, : self.head_dim]
+        e_full = pack_full[:, self.head_dim :].contiguous().view(torch.float32)
+
+        attn_metadata = get_forward_context().attn_metadata
+        assert isinstance(attn_metadata, dict)
+        swa_meta_tl = attn_metadata[self.swa_cache_layer.prefix]
+        flashmla_meta_tl = attn_metadata[self.prefix]
+        swa_blk_sz = int(swa_meta_tl.block_size)
+        comp_blk_sz = int(flashmla_meta_tl.block_size) // 128
+        swa_kc = self.swa_cache_layer.kv_cache
+        swa_kc_2d = swa_kc.reshape(swa_kc.shape[0], -1)
+        comp_kc_raw = getattr(self, "kv_cache")
+        comp_kc = (
+            comp_kc_raw.view(torch.uint8)
+            if comp_kc_raw.dtype == torch.float8_e4m3fn
+            else comp_kc_raw
+        )
+        comp_kc_2d = comp_kc.reshape(comp_kc.shape[0], -1)
+        aux_s = (
+            self.aux_stream_list[0] if self.aux_stream_list is not None else None
+        )
+        maybe_execute_in_parallel(
+            lambda: hca_kv_only_insert(
+                kv_full,
+                swa_kc_2d,
+                swa_meta_tl.slot_mapping[:num_tokens],
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                swa_blk_sz,
+                kv_mxfp8=False,
+            ),
+            (
+                lambda: _sp_c128_finish_and_store(
+                    self.compressor,
+                    e_full,
+                    sp,
+                    positions,
+                    self.rotary_emb,
+                )
+            )
+            if c128_fast
+            else (
+                lambda: self.compressor(e_full, positions, self.rotary_emb)
+            ),
+            self.ln_events[0],
+            self.ln_events[1],
+            aux_s,
+        )
+        if num_tokens > 64:
+            discard_dead_l2(pack_local)
+            discard_dead_l2(pack_full)
+
+        (
+            swa_slots_1d,
+            swa_start_1d,
+            swa_lens_1d,
+            comp_slots_1d,
+            comp_start_1d,
+            comp_lens_1d,
+        ) = build_hca_bf16_plan(
+            swa_meta_tl,
+            flashmla_meta_tl,
+            positions,
+            swa_blk_sz,
+            comp_blk_sz,
+            num_tokens,
+        )
+        swa_bf16, comp_bf16 = expand_hca_layer_kv_bf16(
+            swa_kc_2d,
+            swa_slots_1d,
+            swa_blk_sz,
+            comp_kc_2d,
+            comp_slots_1d,
+            comp_blk_sz,
+        )
+
+        # 4) Rank-local 64-head BF16 HCA (zero SendFP8 / VHA RDMA)
+        o_local = torch.empty((my_rows, 64, 512), dtype=orig_dtype, device=dev)
+        hca_fused_qnorm_local_64h_bf16(
+            q_raw_local.view(my_rows, 64, 512),
+            positions[my_sl],
+            self.rotary_emb.cos_sin_cache,
+            swa_bf16,
+            swa_start_1d[my_sl],
+            swa_lens_1d[my_sl],
+            comp_bf16,
+            comp_start_1d[my_sl],
+            comp_lens_1d[my_sl],
+            sink_full,
+            o_local,
+            float(self.scale),
+            float(self.eps),
+        )
+        if my_rows > 64:
+            discard_dead_l2(q_raw_local)
+
+        # 5) Rank-local 64-head VHA + inv-RoPE + 1x128 UE8M0 FP8 quant
+        aligned_m = get_tma_aligned_size(my_rows, torch.int32.itemsize)
+        o_in = torch.empty(
+            (8, my_rows, 4096), dtype=torch.float8_e4m3fn, device=dev
+        )
+        o_sc = torch.empty((8, 8, aligned_m), dtype=torch.int32, device=dev)
+        if aligned_m > 0:
+            _vha_local64_fp8_inv_rope_quant_kernel[(triton.cdiv(aligned_m, 2),)](
+                o_local,
+                u_t_full_bf16,
+                v_full_bf16,
+                positions[my_sl],
+                self.rotary_emb.cos_sin_cache,
+                o_in,
+                o_sc,
+                my_rows,
+                aligned_m,
+                o_local.stride(0),
+                o_local.stride(1),
+                self.rotary_emb.cos_sin_cache.stride(0),
+                o_in.stride(0),
+                o_sc.stride(0),
+                o_sc.stride(1),
+                NUM_HEADS=64,
+                RANK=16,
+                HEADS_PER_GROUP=8,
+                HEAD_DIM=512,
+                NOPE_DIM=448,
+                HALF_ROPE=32,
+                FP8_MAX=float(torch.finfo(torch.float8_e4m3fn).max),
+                TOKENS_PER_CTA=2,
+                num_warps=8,
+            )
+        if my_rows > 64:
+            discard_dead_l2(o_local)
+
+        # 6) Local 8-group wo_a + 2-half gated FP8 quant + 0-ULP 2-shard wo_b sum
+        z_g = torch.empty((8, my_rows, 1024), dtype=orig_dtype, device=dev)
+        for g in range(8):
+            fp8_gemm_nt(
+                (o_in[g], o_sc[g].transpose(0, 1)[:my_rows]),
+                (woa_full[g], s_woa_full[g]),
+                z_g[g],
+                recipe=self._einsum_recipe,
+            )
+        if my_rows > 64:
+            discard_dead_l2(o_in)
+
+        q_wob0, s_wob0 = sigmoid_mul_quant_fp8(z_g[:4], gate_local[:, :4096])
+        q_wob1, s_wob1 = sigmoid_mul_quant_fp8(z_g[4:], gate_local[:, 4096:])
+        if my_rows > 64:
+            discard_dead_l2(z_g)
+            discard_dead_l2(gate_local)
+
+        out_local = torch.empty((L, 4096), dtype=orig_dtype, device=dev)
+        torch.ops.vllm.fp8_gemm_nt_op(
+            q_wob0,
+            s_wob0,
+            wob_shards[0],
+            s_wob_shards[0],
+            out_local[:my_rows],
+            use_e8,
+        )
+        tmp_local = torch.empty((my_rows, 4096), dtype=orig_dtype, device=dev)
+        torch.ops.vllm.fp8_gemm_nt_op(
+            q_wob1,
+            s_wob1,
+            wob_shards[1],
+            s_wob_shards[1],
+            tmp_local,
+            use_e8,
+        )
+        out_local[:my_rows].add_(tmp_local)
+        if my_rows < L:
+            out_local[my_rows:].zero_()
+        return out_local
 
     def _gate(self, qr: torch.Tensor) -> torch.Tensor:
         # The fused wo_b input quant applies the sigmoid itself.
@@ -2684,6 +3307,8 @@ class Ernie5_5HCAAttentionMixin:
         """Return True when SP prefill attention consumes `start_gather_fp8_dbo(x, extra=None)`."""
         if sp is None or self.indexer is not None or self.compressor is None:
             return False
+        if self._can_use_sp_full_heads(sp):
+            return False
         from .sp_prefill import can_use_prequant_fp8
 
         return (
@@ -2710,6 +3335,12 @@ class Ernie5_5HCAAttentionMixin:
 
         sp = current_sp()
         orig_dtype = hidden_states.dtype
+        if (
+            sp is not None
+            and orig_dtype == torch.bfloat16
+            and self._can_use_sp_full_heads(sp)
+        ):
+            return self._forward_sp_full_heads(positions, hidden_states, sp)
         dbo_hca_done = False
         deferred_gate_fn = None
         if (

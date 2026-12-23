@@ -1,32 +1,14 @@
-From 2eb3e70abcb3ba523ef2d77549fb14646b704196 Mon Sep 17 00:00:00 2001
-From: Christopher Owen <3221756+christopherowen@users.noreply.github.com>
-Date: Thu, 5 Nov 2026 23:17:59 +0100
+From fa8bc37ea26ca4a059c85068cc08da5d28255950 Mon Sep 17 00:00:00 2001
+From: Christopher Owen <christopherowen@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 21:11:44 +0100
 Subject: [PATCH] Preserve explicit preparation while kernel caching is
  disabled
 
-Upstream base: tile-ai/tilelang@2123e412ce2217b324c50c4ec967213906456ac5
-with the unchanged ten-patch compiler prefix, head454202b2ba8d0cf10b8caf434a956755e039483f
-and treebae5fe12b58cdf364efeccbabc04cd08205c43b9.
-
-Rationale: wrapper-cache bypass for disabled caching must not discard an
-explicitly prepared kernel after freeze. Default IKET mode disables caching;
-its required release test exposed this retained-feature regression.
-
-Quality: ordinary disabled-cache calls still compile afresh while thawed.
-Only explicit, successful preparations may run frozen, with matching call
-key, wrapper object, function/code and compile context. Missing calls and
-ordinary wrapper hits remain refused. Failed fresh preparation revokes the
-old permission. Repreparation clears stale call-form shortcuts. No compiler
-passes, arithmetic, kernel scheduling or numerical contract change.
-
-Tests:22 CPU controls execute real extracted JIT/prepare/freeze methods
-with binding and compile-result doubles, without TileLang/TVM/Torch imports.
-The positive regression fails on the original prefix while its ordinary
-cache-bypass negative control passes. Native IKET, all cache-bypass tests,
-full image/release/fix/functional gates and both metric boots remain required.
-No GPU or serving qualification is claimed by these controls.
-
-Upstream status: local focused integration correction; not submitted.
+Upstream-base: tile-ai/tilelang@640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1 (v0.1.16)
+Rationale: wrapper-cache bypass for disabled caching must not discard an explicitly prepared kernel after freeze (required for default IKET mode).
+Quality: ordinary disabled-cache calls still compile afresh while thawed; only explicit preparations run frozen.
+Tests: 22 CPU controls in testing/python/cache/test_tilelang_prepared_disabled_cache.py.
+Upstream-status: local integration patch; not submitted upstream.
 ---
  .../test_tilelang_prepared_disabled_cache.py  | 302 ++++++++++++++++++
  tilelang/jit/__init__.py                      |  63 +++-
@@ -342,10 +324,10 @@ index 00000000..0079d72b
 +if __name__ == "__main__":
 +    unittest.main()
 diff --git a/tilelang/jit/__init__.py b/tilelang/jit/__init__.py
-index a809a996..e72e9575 100644
+index 4239ad96..57bf5eb2 100644
 --- a/tilelang/jit/__init__.py
 +++ b/tilelang/jit/__init__.py
-@@ -20,14 +20,14 @@ from typing import (
+@@ -24,14 +24,14 @@ from typing import (
  from collections.abc import Callable
  from collections.abc import Iterable
  
@@ -362,7 +344,7 @@ index a809a996..e72e9575 100644
  from tilelang.env import is_cache_enabled
  from tilelang.utils.device import get_available_cpu_count
  from os import path, makedirs
-@@ -367,9 +367,47 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
+@@ -572,9 +572,47 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
              except NameError:
                  self.debug_root_path = path.abspath(self.debug_root_path)
          self._kernel_cache: dict[tuple, Kernel] = {}
@@ -410,7 +392,7 @@ index a809a996..e72e9575 100644
      def _get_frontend_target_context(self):
          if self.target is None:
              return nullcontext()
-@@ -581,6 +619,10 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
+@@ -791,6 +829,10 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
  
          key, kernel_args = self.func.parse_args(*args, **kwargs)
          kernel = self._kernel_cache.get(key, None) if cache_enabled else None
@@ -421,7 +403,7 @@ index a809a996..e72e9575 100644
          if kernel is None:
              try:
                  kernel = self.compile(*args, **kwargs)
-@@ -615,7 +657,12 @@ def prepare(
+@@ -825,7 +867,12 @@ def prepare(
      disk cache) on a shared thread pool (lowering releases the GIL and nvcc is a
      subprocess), and its kernel is kept under the key ``__call__`` computes for the same
      call, so the call itself is a cache hit. ``progress(done, total)`` is called as
@@ -435,7 +417,7 @@ index a809a996..e72e9575 100644
  
      Parameters
      ----------
-@@ -634,13 +681,19 @@ def prepare(
+@@ -844,13 +891,19 @@ def prepare(
      calls = [(impl, tuple(args), dict(kwargs)) for impl, args, kwargs in calls]
      keys = []
      pending: dict[tuple[int, Any], tuple[JITImpl, Any, PrimFunc]] = {}
@@ -456,7 +438,7 @@ index a809a996..e72e9575 100644
              pending[(id(impl), key)] = (impl, key, impl.get_tir(*args, **kwargs))
      total = len(pending)
      if progress is not None:
-@@ -664,7 +717,7 @@ def prepare(
+@@ -874,7 +927,7 @@ def prepare(
              }
              for done, future in enumerate(concurrent.futures.as_completed(futures), 1):
                  impl, key = futures[future]
@@ -466,4 +448,5 @@ index a809a996..e72e9575 100644
                      progress(done, total)
      return [impl._kernel_cache[key] for impl, key in keys]
 -- 
-2.54.0 (Apple Git-157)
+2.43.0
+

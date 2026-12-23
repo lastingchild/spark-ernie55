@@ -5,7 +5,7 @@
 #   - CUDA 13.5.37 SBSA toolchain + cuBLAS 13.10.0.20 (hash-verified debs)
 #   - vLLM native extensions (_C_stable_libtorch, _moe_C_stable_libtorch) rebuilt for SM121
 #   - NCCL 2.30.7 rebuilt for SM121 with IB send-path fence and switchless ring patches
-#   - TileLang 0.1.15 (patched for SM120/SM121 MXFP8/MXFP4) + DeepSeek TileKernels 2.0.0
+#   - TileLang 0.1.16 (patched for SM120/SM121 MXFP8/MXFP4 + packed-FP4 SMEM TMA) + DeepSeek TileKernels 2.0.0
 #   - dgx-spark-networking (sparknet) v0.9.4 one-shot + Zero-SM DirectMesh RoCEv2 collectives
 #   - AOT SM121 zero-spill ERNIE 5.5 CUDA router ops (ernie55_sm121_ops.so)
 #   - Patched FlashInfer SM120 sparse MLA decode (num_splits_eff grid launch)
@@ -21,8 +21,8 @@ ARG NCCL_UPSTREAM=https://github.com/NVIDIA/nccl.git
 ARG NCCL_REV=73cf112295c33aee2b895f329f592f2a9b4b0f97
 ARG NCCL_VERSION_CODE=23007
 ARG TILELANG_UPSTREAM=https://github.com/tile-ai/tilelang.git
-ARG TILELANG_REV=2123e412ce2217b324c50c4ec967213906456ac5
-ARG TILELANG_VERSION=0.1.15+snapshot.35f15411cf3af0fc06a1cb0097215b1372a40464
+ARG TILELANG_REV=640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1
+ARG TILELANG_VERSION=0.1.16+snapshot.1e7d47837dc5bf181377bfacafa17f873293ffd0
 ARG TILE_KERNELS_UPSTREAM=https://github.com/deepseek-ai/TileKernels.git
 ARG TILE_KERNELS_REV=66258df6175d2f630ffecb04c5ab66bff8a2ae6a
 ARG TILE_KERNELS_VERSION=2.0.0

@@ -1021,6 +1021,243 @@ def _get_hca_bf16_kernel(
     return _hca_bf16_1tok_1sync_kernel(heads, rank_vha, sm_scale, q_eps)
 
 
+@tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True})
+def _hca_bf16_local_64h_kernel(
+    total_heads: int,
+    sm_scale: float,
+    q_eps: float,
+    heads_per_cta: int = 32,
+    block_I: int = 32,
+    threads: int = 256,
+):
+    """Rank-local 64-head BF16 SWA+C128A HCA prefill kernel (2x32h CTAs/row, 0 RDMA staging)."""
+    assert total_heads % heads_per_cta == 0
+    head_blocks = total_heads // heads_per_cta
+    heads = heads_per_cta
+    rows, n_swa_flat, n_comp_flat = T.dynamic("rows, n_swa_flat, n_comp_flat")
+    max_pos = T.dynamic("max_pos")
+    scale_log2 = sm_scale * LOG2E
+    BI = block_I
+    segs_per_row = HEAD_DIM // 8
+    tile_copies = BI * segs_per_row
+    copy_iters = tilelang.cdiv(tile_copies, threads)
+    num_warps = threads // 32
+    heads_per_warp = heads // num_warps
+
+    @T.macro
+    def stage_2d(K_flat, K_dst, start_idx, valid_end, tx):
+        for k in T.unroll(copy_iters):
+            e = k * threads + tx
+            if e < tile_copies:
+                ri = e // segs_per_row
+                si = e % segs_per_row
+                pos_k = start_idx + ri
+                T.ptx_cp_async(
+                    T.access_ptr(K_dst[ri, si * 8], "w", 8),
+                    T.access_ptr(K_flat[T.min(pos_k, valid_end - 1), si * 8], "r", 8),
+                    8,
+                    pos_k < valid_end,
+                )
+        T.ptx_commit_group()
+
+    @T.macro
+    def compute_tile(
+        Q_op, K_tile, P_shared, valid_cnt, acc_s, acc_o, m_val, l_val, m_prev, alpha, rs
+    ):
+        T.gemm(
+            Q_op,
+            K_tile,
+            acc_s,
+            transpose_B=True,
+            policy=T.GemmWarpPolicy.FullRow,
+            clear_accum=True,
+        )
+        for h, i in T.Parallel(heads, BI):
+            acc_s[h, i] = T.if_then_else(
+                i < valid_cnt, acc_s[h, i] * scale_log2, -T.infinity(T.float32)
+            )
+        T.copy(m_val, m_prev)
+        T.reduce_max(acc_s, m_val, dim=1, clear=True)
+        for h in T.Parallel(heads):
+            m_val[h] = T.max(m_val[h], m_prev[h])
+            alpha[h] = T.exp2(m_prev[h] - m_val[h])
+        for h, i in T.Parallel(heads, BI):
+            acc_s[h, i] = T.if_then_else(
+                i < valid_cnt, T.exp2(acc_s[h, i] - m_val[h]), 0.0
+            )
+        T.reduce_sum(acc_s, rs, dim=1)
+        for h in T.Parallel(heads):
+            l_val[h] = l_val[h] * alpha[h] + rs[h]
+        for h, d in T.Parallel(heads, HEAD_DIM):
+            acc_o[h, d] = acc_o[h, d] * alpha[h]
+        T.copy(acc_s, P_shared)
+        T.gemm(P_shared, K_tile, acc_o, policy=T.GemmWarpPolicy.FullRow)
+
+    @T.prim_func
+    def hca_bf16_local_64h(
+        Q_in: T.Tensor((rows, total_heads, HEAD_DIM), T.bfloat16),
+        Pos: T.Tensor((rows,), T.int64),
+        CosSin: T.Tensor((max_pos, ROPE_DIM), T.float32),
+        SWA_BF16: T.Tensor((n_swa_flat, HEAD_DIM), T.bfloat16),
+        SWA_START: T.Tensor((rows,), T.int32),
+        SWA_LENS: T.Tensor((rows,), T.int32),
+        COMP_BF16: T.Tensor((n_comp_flat, HEAD_DIM), T.bfloat16),
+        COMP_START: T.Tensor((rows,), T.int32),
+        COMP_LENS: T.Tensor((rows,), T.int32),
+        Sinks: T.Tensor((total_heads,), T.float32),
+        Output: T.Tensor((rows, total_heads, HEAD_DIM), T.bfloat16),
+    ):
+        with T.Kernel(head_blocks, rows, threads=threads) as (hb, row):
+            K0 = T.alloc_shared((BI, HEAD_DIM), T.bfloat16)
+            K1 = T.alloc_shared((BI, HEAD_DIM), T.bfloat16)
+            Q_s = K0
+            P_shared = T.alloc_shared((heads, BI), T.bfloat16)
+            cs_s = T.alloc_shared((ROPE_DIM,), T.float32)
+
+            acc_s = T.alloc_fragment((heads, BI), T.float32)
+            acc_o = T.alloc_fragment((heads, HEAD_DIM), T.float32)
+            m_val = T.alloc_fragment((heads,), T.float32)
+            l_val = T.alloc_fragment((heads,), T.float32)
+            m_prev = T.alloc_fragment((heads,), T.float32)
+            alpha = T.alloc_fragment((heads,), T.float32)
+            rs = T.alloc_fragment((heads,), T.float32)
+            q_loc = T.alloc_local((16,), T.float32)
+            Q_frag = T.alloc_fragment((heads, HEAD_DIM), T.bfloat16)
+
+            tx = T.get_thread_binding()
+            h_off = hb * heads
+            swa_s0 = SWA_START[row]
+            n_swa = SWA_LENS[row]
+            comp_s0 = COMP_START[row]
+            n_comp = COMP_LENS[row]
+            swa_chunks = T.ceildiv(n_swa, BI)
+            comp_chunks = T.ceildiv(n_comp, BI)
+
+            p_row = Pos[row]
+            if tx < ROPE_DIM:
+                cs_s[tx] = CosSin[p_row, tx]
+            for h in T.Parallel(heads):
+                m_val[h] = Sinks[h_off + h] * LOG2E
+                l_val[h] = 1.0
+            T.fill(acc_o, 0.0)
+            T.sync_threads()
+
+            warp_id = tx // 32
+            lane_id = tx % 32
+            d0 = lane_id * 16
+            for h_iter in T.unroll(heads_per_warp):
+                hh = warp_id * heads_per_warp + h_iter
+                ss = T.alloc_var(T.float32, init=0.0)
+                for k in T.unroll(16):
+                    v = T.cast(Q_in[row, h_off + hh, d0 + k], T.float32)
+                    q_loc[k] = v
+                    ss = ss + v * v
+                ss = ss + T.shfl_xor(ss, 1)
+                ss = ss + T.shfl_xor(ss, 2)
+                ss = ss + T.shfl_xor(ss, 4)
+                ss = ss + T.shfl_xor(ss, 8)
+                ss = ss + T.shfl_xor(ss, 16)
+                inv_rms = T.rsqrt(ss * (1.0 / 512.0) + q_eps)
+                if lane_id < 28:
+                    for k in T.unroll(16):
+                        Q_s[hh, d0 + k] = T.cast(q_loc[k] * inv_rms, T.bfloat16)
+                else:
+                    r_base = (lane_id - 28) * 8
+                    for k in T.unroll(8):
+                        v0 = q_loc[2 * k] * inv_rms
+                        v1 = q_loc[2 * k + 1] * inv_rms
+                        cv = cs_s[r_base + k]
+                        sv = cs_s[32 + r_base + k]
+                        Q_s[hh, d0 + 2 * k] = T.cast(v0 * cv - v1 * sv, T.bfloat16)
+                        Q_s[hh, d0 + 2 * k + 1] = T.cast(v0 * sv + v1 * cv, T.bfloat16)
+            T.sync_threads()
+            T.copy(Q_s, Q_frag)
+            T.sync_threads()
+
+            if swa_chunks > 0:
+                stage_2d(SWA_BF16, K0, swa_s0, swa_s0 + n_swa, tx)
+            elif comp_chunks > 0:
+                stage_2d(COMP_BF16, K0, comp_s0, comp_s0 + n_comp, tx)
+
+            total_chunks = swa_chunks + comp_chunks
+            for idx_c in T.serial(total_chunks):
+                T.ptx_wait_group(0)
+                T.sync_threads()
+                nxt = idx_c + 1
+                if nxt < total_chunks:
+                    if nxt < swa_chunks:
+                        if (nxt & 1) == 0:
+                            stage_2d(
+                                SWA_BF16, K0, swa_s0 + nxt * BI, swa_s0 + n_swa, tx
+                            )
+                        else:
+                            stage_2d(
+                                SWA_BF16, K1, swa_s0 + nxt * BI, swa_s0 + n_swa, tx
+                            )
+                    else:
+                        nc = nxt - swa_chunks
+                        if (nxt & 1) == 0:
+                            stage_2d(
+                                COMP_BF16, K0, comp_s0 + nc * BI, comp_s0 + n_comp, tx
+                            )
+                        else:
+                            stage_2d(
+                                COMP_BF16, K1, comp_s0 + nc * BI, comp_s0 + n_comp, tx
+                            )
+                vcnt = T.if_then_else(
+                    idx_c < swa_chunks,
+                    T.min(BI, n_swa - idx_c * BI),
+                    T.min(BI, n_comp - (idx_c - swa_chunks) * BI),
+                )
+                if (idx_c & 1) == 0:
+                    compute_tile(
+                        Q_frag,
+                        K0,
+                        P_shared,
+                        vcnt,
+                        acc_s,
+                        acc_o,
+                        m_val,
+                        l_val,
+                        m_prev,
+                        alpha,
+                        rs,
+                    )
+                else:
+                    compute_tile(
+                        Q_frag,
+                        K1,
+                        P_shared,
+                        vcnt,
+                        acc_s,
+                        acc_o,
+                        m_val,
+                        l_val,
+                        m_prev,
+                        alpha,
+                        rs,
+                    )
+            T.sync_threads()
+
+            for h in T.Parallel(heads):
+                l_val[h] = 1.0 / l_val[h]
+            for h, d in T.Parallel(heads, HEAD_DIM):
+                Output[row, h_off + h, d] = T.cast(
+                    acc_o[h, d] * l_val[h], T.bfloat16
+                )
+
+    return hca_bf16_local_64h
+
+
+@functools.lru_cache(maxsize=16)
+def _get_hca_bf16_local_64h_kernel(
+    total_heads: int,
+    sm_scale: float,
+    q_eps: float,
+):
+    return _hca_bf16_local_64h_kernel(total_heads, sm_scale, q_eps)
+
+
 _HCA_BF16_WORKSPACE: dict[tuple[torch.device, str], torch.Tensor] = {}
 
 
@@ -1233,5 +1470,47 @@ def hca_fused_qnorm_vha_send_bf16(
         out_sl,
         send_fp8,
         send_sc,
+    )
+
+
+def hca_fused_qnorm_local_64h_bf16(
+    q_raw_local: torch.Tensor,
+    pos_local: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    swa_bf16: torch.Tensor,
+    swa_start_local: torch.Tensor,
+    swa_lens_local: torch.Tensor,
+    comp_bf16: torch.Tensor,
+    comp_start_local: torch.Tensor,
+    comp_lens_local: torch.Tensor,
+    sinks_full: torch.Tensor,
+    out_local: torch.Tensor,
+    sm_scale: float,
+    q_eps: float,
+) -> None:
+    """Run rank-local 64-head contiguous BF16 TileLang HCA + QNorm/RoPE with zero VHA RDMA."""
+    s_rows, total_heads, _ = q_raw_local.shape
+    if s_rows <= 0:
+        return
+    pos_i64 = (
+        pos_local if pos_local.dtype == torch.int64 else pos_local.to(torch.int64)
+    )
+    kern = _get_hca_bf16_local_64h_kernel(
+        int(total_heads),
+        float(sm_scale),
+        float(q_eps),
+    )
+    kern(
+        q_raw_local,
+        pos_i64,
+        cos_sin_cache,
+        swa_bf16,
+        swa_start_local,
+        swa_lens_local,
+        comp_bf16,
+        comp_start_local,
+        comp_lens_local,
+        sinks_full,
+        out_local,
     )
 

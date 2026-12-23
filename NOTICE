@@ -12,9 +12,13 @@ architectural ideas from the following upstream open-source projects:
 
 - spark-ds41f (https://github.com/christopherowen/spark-ds41f), Apache-2.0
   By Christopher Owen. CUDA 13.5 SBSA packaging, NCCL SM121 patches,
-  TileLang/TileKernels/sparknet patch series, sequence-parallel / DirectMesh
-  prefill overlap concepts, and TileLang kernel backend integration on DGX
-  Spark (GB10).
+  TileLang v0.1.16 patch series (including SM120 packed-FP4 shared-memory
+  blockscaled MMA `0014`), warp-specialized packed-FP4 prefill W1/W3 and
+  L2-resident ticket-ordered W2 combine (`2026-12-18-tilelang-prefill`, adapted
+  for ERNIE 5.5 2-bit narrow scale codes and Gated-SiTU), sequence-parallel
+  full-heads prefill attention (`2026-12-17-prefill-sp-full-heads`, adapted for
+  ERNIE 5.5 HCA + VHA + C128), DirectMesh prefill overlap concepts, and
+  TileLang kernel backend integration on DGX Spark (GB10).
 
 - dgx-spark-networking / sparknet (https://github.com/christopherowen/dgx-spark-networking),
   Apache-2.0

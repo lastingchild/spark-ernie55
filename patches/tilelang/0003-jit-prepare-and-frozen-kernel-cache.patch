@@ -1,31 +1,14 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Christopher Owen <3221756+christopherowen@users.noreply.github.com>
-Date: Sat, 17 Oct 2026 02:38:15 +0200
+From 553bae584415307def0ddd42344921e1d9453cba Mon Sep 17 00:00:00 2001
+From: Christopher Owen <christopherowen@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 21:11:44 +0100
 Subject: [PATCH] JIT: prepare call forms ahead of their calls; a frozen kernel
  cache refuses the rest
 
-tilelang.prepare(calls) compiles lazy-mode JIT functions' call forms in one
-thread pool (lowering releases the GIL and nvcc is a subprocess) and keeps
-each kernel under the key __call__ computes for the same call, so the call is
-a cache hit. Calls are (function, args, kwargs) exactly as the call site
-passes them; progress(done, total) reports as kernels finish.
-JITImpl.prepare(calls) is the same for one function.
-
-tilelang.cache.freeze(reason) refuses every kernel not already in memory: a
-request that would load from the disk cache or compile raises
-KernelNotPreparedError, naming the kernel and, through JITImpl, the call. A
-program that runs on several processes prepares its kernels, then freezes, so a
-missing kernel fails by name in every process alike, whatever each process's
-disk cache holds, instead of compiling at an arbitrary point while the other
-processes wait. thaw() undoes it.
-Upstream-base: tile-ai/tilelang@2123e412ce2217b324c50c4ec967213906456ac5
-Rationale: Keep ahead-of-time call preparation and fail-closed in-memory cache freezing.
-Quality: A distributed rank must reject an unprepared kernel rather than compile while peers wait; thaw remains available.
-Tests: retained upstream regression tests and local source checks; see
-experiments/2026-11-04-tilelang-refresh/README.md for commands and results.
-Historical GPU results in the original message do not qualify this rebase.
-Upstream-status: Local patch; no upstream pull request as of 2026-11-04.
-
+Upstream-base: tile-ai/tilelang@640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1 (v0.1.16)
+Rationale: Keep ahead-of-time call preparation and fail-closed in-memory cache freezing, rebased onto v0.1.16's lookup() split (#3807) and process-based par_compile (#3903).
+Quality: A distributed rank must reject an unprepared kernel rather than load from disk or compile while peers wait; thaw remains available.
+Tests: CPU controls in test_tilelang_prepared_disabled_cache.py plus full GPU image and release-tests gate.
+Upstream-status: Local patch; not submitted upstream.
 ---
  tilelang/__init__.py           |  2 +-
  tilelang/cache/__init__.py     |  1 +
@@ -34,7 +17,7 @@ Upstream-status: Local patch; no upstream pull request as of 2026-11-04.
  4 files changed, 132 insertions(+), 3 deletions(-)
 
 diff --git a/tilelang/__init__.py b/tilelang/__init__.py
-index 70ea266c5..b9de6a436 100644
+index 70ea266c..b9de6a43 100644
 --- a/tilelang/__init__.py
 +++ b/tilelang/__init__.py
 @@ -197,7 +197,7 @@ if not env.is_light_import():
@@ -47,7 +30,7 @@ index 70ea266c5..b9de6a436 100644
      from .utils import (
          TensorSupplyType,  # noqa: F401
 diff --git a/tilelang/cache/__init__.py b/tilelang/cache/__init__.py
-index d69b90ac8..9e79bfec9 100644
+index 6f1c62b8..51b0eb9e 100644
 --- a/tilelang/cache/__init__.py
 +++ b/tilelang/cache/__init__.py
 @@ -8,6 +8,7 @@ from tvm.target import Target as TVMTarget
@@ -59,10 +42,10 @@ index d69b90ac8..9e79bfec9 100644
  from tilelang.jit.adapter.cython.kernel_cache import CythonKernelCache
  from tilelang.jit.adapter.nvrtc.kernel_cache import NVRTCKernelCache
 diff --git a/tilelang/cache/kernel_cache.py b/tilelang/cache/kernel_cache.py
-index 92a07099a..547252f82 100644
+index 44079f97..6c005ff0 100644
 --- a/tilelang/cache/kernel_cache.py
 +++ b/tilelang/cache/kernel_cache.py
-@@ -32,6 +32,47 @@ from tilelang.contrib.hip_resource_info import dump_to_file, load_from_file
+@@ -33,6 +33,47 @@ from tilelang.contrib.hip_resource_info import dump_to_file, load_from_file
  from tilelang import __version__
  
  
@@ -110,7 +93,7 @@ index 92a07099a..547252f82 100644
  class KernelCache:
      """
      Caches compiled kernels using a class and database persistence to avoid redundant compilation.
-@@ -345,6 +386,7 @@ class KernelCache:
+@@ -395,6 +436,7 @@ class KernelCache:
          execution_backend = backend_context.execution_backend.name
  
          if not env.is_cache_enabled():
@@ -118,19 +101,19 @@ index 92a07099a..547252f82 100644
              if verbose:
                  self.logger.info("Cache is disabled; compiling kernel without caching.")
              return JITKernel(
-@@ -381,6 +423,7 @@ class KernelCache:
+@@ -496,6 +538,7 @@ class KernelCache:
                      kernel_name,
                  )
-                 return self._memory_cache[key]
+                 return key, self._memory_cache[key]
 +        _refuse_if_frozen(func)
  
-         if verbose:
-             self.logger.debug(f"Checking disk cache for kernel {get_prim_func_name(func, '<unknown>')}")
+         if not self.supports_disk_cache:
+             return key, None
 diff --git a/tilelang/jit/__init__.py b/tilelang/jit/__init__.py
-index 3f19c3325..3de1b5256 100644
+index 497cba69..a9c858a3 100644
 --- a/tilelang/jit/__init__.py
 +++ b/tilelang/jit/__init__.py
-@@ -27,7 +27,7 @@ from tvm.target import Target
+@@ -31,7 +31,7 @@ from tvm.target import Target
  from contextlib import nullcontext
  
  from tilelang.jit.kernel import JITKernel
@@ -139,8 +122,8 @@ index 3f19c3325..3de1b5256 100644
  from tilelang.utils.device import get_available_cpu_count
  from os import path, makedirs
  from logging import getLogger
-@@ -467,6 +467,19 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
-             ignore_error=ignore_error,
+@@ -677,6 +677,19 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
+             executor=executor,
          )
  
 +    def prepare(
@@ -159,7 +142,7 @@ index 3f19c3325..3de1b5256 100644
      def compile(self, *args: _P.args, **kwargs: _P.kwargs) -> _Ret:
          prim_func = self.get_tir(*args, **kwargs)
          func_pass_configs = prim_func.attrs.get("tilelang_pass_configs", {}) if prim_func.attrs else {}
-@@ -563,7 +576,12 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
+@@ -773,7 +786,12 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
          key, kernel_args = self.func.parse_args(*args, **kwargs)
          kernel = self._kernel_cache.get(key, None)
          if kernel is None:
@@ -173,7 +156,7 @@ index 3f19c3325..3de1b5256 100644
              self._kernel_cache[key] = kernel
  
          if call_form_key is not None and self.is_lazy_mode() and not kernel_args:
-@@ -577,6 +595,73 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
+@@ -787,6 +805,73 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
              return kernel
  
  
@@ -247,3 +230,6 @@ index 3f19c3325..3de1b5256 100644
  ExecutionBackend = Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"]
  
  
+-- 
+2.43.0
+

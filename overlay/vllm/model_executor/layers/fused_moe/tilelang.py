@@ -236,12 +236,20 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
             else {}
         )
         if is_situ:
+            packed_fp4_on = (
+                os.environ.get("SPARK_ERNIE_PACKED_FP4_MOE", "1") != "0"
+            )
+            default_swizzle = "8" if packed_fp4_on else "6"
             plan_kw.update(
                 activation="situ",
                 situ_beta=float(self.moe_config.activation_situ_beta),
                 situ_linear_beta=self.moe_config.activation_situ_linear_beta,
-                prefill_block_M=96,
-                prefill_swizzle_panel=6,
+                prefill_block_M=int(
+                    os.environ.get("SPARK_ERNIE_MOE_PREFILL_BLOCK_M", "96")
+                ),
+                prefill_swizzle_panel=int(
+                    os.environ.get("SPARK_ERNIE_MOE_SWIZZLE_PANEL", default_swizzle)
+                ),
                 prefill_gate_up_threads=int(
                     os.environ.get("SPARK_ERNIE_MOE_PREFILL_THREADS", "256")
                 ),
@@ -498,15 +506,20 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
                 lookahead_hidden=hidden_states,
             )
         else:
+            use_direct_out = not self.defer_combine or self._plan.uses_l2_ticket(
+                hidden_states.shape[0]
+            )
             combine = self._plan.run(
                 x_mxfp8,
                 topk_ids,
                 topk_weights,
                 weights,
-                None if self.defer_combine else output,
+                output if use_direct_out else None,
                 workspace,
                 shared,
             )
+            if use_direct_out:
+                combine = None
         if self.defer_combine:
             self.deferred_combine = combine
 

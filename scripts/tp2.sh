@@ -19,6 +19,7 @@ WORKER="${WORKER:-spark-worker}"
 MASTER="${MASTER:-192.168.200.1}"
 API_HOST="${API_HOST:-0.0.0.0}"
 API_PORT="${API_PORT:-8100}"
+SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-ernie ERNIE-5.5-Flash-Preview}"
 MODEL="${MODEL:-/models/ERNIE-5.5-Flash-Preview}"
 CACHE_DIR="${CACHE_DIR:-\$HOME/.cache/spark-ernie55-jit}"
 VLLM_DEV="${VLLM_DEV:-\$HOME/vllm-dev}"
@@ -86,6 +87,10 @@ SPARK_ERNIE_SM121_SIGMOID_QUANT="${SPARK_ERNIE_SM121_SIGMOID_QUANT:-0}"
 SPARK_ERNIE_SM121_UNPACK_SLOT="${SPARK_ERNIE_SM121_UNPACK_SLOT:-0}"
 SPARK_ERNIE_DSA_SM121_EXTEND="${SPARK_ERNIE_DSA_SM121_EXTEND:-0}"
 SPARK_ERNIE_DSA_VHA_2SLICE="${SPARK_ERNIE_DSA_VHA_2SLICE:-0}"
+SPARK_ERNIE_PACKED_FP4_MOE="${SPARK_ERNIE_PACKED_FP4_MOE:-1}"
+SPARK_ERNIE_MOE_L2_TICKET="${SPARK_ERNIE_MOE_L2_TICKET:-1}"
+SPARK_ERNIE_MOE_PREFILL_BLOCK_M="${SPARK_ERNIE_MOE_PREFILL_BLOCK_M:-96}"
+SPARK_ERNIE_HCA_SP_FULL_HEADS="${SPARK_ERNIE_HCA_SP_FULL_HEADS:-1}"
 
 env_args=(
   -e VLLM_USE_DEEP_GEMM=1
@@ -101,6 +106,10 @@ env_args=(
   -e "SPARK_ERNIE_SM121_UNPACK_SLOT=${SPARK_ERNIE_SM121_UNPACK_SLOT}"
   -e "SPARK_ERNIE_DSA_SM121_EXTEND=${SPARK_ERNIE_DSA_SM121_EXTEND}"
   -e "SPARK_ERNIE_DSA_VHA_2SLICE=${SPARK_ERNIE_DSA_VHA_2SLICE}"
+  -e "SPARK_ERNIE_PACKED_FP4_MOE=${SPARK_ERNIE_PACKED_FP4_MOE}"
+  -e "SPARK_ERNIE_MOE_L2_TICKET=${SPARK_ERNIE_MOE_L2_TICKET}"
+  -e "SPARK_ERNIE_MOE_PREFILL_BLOCK_M=${SPARK_ERNIE_MOE_PREFILL_BLOCK_M}"
+  -e "SPARK_ERNIE_HCA_SP_FULL_HEADS=${SPARK_ERNIE_HCA_SP_FULL_HEADS}"
   -e MAX_JOBS=8
   -e MALLOC_ARENA_MAX=2
   -e MALLOC_MMAP_THRESHOLD_=131072
@@ -161,12 +170,18 @@ fi
 for m in ${EXTRA_MOUNTS:-}; do run_args+=(-v "$m"); done
 
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.89}"
-# 21.00 GiB hard KV pool cap (~2.19M persistent 1M-context tokens @ MAX_NUM_BATCHED_TOKENS=16896
-# after reserving 2*16,896 async-scheduled unsettled SWA blocks across HCA+draft groups),
-# keeping >1.0 GiB startup memguard headroom alongside DirectMesh and 12-bit packed MoE gates
-# (22.00 GiB dipped to 3.96 GiB during the 1s post-CUDA-graph dummy warmup spike under 4 GiB startup guard).
-KV_CACHE_MAX_BYTES="${KV_CACHE_MAX_BYTES:-22548578304}"
-ERNIE_NON_KV_RSS_GIB="${ERNIE_NON_KV_RSS_GIB:-84.0}"
+# Default KV pool cap: 19.75 GiB (~2.06M persistent 1M-context tokens) when
+# HCA SP Full-Heads is enabled (+1.88 GiB HCA peer shard - 0.87 GiB MoE y workspace
+# = +1.01 GiB net, leaving >1.25 GiB startup memguard margin), or 21.00 GiB when off.
+if [ "${SPARK_ERNIE_HCA_SP_FULL_HEADS}" != "0" ]; then
+  _DEFAULT_KV_BYTES="21206401024"
+  _DEFAULT_NON_KV_GIB="85.2"
+else
+  _DEFAULT_KV_BYTES="22548578304"
+  _DEFAULT_NON_KV_GIB="84.0"
+fi
+KV_CACHE_MAX_BYTES="${KV_CACHE_MAX_BYTES:-${_DEFAULT_KV_BYTES}}"
+ERNIE_NON_KV_RSS_GIB="${ERNIE_NON_KV_RSS_GIB:-${_DEFAULT_NON_KV_GIB}}"
 MIN_STEADY_HEADROOM_GIB="${MIN_STEADY_HEADROOM_GIB:-8.0}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-16896}"
@@ -175,8 +190,9 @@ ENABLE_FLASHINDEXER="${ENABLE_FLASHINDEXER:-1}"
 FLASHINDEXER_MIN_KV_LEN="${FLASHINDEXER_MIN_KV_LEN:-262144}"
 env_args+=(-e "SPARK_ERNIE_FLASHINDEXER_MIN_KV_LEN=${FLASHINDEXER_MIN_KV_LEN}")
 
+read -r -a _served_model_names <<<"$SERVED_MODEL_NAME"
 serve=(
-  /models/ernie --served-model-name ernie --host "$API_HOST" --port "$API_PORT" --trust-remote-code
+  /models/ernie --served-model-name "${_served_model_names[@]}" --host "$API_HOST" --port "$API_PORT" --trust-remote-code
   --tensor-parallel-size 2 --nnodes 2 --master-addr "$MASTER" --master-port 29501
   --load-format direct
   --moe-backend tilelang --kv-cache-dtype fp8 --max-model-len "$MAX_MODEL_LEN" --max-num-seqs 8
