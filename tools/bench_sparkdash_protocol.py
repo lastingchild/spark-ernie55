@@ -497,7 +497,7 @@ def run_decode_bench(
 def main() -> None:
     ap = argparse.ArgumentParser(description="sparkDash-protocol Prefill & Decode benchmark")
     ap.add_argument("--url", default="http://127.0.0.1:8100", help="OpenAI-compatible base URL")
-    ap.add_argument("--model", default="ernie", help="Served model ID")
+    ap.add_argument("--model", default="ERNIE-5.5-Flash-Preview", help="Served model ID")
     ap.add_argument("--mode", choices=("all", "prefill", "decode"), default="all")
     ap.add_argument("--thinking", choices=("false", "true", "both"), default="false")
     ap.add_argument("--max-tokens", type=int, default=2048)

@@ -26,6 +26,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("mode", choices=["prefill", "decode"])
     ap.add_argument("--url", default="http://127.0.0.1:8100")
+    ap.add_argument("--model", default="ERNIE-5.5-Flash-Preview")
     ap.add_argument("--words", type=int, default=2700)
     a = ap.parse_args()
     rng = random.Random()
@@ -35,7 +36,7 @@ def main():
         max_tokens = 1
     else:
         text, max_tokens = "Write a short story about a lighthouse keeper.", 128
-    body = {"model": "ernie", "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens,
+    body = {"model": a.model, "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens,
             "temperature": 0, "chat_template_kwargs": {"reasoning_effort": "low"}}
     post(a.url + "/v1/chat/completions", dict(body, messages=[{"role": "user", "content": "warm up"}], max_tokens=4))
     post(a.url + "/start_profile")

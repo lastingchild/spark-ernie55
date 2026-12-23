@@ -36,10 +36,11 @@ def run_req(
     max_tokens: int = 256,
     temperature: float = 0.0,
     reasoning_effort: str = "low",
+    model: str = "ERNIE-5.5-Flash-Preview",
 ) -> dict:
     body = json.dumps(
         {
-            "model": "ernie",
+            "model": model,
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
@@ -119,6 +120,7 @@ def show(name: str, r: dict) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8100")
+    ap.add_argument("--model", default="ERNIE-5.5-Flash-Preview")
     ap.add_argument("--cool-nodes", default="", help="Comma-separated SSH hosts to thermally gate (e.g. head,worker)")
     ap.add_argument("--max-gpu-temp", type=float, default=60.0)
     ap.add_argument("--max-cpu-temp", type=float, default=70.0)
@@ -142,7 +144,7 @@ def main() -> None:
     )
 
     # Warmup
-    _ = run_req(base, [{"role": "user", "content": "Say ok"}], max_tokens=16, temperature=0.0)
+    _ = run_req(base, [{"role": "user", "content": "Say ok"}], max_tokens=16, temperature=0.0, model=args.model)
 
     wait_cooldown(cool, "decode-code", is_phase=True)
     r_code = run_req(
@@ -158,6 +160,7 @@ def main() -> None:
         ],
         max_tokens=256,
         temperature=0.0,
+        model=args.model,
     )
     show("decode-code T=0", r_code)
 
@@ -166,11 +169,11 @@ def main() -> None:
         "매입세액공제 방식, 전환 기준을 실무 사례 중심으로 자세히 설명해 주세요."
     )
     wait_cooldown(cool, "decode-ko-T0", is_phase=False)
-    r_prose0 = run_req(base, [{"role": "user", "content": ko_prompt}], max_tokens=256, temperature=0.0)
+    r_prose0 = run_req(base, [{"role": "user", "content": ko_prompt}], max_tokens=256, temperature=0.0, model=args.model)
     show("decode-ko T=0", r_prose0)
 
     wait_cooldown(cool, "decode-ko-T06", is_phase=False)
-    r_prose6 = run_req(base, [{"role": "user", "content": ko_prompt}], max_tokens=256, temperature=0.6)
+    r_prose6 = run_req(base, [{"role": "user", "content": ko_prompt}], max_tokens=256, temperature=0.6, model=args.model)
     show("decode-ko T=0.6", r_prose6)
 
     wait_cooldown(cool, "decode-en-T0", is_phase=False)
@@ -184,6 +187,7 @@ def main() -> None:
         ],
         max_tokens=256,
         temperature=0.0,
+        model=args.model,
     )
     show("decode-en T=0", r_en)
 
@@ -199,7 +203,7 @@ def main() -> None:
         + "\nSummarize the main technical theme in one short sentence."
     )
     wait_cooldown(cool, "prefill-4k", is_phase=True)
-    r_pf4 = run_req(base, [{"role": "user", "content": p4k}], max_tokens=8, temperature=0.0)
+    r_pf4 = run_req(base, [{"role": "user", "content": p4k}], max_tokens=8, temperature=0.0, model=args.model)
     show("prefill-4k", r_pf4)
 
     p8k = (
@@ -208,7 +212,7 @@ def main() -> None:
         + "\nSummarize the main technical theme in one short sentence."
     )
     wait_cooldown(cool, "prefill-8k", is_phase=False)
-    r_pf8 = run_req(base, [{"role": "user", "content": p8k}], max_tokens=8, temperature=0.0)
+    r_pf8 = run_req(base, [{"role": "user", "content": p8k}], max_tokens=8, temperature=0.0, model=args.model)
     show("prefill-8k", r_pf8)
 
     print("\n--- Quality sample (KO T=0, first 350 chars) ---")

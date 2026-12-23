@@ -19,7 +19,8 @@ WORKER="${WORKER:-spark-worker}"
 MASTER="${MASTER:-192.168.200.1}"
 API_HOST="${API_HOST:-0.0.0.0}"
 API_PORT="${API_PORT:-8100}"
-SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-ernie ERNIE-5.5-Flash-Preview}"
+SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-ERNIE-5.5-Flash-Preview}"
+LEGACY_ERNIE_ALIAS="${LEGACY_ERNIE_ALIAS:-0}"
 MODEL="${MODEL:-/models/ERNIE-5.5-Flash-Preview}"
 CACHE_DIR="${CACHE_DIR:-\$HOME/.cache/spark-ernie55-jit}"
 VLLM_DEV="${VLLM_DEV:-\$HOME/vllm-dev}"
@@ -200,6 +201,13 @@ FLASHINDEXER_MIN_KV_LEN="${FLASHINDEXER_MIN_KV_LEN:-262144}"
 env_args+=(-e "SPARK_ERNIE_FLASHINDEXER_MIN_KV_LEN=${FLASHINDEXER_MIN_KV_LEN}")
 
 read -r -a _served_model_names <<<"$SERVED_MODEL_NAME"
+if [ "${LEGACY_ERNIE_ALIAS}" = "1" ]; then
+  _has_legacy=0
+  for _m in "${_served_model_names[@]}"; do
+    [ "$_m" = "ernie" ] && _has_legacy=1
+  done
+  [ "$_has_legacy" = "0" ] && _served_model_names+=("ernie")
+fi
 serve=(
   /models/ernie --served-model-name "${_served_model_names[@]}" --host "$API_HOST" --port "$API_PORT" --trust-remote-code
   --tensor-parallel-size 2 --nnodes 2 --master-addr "$MASTER" --master-port 29501

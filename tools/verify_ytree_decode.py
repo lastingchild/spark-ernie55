@@ -939,13 +939,13 @@ def main() -> None:
 
     p_chk = sub.add_parser("check", help="Run single-server Gates 1-3 on a live SPARK_ERNIE_TREE_VERIFY=1 server")
     p_chk.add_argument("--url", default="http://127.0.0.1:8100")
-    p_chk.add_argument("--model", default="ernie")
+    p_chk.add_argument("--model", default="ERNIE-5.5-Flash-Preview")
     p_chk.add_argument("--max-tokens", type=int, default=300)
     p_chk.add_argument("--quick", action="store_true")
 
     p_col = sub.add_parser("collect", help="Collect ground-truth reference JSON from a NO_SPEC=1 server")
     p_col.add_argument("--url", default="http://127.0.0.1:8100")
-    p_col.add_argument("--model", default="ernie")
+    p_col.add_argument("--model", default="ERNIE-5.5-Flash-Preview")
     p_col.add_argument("--max-tokens", type=int, default=300)
     p_col.add_argument("--num-dist-seeds", type=int, default=64)
     p_col.add_argument("--num-seq-seeds", type=int, default=6)
@@ -953,7 +953,7 @@ def main() -> None:
 
     p_cmp = sub.add_parser("compare", help="Collect from Y-Tree server and verify Gates 1-3 against NO_SPEC=1 ref JSON")
     p_cmp.add_argument("--url", default="http://127.0.0.1:8100")
-    p_cmp.add_argument("--model", default="ernie")
+    p_cmp.add_argument("--model", default="ERNIE-5.5-Flash-Preview")
     p_cmp.add_argument("--ref", required=True)
     p_cmp.add_argument("--out", required=True)
 

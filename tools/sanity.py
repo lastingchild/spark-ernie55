@@ -41,7 +41,7 @@ def ask(a, prompt):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--url", default="http://127.0.0.1:8100")
-    ap.add_argument("--model", default="ernie")
+    ap.add_argument("--model", default="ERNIE-5.5-Flash-Preview")
     ap.add_argument("--effort", default="high")
     ap.add_argument("--max-tokens", type=int, default=8192)
     a = ap.parse_args()

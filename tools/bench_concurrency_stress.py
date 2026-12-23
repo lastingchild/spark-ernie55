@@ -644,7 +644,7 @@ def run_lane6_post_stress_integrity(url: str) -> dict[str, Any]:
 def main() -> None:
     ap = argparse.ArgumentParser(description="TP=2 Concurrency, Preemption & UMA Stress Suite")
     ap.add_argument("--url", default="http://127.0.0.1:8100")
-    ap.add_argument("--model", default="ernie")
+    ap.add_argument("--model", default="ERNIE-5.5-Flash-Preview")
     ap.add_argument(
         "--lanes",
         default="multiprefill,staggered_c4,mixed_itl,hetero_chaos,fi_preempt,post_integrity",

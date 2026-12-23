@@ -43,7 +43,7 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bench_sparkdash_protocol import CooldownConfig, wait_cooldown
 
-DEFAULT_MODEL = "ernie"
+DEFAULT_MODEL = "ERNIE-5.5-Flash-Preview"
 DEFAULT_API_PORT = 8100
 DEFAULT_TOP_LOGPROBS = 20
 DEFAULT_NLL_REFERENCE = Path(__file__).resolve().parent.parent / "docs" / "nll_reference.json"

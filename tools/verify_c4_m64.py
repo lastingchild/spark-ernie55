@@ -31,17 +31,17 @@ def resolve_model(url: str, requested: str | None) -> str:
         with urllib.request.urlopen(f"{url.rstrip('/')}/v1/models", timeout=10) as resp:
             data = json.loads(resp.read()).get("data") or []
         ids = [m["id"] for m in data if isinstance(m, dict) and m.get("id")]
-        if "ernie" in ids:
-            return "ernie"
+        if "ERNIE-5.5-Flash-Preview" in ids:
+            return "ERNIE-5.5-Flash-Preview"
         if ids:
             return ids[0]
     except Exception:
         pass
-    return "ernie"
+    return "ERNIE-5.5-Flash-Preview"
 
 
 def query(
-    url: str, prompt: str, max_tokens: int, model: str = "ernie"
+    url: str, prompt: str, max_tokens: int, model: str = "ERNIE-5.5-Flash-Preview"
 ) -> tuple[list[str], list[float], int]:
     body = {
         "model": model,
@@ -74,7 +74,7 @@ def compare(
 
 
 def run_batch(
-    url: str, items: list[tuple[str, str]], max_tokens: int, model: str = "ernie"
+    url: str, items: list[tuple[str, str]], max_tokens: int, model: str = "ERNIE-5.5-Flash-Preview"
 ) -> list[tuple[str, tuple[list[str], list[float], int]]]:
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(items)) as ex:
         futs = [(n, ex.submit(query, url, t, max_tokens, model)) for n, t in items]

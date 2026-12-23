@@ -224,14 +224,14 @@ def main() -> int:
 
     p_col = sub.add_parser("collect", help="Collect reference outputs (e.g. from NO_SPEC=1)")
     p_col.add_argument("--url", default="http://127.0.0.1:8100")
-    p_col.add_argument("--model", default="ernie")
+    p_col.add_argument("--model", default="ERNIE-5.5-Flash-Preview")
     p_col.add_argument("--max-tokens", type=int, default=256)
     p_col.add_argument("--seed", type=int, default=42)
     p_col.add_argument("--out", required=True)
 
     p_cmp = sub.add_parser("compare", help="Collect from candidate server and compare against reference JSON")
     p_cmp.add_argument("--url", default="http://127.0.0.1:8100")
-    p_cmp.add_argument("--model", default="ernie")
+    p_cmp.add_argument("--model", default="ERNIE-5.5-Flash-Preview")
     p_cmp.add_argument("--ref", required=True)
     p_cmp.add_argument("--max-tokens", type=int, default=256)
     p_cmp.add_argument("--seed", type=int, default=42)
