@@ -10,6 +10,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 NODE="local"
 SYNC_TO=""
+ALLOW_LIVE=0
 if [ $# -ge 1 ] && [[ "$1" != --* ]]; then
   NODE="$1"
   shift
@@ -19,9 +20,39 @@ fi
 while [ $# -gt 0 ]; do
   case "$1" in
     --sync-to) SYNC_TO="${2:?missing peer}"; shift 2 ;;
+    --allow-live) ALLOW_LIVE=1; shift ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+
+NAME="${CONTAINER_NAME:-ernie-tp2}"
+check_not_serving() {
+  local target="$1" running=""
+  [ "$ALLOW_LIVE" = "1" ] && return 0
+  if [ "$target" = "local" ]; then
+    running="$(docker inspect --format '{{.State.Running}}' "$NAME" 2>/dev/null || true)"
+  else
+    running="$(ssh "$target" "docker inspect --format '{{.State.Running}}' $NAME 2>/dev/null || true")"
+  fi
+  if [ "$running" = "true" ]; then
+    echo "ERROR: serving container '$NAME' is running on $target (~115 GiB UMA resident)." >&2
+    echo "       Stop it first ('./scripts/tp2.sh down') to avoid tripping memguard during build/load, or pass --allow-live." >&2
+    exit 1
+  fi
+}
+
+reclaim_docker_uma() {
+  local target="$1"
+  local cmd='if [ -z "$(docker ps -q 2>/dev/null)" ]; then sudo -n systemctl restart docker 2>/dev/null || true; fi; sudo -n sync 2>/dev/null && echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true'
+  if [ "$target" = "local" ]; then
+    [ "$ALLOW_LIVE" = "1" ] || eval "$cmd"
+  else
+    [ "$ALLOW_LIVE" = "1" ] || ssh "$target" "$cmd"
+  fi
+}
+
+check_not_serving "$NODE"
+[ -n "$SYNC_TO" ] && check_not_serving "$SYNC_TO"
 
 REV="$(tr -d '[:space:]' < "$ROOT/overlay/VLLM_REV")"
 IMAGE="${IMAGE_NAME:-spark-ernie55}:${REV}"
@@ -44,6 +75,7 @@ else
 fi
 
 echo "Built $IMAGE on $NODE"
+[ -n "$SYNC_TO" ] || reclaim_docker_uma "$NODE"
 
 if [ -n "$SYNC_TO" ]; then
   SYNC_PORT="${SYNC_PORT:-29599}"
@@ -66,5 +98,7 @@ if [ -n "$SYNC_TO" ]; then
       ssh "$NODE" "docker save $IMAGE | zstd -T0 -1" | ssh "$SYNC_TO" "zstd -d | docker load"
     fi
   fi
+  reclaim_docker_uma "$NODE"
+  reclaim_docker_uma "$SYNC_TO"
   echo "Synced $IMAGE to $SYNC_TO"
 fi

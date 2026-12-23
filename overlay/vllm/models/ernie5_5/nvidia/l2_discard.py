@@ -15,6 +15,7 @@ and zero effect on numerical outputs (0-ULP).
 Environment:
   SPARK_ERNIE_PF_DISCARD_L2=1          enable (default: 1; set 0 to disable)
   SPARK_ERNIE_PF_DISCARD_MIN_BYTES     minimum tensor byte size to launch (default: 65536)
+  SPARK_ERNIE_PF_DISCARD_MAX_BYTES     trailing byte window to discard (default: 25165824 = 24 MiB GB10 L2; 0 = unbounded)
 """
 
 from __future__ import annotations
@@ -38,11 +39,23 @@ _MIN_DISCARD_BYTES = max(
     L2_CACHE_LINE_BYTES,
     int(os.environ.get("SPARK_ERNIE_PF_DISCARD_MIN_BYTES", "65536")),
 )
+_MAX_DISCARD_BYTES = max(
+    0,
+    int(os.environ.get("SPARK_ERNIE_PF_DISCARD_MAX_BYTES", str(24 * 1024 * 1024))),
+)
 _warmed_devices: set[int] = set()
 
 
-def compute_discard_l2_aligned_range(addr: int, nbytes: int) -> tuple[int, int]:
+def compute_discard_l2_aligned_range(
+    addr: int, nbytes: int, max_bytes: int | None = None
+) -> tuple[int, int]:
     """Return `(aligned_addr, num_lines)` strictly inside `[addr, addr + nbytes)`.
+
+    When `max_bytes` (default `SPARK_ERNIE_PF_DISCARD_MAX_BYTES`, 24 MiB = GB10
+    physical L2 capacity) is positive and `nbytes > max_bytes`, clamps to the
+    trailing `max_bytes` sub-range `[addr + nbytes - max_bytes, addr + nbytes)`
+    since earlier cache lines of a sequentially written scratch buffer were
+    already evicted from L2 while writing the tail.
 
     Guarantees zero bytes outside `[addr, addr + nbytes)` are ever invalidated,
     even when `addr` or `addr + nbytes` shares a 128-byte cache line with an
@@ -51,8 +64,10 @@ def compute_discard_l2_aligned_range(addr: int, nbytes: int) -> tuple[int, int]:
     if addr <= 0 or nbytes < L2_CACHE_LINE_BYTES:
         return 0, 0
     end = addr + nbytes
+    cap = _MAX_DISCARD_BYTES if max_bytes is None else max_bytes
+    start = max(addr, end - cap) if cap > 0 else addr
     mask = ~(L2_CACHE_LINE_BYTES - 1)
-    a_begin = (addr + (L2_CACHE_LINE_BYTES - 1)) & mask
+    a_begin = (start + (L2_CACHE_LINE_BYTES - 1)) & mask
     a_end = end & mask
     if a_end <= a_begin:
         return 0, 0
@@ -121,8 +136,9 @@ def warmup_l2_discard(device: torch.device) -> bool:
             )
         torch.cuda.synchronize(device)
     logger.info_once(
-        "ERNIE 5.5 prefill dead-buffer L2 discard ready (min_bytes=%d, max_ctas=%d).",
+        "ERNIE 5.5 prefill dead-buffer L2 discard ready (min_bytes=%d, max_bytes=%d, max_ctas=%d).",
         _MIN_DISCARD_BYTES,
+        _MAX_DISCARD_BYTES,
         _MAX_GRID_CTAS,
     )
     return True

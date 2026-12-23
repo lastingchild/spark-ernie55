@@ -1692,7 +1692,8 @@ def sigmoid_mul_quant_fp8(
             use_sm121_smq
             and x.dtype == torch.bfloat16
             and gate.dtype == torch.bfloat16
-            and gate.is_contiguous()
+            and gate.ndim == 2
+            and gate.stride(-1) == 1
         ):
             from .sm121_ops import has_sm121_op
 
@@ -2998,29 +2999,23 @@ class Ernie5_5HCAAttentionMixin:
         L = int(sp.local_rows)
         my_rows = L if sp.rank == 0 else num_tokens - L
         my_sl = slice(0, L) if sp.rank == 0 else slice(L, num_tokens)
+        local_fp8 = sp.pop_ready_local_fp8(hidden_states)
         x_mine = hidden_states[:my_rows]
 
-        # 1) Local front projection (wqa_wkv + q_fp8/kv_rmsnorm + c128_local)
+        # 1) Local front projection (wqa_wkv + c128_local + strided q_fp8/kv_rmsnorm)
         qr_kv_mine = torch.empty(
             (my_rows, self.q_lora_rank + self.head_dim),
             dtype=orig_dtype,
             device=dev,
         )
-        apply_fp8_linear_into(self.fused_wqa_wkv, x_mine, qr_kv_mine)
-        qr_in_m, kv_in_m = qr_kv_mine.split(
-            [self.q_lora_rank, self.head_dim], dim=-1
-        )
-        kv_local = torch.empty((L, self.head_dim), dtype=orig_dtype, device=dev)
-        qr_q_mine, qr_s_mine = fused_q_fp8_kv_rmsnorm_deepgemm(
-            qr_in_m,
-            kv_in_m,
-            kv_local[:my_rows],
-            self.q_norm.weight.data,
-            self.kv_norm.weight.data,
-            self.eps,
-        )
-        if my_rows < L:
-            kv_local[my_rows:].zero_()
+        if local_fp8 is not None and local_fp8[0].shape[0] == my_rows:
+            q_mine, s_mine = local_fp8
+            apply_fp8_linear_into(
+                self.fused_wqa_wkv, q_mine, qr_kv_mine, scale=s_mine
+            )
+            del q_mine, s_mine
+        else:
+            apply_fp8_linear_into(self.fused_wqa_wkv, x_mine, qr_kv_mine)
 
         c128_fast = _sp_c128_can_run(self, sp)
         kv_score_local = torch.mm(
@@ -3036,7 +3031,19 @@ class Ernie5_5HCAAttentionMixin:
         c128_bf16 = c128_payload.contiguous().view(torch.bfloat16)
         pack_cols = self.head_dim + c128_bf16.shape[1]
         pack_local = torch.empty((L, pack_cols), dtype=torch.bfloat16, device=dev)
-        pack_local[:, : self.head_dim].copy_(kv_local)
+        qr_in_m, kv_in_m = qr_kv_mine.split(
+            [self.q_lora_rank, self.head_dim], dim=-1
+        )
+        qr_q_mine, qr_s_mine = fused_q_fp8_kv_rmsnorm_deepgemm(
+            qr_in_m,
+            kv_in_m,
+            pack_local[:my_rows, : self.head_dim],
+            self.q_norm.weight.data,
+            self.kv_norm.weight.data,
+            self.eps,
+        )
+        if my_rows < L:
+            pack_local[my_rows:, : self.head_dim].zero_()
         pack_local[:, self.head_dim :].copy_(c128_bf16)
         pack_full = torch.empty(
             (num_tokens, pack_cols), dtype=torch.bfloat16, device=dev
@@ -3151,8 +3158,7 @@ class Ernie5_5HCAAttentionMixin:
             float(self.scale),
             float(self.eps),
         )
-        if my_rows > 64:
-            discard_dead_l2(q_raw_local)
+        del q_raw_local
 
         # 5) Rank-local 64-head VHA + inv-RoPE + 1x128 UE8M0 FP8 quant
         aligned_m = get_tma_aligned_size(my_rows, torch.int32.itemsize)
@@ -3206,7 +3212,7 @@ class Ernie5_5HCAAttentionMixin:
         q_wob1, s_wob1 = sigmoid_mul_quant_fp8(z_g[4:], gate_local[:, 4096:])
         if my_rows > 64:
             discard_dead_l2(z_g)
-            discard_dead_l2(gate_local)
+        del gate_local
 
         out_local = torch.empty((L, 4096), dtype=orig_dtype, device=dev)
         torch.ops.vllm.fp8_gemm_nt_op(
@@ -3303,13 +3309,14 @@ class Ernie5_5HCAAttentionMixin:
             return _l2pf_wo_b
         return lambda z: self.wo_b(z * g)
 
-    def can_use_mhc_fused_fp8_dbo(self, sp: object) -> bool:
-        """Return True when SP prefill attention consumes `start_gather_fp8_dbo(x, extra=None)`."""
+    def can_use_mhc_fused_fp8_dbo(self, sp: object) -> bool | str:
+        """Return `'local'` for HCA SP Full-Heads inline FP8, or True for 32h DBO gather."""
         if sp is None or self.indexer is not None or self.compressor is None:
             return False
-        if self._can_use_sp_full_heads(sp):
-            return False
         from .sp_prefill import can_use_prequant_fp8
+
+        if self._can_use_sp_full_heads(sp):
+            return "local" if can_use_prequant_fp8(self.fused_wqa_wkv) else False
 
         return (
             can_use_prequant_fp8(self.fused_wqa_wkv)

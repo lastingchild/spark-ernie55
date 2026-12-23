@@ -17,7 +17,9 @@ from vllm.model_executor.kernels.mhc.tilelang import (
 )
 from vllm.utils.torch_utils import direct_register_custom_op
 
-_MHC_L2_TILE_ROWS = 384
+_MHC_L2_TILE_ROWS = max(
+    64, min(1024, int(os.environ.get("SPARK_ERNIE_MHC_TILE_ROWS", "384")))
+)
 _MHC_TAIL_SCRATCH: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 _MHC_TAIL_RESIDUAL_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
 _INVARIANT_PREFILL_MISC = (
@@ -368,7 +370,7 @@ def mhc_fused_post_pre_tilelang(
     norm_eps: float = 1e-6,
     extra_pair: tuple[torch.Tensor, torch.Tensor] | None = None,
     allow_inplace: bool = True,
-    fuse_fp8_dbo: bool = False,
+    fuse_fp8_dbo: bool | str = False,
     emit_bf16: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run one MHC post block followed by the next MHC pre block.
@@ -595,7 +597,7 @@ def mhc_fused_post_pre_tilelang(
 
                 fn_packed = get_fn_bf16x2_sm121(fnc)
                 scr = _MHC_SM121_SCRATCH.get(dev_idx)
-                if scr is None:
+                if scr is None or scr[0].shape[1] < _MHC_L2_TILE_ROWS:
                     scr = (
                         torch.empty(
                             (16, _MHC_L2_TILE_ROWS, 24),
@@ -612,15 +614,21 @@ def mhc_fused_post_pre_tilelang(
                 p_scr, s_scr = scr
 
                 dbo_ctx = None
+                local_fp8_ctx = None
                 sp_ref = None
                 if fuse_fp8_dbo:
                     from vllm.models.ernie5_5.nvidia.sp_prefill import current_sp
 
                     sp_ref = current_sp()
                     if sp_ref is not None and num_tokens == sp_ref.local_rows:
-                        dbo_ctx = sp_ref.begin_mhc_fused_gather_fp8_dbo(
-                            hidden_size, residual_flat.device
-                        )
+                        if fuse_fp8_dbo == "local":
+                            local_fp8_ctx = sp_ref.begin_mhc_fused_local_fp8(
+                                hidden_size, residual_flat.device
+                            )
+                        else:
+                            dbo_ctx = sp_ref.begin_mhc_fused_gather_fp8_dbo(
+                                hidden_size, residual_flat.device
+                            )
 
                 if dbo_ctx is not None:
                     (
@@ -636,6 +644,11 @@ def mhc_fused_post_pre_tilelang(
                         _my_sl,
                         _peer_sl,
                     ) = dbo_ctx
+                    eff_emit_bf16 = bool(emit_bf16)
+                elif local_fp8_ctx is not None:
+                    my_rows, q_mine, s_mine = local_fp8_ctx
+                    send_addr = 0
+                    out_w = 0
                     eff_emit_bf16 = bool(emit_bf16)
                 else:
                     send_addr = 0
@@ -679,6 +692,10 @@ def mhc_fused_post_pre_tilelang(
                 if dbo_ctx is not None and sp_ref is not None:
                     sp_ref.finish_mhc_fused_gather_fp8_dbo(
                         layer_input_cur.data_ptr(), dbo_ctx
+                    )
+                elif local_fp8_ctx is not None and sp_ref is not None:
+                    sp_ref.finish_mhc_fused_local_fp8(
+                        layer_input_cur.data_ptr(), local_fp8_ctx
                     )
             else:
                 from vllm.models.ernie5_5.nvidia.mhc_prefill import get_fn_bf16x2

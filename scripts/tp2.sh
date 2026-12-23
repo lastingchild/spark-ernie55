@@ -91,6 +91,9 @@ SPARK_ERNIE_PACKED_FP4_MOE="${SPARK_ERNIE_PACKED_FP4_MOE:-1}"
 SPARK_ERNIE_MOE_L2_TICKET="${SPARK_ERNIE_MOE_L2_TICKET:-1}"
 SPARK_ERNIE_MOE_PREFILL_BLOCK_M="${SPARK_ERNIE_MOE_PREFILL_BLOCK_M:-96}"
 SPARK_ERNIE_HCA_SP_FULL_HEADS="${SPARK_ERNIE_HCA_SP_FULL_HEADS:-1}"
+SPARK_ERNIE_MOE_SP_LOCAL_FC1="${SPARK_ERNIE_MOE_SP_LOCAL_FC1:-1}"
+SPARK_ERNIE_PF_DISCARD_MAX_BYTES="${SPARK_ERNIE_PF_DISCARD_MAX_BYTES:-25165824}"
+SPARK_ERNIE_MHC_TILE_ROWS="${SPARK_ERNIE_MHC_TILE_ROWS:-384}"
 
 env_args=(
   -e VLLM_USE_DEEP_GEMM=1
@@ -110,6 +113,9 @@ env_args=(
   -e "SPARK_ERNIE_MOE_L2_TICKET=${SPARK_ERNIE_MOE_L2_TICKET}"
   -e "SPARK_ERNIE_MOE_PREFILL_BLOCK_M=${SPARK_ERNIE_MOE_PREFILL_BLOCK_M}"
   -e "SPARK_ERNIE_HCA_SP_FULL_HEADS=${SPARK_ERNIE_HCA_SP_FULL_HEADS}"
+  -e "SPARK_ERNIE_MOE_SP_LOCAL_FC1=${SPARK_ERNIE_MOE_SP_LOCAL_FC1}"
+  -e "SPARK_ERNIE_PF_DISCARD_MAX_BYTES=${SPARK_ERNIE_PF_DISCARD_MAX_BYTES}"
+  -e "SPARK_ERNIE_MHC_TILE_ROWS=${SPARK_ERNIE_MHC_TILE_ROWS}"
   -e MAX_JOBS=8
   -e MALLOC_ARENA_MAX=2
   -e MALLOC_MMAP_THRESHOLD_=131072
@@ -170,16 +176,19 @@ fi
 for m in ${EXTRA_MOUNTS:-}; do run_args+=(-v "$m"); done
 
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.89}"
-# Default KV pool cap: 19.75 GiB (~2.06M persistent 1M-context tokens) when
-# HCA SP Full-Heads is enabled (+1.88 GiB HCA peer shard - 0.87 GiB MoE y workspace
-# = +1.01 GiB net, leaving >1.25 GiB startup memguard margin), or 21.00 GiB when off.
+# Default KV pool cap: 18.00 GiB (~1.69M persistent 1M-context tokens, 1.61x @ 1M /
+# 3.22x @ 524K) when HCA SP Full-Heads is enabled (+1.88 GiB HCA peer shard - 0.85 GiB
+# MoE y workspace + ~1.5 GiB PyTorch caching-allocator slack, leaving ~0.8 GiB margin
+# above the 4.0 GiB startup memguard peak on head and ~7.0 GiB steady headroom), or
+# 21.00 GiB when off.
 if [ "${SPARK_ERNIE_HCA_SP_FULL_HEADS}" != "0" ]; then
-  _DEFAULT_KV_BYTES="21206401024"
-  _DEFAULT_NON_KV_GIB="85.2"
+  _DEFAULT_KV_BYTES="19327352832"
+  _DEFAULT_NON_KV_GIB="88.2"
 else
   _DEFAULT_KV_BYTES="22548578304"
   _DEFAULT_NON_KV_GIB="84.0"
 fi
+COLD_JIT_KV_RESERVE_BYTES="${COLD_JIT_KV_RESERVE_BYTES:-1610612736}"
 KV_CACHE_MAX_BYTES="${KV_CACHE_MAX_BYTES:-${_DEFAULT_KV_BYTES}}"
 ERNIE_NON_KV_RSS_GIB="${ERNIE_NON_KV_RSS_GIB:-${_DEFAULT_NON_KV_GIB}}"
 MIN_STEADY_HEADROOM_GIB="${MIN_STEADY_HEADROOM_GIB:-8.0}"
@@ -318,28 +327,57 @@ case "${1:-}" in
       fi
     done
 
-    # Physical-UMA coexistence-safe KV pool cap (`KV_CACHE_MAX_BYTES`, default 22.00 GiB = ~3.02M tokens).
-    # Automatically deducts NVMe pinned staging buffer (`KV_OFFLOAD_STAGING_BYTES`) when `KV_OFFLOAD_DIR` is active.
+    # Physical-UMA coexistence-safe KV pool cap (`KV_CACHE_MAX_BYTES`).
+    # Automatically deducts NVMe pinned staging (`KV_OFFLOAD_STAGING_BYTES`) and,
+    # when TileLang cubin cache is cold (<100 cubins), a temporary 1.50 GiB margin
+    # for first-boot nvcc/ptxas subprocess RSS, then clamps downward to `allow_b`
+    # instead of falling back to `--gpu-memory-utilization` (which can overshoot).
     eff_cap_bytes="$KV_CACHE_MAX_BYTES"
     if [ -n "${KV_OFFLOAD_DIR:-}" ] && [ "$eff_cap_bytes" -gt "$KV_OFFLOAD_STAGING_BYTES" ]; then
       eff_cap_bytes=$(( eff_cap_bytes - KV_OFFLOAD_STAGING_BYTES ))
+    fi
+    if [ "$COLD_JIT_KV_RESERVE_BYTES" -gt 0 ] && [ "$eff_cap_bytes" -gt "$COLD_JIT_KV_RESERVE_BYTES" ]; then
+      min_cubins=999999
+      for node in "$HEAD" "$WORKER"; do
+        cnt="$(ssh "$node" "d=\"$CACHE_DIR/tilelang\"; [ -d \"\$d\" ] && find \"\$d\" -name '*.cubin' 2>/dev/null | wc -l || echo 0")"
+        cnt="${cnt//[[:space:]]/}"
+        [ -n "$cnt" ] || cnt=0
+        (( cnt < min_cubins )) && min_cubins="$cnt"
+      done
+      if (( min_cubins < 100 )); then
+        eff_cap_bytes=$(( eff_cap_bytes - COLD_JIT_KV_RESERVE_BYTES ))
+        echo "INFO: Cold TileLang cache detected (min_cubins=${min_cubins} < 100); reserving $(awk -v b="$COLD_JIT_KV_RESERVE_BYTES" 'BEGIN{printf "%.2f", b/1073741824.0}') GiB temporary JIT RSS margin." >&2
+      fi
     fi
     if [ "$eff_cap_bytes" -gt 0 ]; then
       head_avail_kb="$(ssh "$HEAD" "awk '/^MemAvailable:/ {print \$2}' /proc/meminfo")"
       worker_avail_kb="$(ssh "$WORKER" "awk '/^MemAvailable:/ {print \$2}' /proc/meminfo")"
       min_avail_kb=$(( head_avail_kb < worker_avail_kb ? head_avail_kb : worker_avail_kb ))
-      kv_decision="$(awk         -v avail_kb="$min_avail_kb"         -v non_kv_gib="$ERNIE_NON_KV_RSS_GIB"         -v headroom_gib="$MIN_STEADY_HEADROOM_GIB"         -v cap_bytes="$eff_cap_bytes"         'BEGIN {
+      kv_decision="$(awk \
+        -v avail_kb="$min_avail_kb" \
+        -v non_kv_gib="$ERNIE_NON_KV_RSS_GIB" \
+        -v headroom_gib="$MIN_STEADY_HEADROOM_GIB" \
+        -v cap_bytes="$eff_cap_bytes" \
+        'BEGIN {
           avail_b = avail_kb * 1024.0;
           allow_b = avail_b - (non_kv_gib + headroom_gib) * 1073741824.0;
-          mode = (allow_b >= cap_bytes) ? "cap" : "util";
-          printf "%s %.2f %.2f %.2f", mode, avail_b/1073741824.0, allow_b/1073741824.0, cap_bytes/1073741824.0;
+          floor_b = 4.0 * 1073741824.0;
+          if (allow_b >= cap_bytes) {
+            mode = "cap";
+            use_b = cap_bytes;
+          } else {
+            mode = "clamp";
+            use_b = (allow_b > floor_b) ? allow_b : floor_b;
+          }
+          use_aligned = int(use_b / 1048576.0) * 1048576;
+          printf "%s %.0f %.2f %.2f %.2f %.2f", mode, use_aligned, use_aligned/1073741824.0, avail_b/1073741824.0, allow_b/1073741824.0, cap_bytes/1073741824.0;
         }')"
-      read -r kv_mode min_avail_gib allow_kv_gib cap_kv_gib <<<"$kv_decision"
+      read -r kv_mode use_kv_bytes use_kv_gib min_avail_gib allow_kv_gib cap_kv_gib <<<"$kv_decision"
+      serve+=(--kv-cache-memory-bytes "$use_kv_bytes")
       if [ "$kv_mode" = "cap" ]; then
-        serve+=(--kv-cache-memory-bytes "$eff_cap_bytes")
-        echo "INFO: KV pool cap active: --kv-cache-memory-bytes ${eff_cap_bytes} (${cap_kv_gib} GiB, ~3.02M tok; min_avail=${min_avail_gib} GiB, allow_kv=${allow_kv_gib} GiB)" >&2
+        echo "INFO: KV pool cap active: --kv-cache-memory-bytes ${use_kv_bytes} (${use_kv_gib} GiB; min_avail=${min_avail_gib} GiB, allow_kv=${allow_kv_gib} GiB)" >&2
       else
-        echo "INFO: KV pool coexistence fallback: --gpu-memory-utilization ${GPU_MEM_UTIL} (min_avail=${min_avail_gib} GiB, allow_kv=${allow_kv_gib} GiB < cap ${cap_kv_gib} GiB)" >&2
+        echo "INFO: KV pool coexistence clamp active: --kv-cache-memory-bytes ${use_kv_bytes} (${use_kv_gib} GiB clamped from ${cap_kv_gib} GiB; min_avail=${min_avail_gib} GiB, allow_kv=${allow_kv_gib} GiB)" >&2
       fi
     fi
 

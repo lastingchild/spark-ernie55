@@ -319,12 +319,13 @@ class Ernie5_5DecoderLayer(nn.Module):
                 )
         else:
             extra_pair = None
-            fuse_attn_dbo = False
+            fuse_attn_dbo: bool | str = False
             if sp is not None:
                 extra_pair = sp.pop_pending_mhc_add_pair()
                 fn_check = getattr(self.attn, "can_use_mhc_fused_fp8_dbo", None)
                 if fn_check is not None:
-                    fuse_attn_dbo = bool(fn_check(sp))
+                    res = fn_check(sp)
+                    fuse_attn_dbo = res if res == "local" else bool(res)
             residual, post_mix, res_mix, x = mhc_fused_post_pre_tilelang(
                 x,
                 residual,

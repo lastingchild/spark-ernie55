@@ -286,6 +286,107 @@ def _stage_v4_ptx_kernel(src_ptr, send_addr, n_packs, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def _pack_mxfp8_scores_slot_kernel(
+    val_mine_ptr,
+    sf_mine_ptr,
+    sc_local_ptr,
+    sc_mine_dst_ptr,
+    send_addr,
+):
+    """Pack [MXFP8 val (2048B) | sf (64B) | scores_f16 (1024B)] via 16B v4.u32 + copy own scores."""
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, 256).to(tl.int64)
+    m = offs < 196
+    is_val = offs < 128
+    is_sf = (offs >= 128) & (offs < 132)
+    is_sc = (offs >= 132) & (offs < 196)
+
+    val_base = val_mine_ptr.to(tl.int64) + row * 2048
+    sf_base = sf_mine_ptr.to(tl.int64) + row * 64
+    sc_src_base = sc_local_ptr.to(tl.int64) + row * 1024
+    sc_dst_base = sc_mine_dst_ptr.to(tl.int64) + row * 1024
+    slot_base = send_addr + row * 3136
+
+    src_addr = tl.where(
+        is_val,
+        val_base + offs * 16,
+        tl.where(
+            is_sf,
+            sf_base + (offs - 128) * 16,
+            tl.where(is_sc, sc_src_base + (offs - 132) * 16, val_base),
+        ),
+    )
+    slot_dst = tl.where(m, slot_base + offs * 16, slot_base)
+    sc_dst = tl.where(is_sc, sc_dst_base + (offs - 132) * 16, sc_dst_base)
+
+    _ = tl.inline_asm_elementwise(
+        "{\n\t"
+        ".reg .pred %pm, %psc;\n\t"
+        ".reg .u32 %w0, %w1, %w2, %w3;\n\t"
+        "setp.ne.u32 %pm, $4, 0;\n\t"
+        "setp.ne.u32 %psc, $5, 0;\n\t"
+        "@%pm ld.global.v4.u32 {%w0, %w1, %w2, %w3}, [$1];\n\t"
+        "@%pm st.global.v4.u32 [$2], {%w0, %w1, %w2, %w3};\n\t"
+        "@%psc st.global.v4.u32 [$3], {%w0, %w1, %w2, %w3};\n\t"
+        "mov.u32 $0, 0;\n\t"
+        "}",
+        "=r,l,l,l,r,r",
+        [src_addr, slot_dst, sc_dst, m.to(tl.int32), is_sc.to(tl.int32)],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _unpack_mxfp8_scores_slot_kernel(
+    recv_addr,
+    val_peer_ptr,
+    sf_peer_ptr,
+    sc_peer_ptr,
+):
+    """Unpack peer [MXFP8 val (2048B) | sf (64B) | scores_f16 (1024B)] via 1D contiguous ld.relaxed.sys.v4.u32."""
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, 256).to(tl.int64)
+    m = offs < 196
+    is_val = offs < 128
+    is_sf = (offs >= 128) & (offs < 132)
+    is_sc = (offs >= 132) & (offs < 196)
+
+    slot_base = recv_addr + row * 3136
+    val_base = val_peer_ptr.to(tl.int64) + row * 2048
+    sf_base = sf_peer_ptr.to(tl.int64) + row * 64
+    sc_base = sc_peer_ptr.to(tl.int64) + row * 1024
+
+    slot_src = tl.where(m, slot_base + offs * 16, slot_base)
+    dst_addr = tl.where(
+        is_val,
+        val_base + offs * 16,
+        tl.where(
+            is_sf,
+            sf_base + (offs - 128) * 16,
+            tl.where(is_sc, sc_base + (offs - 132) * 16, val_base),
+        ),
+    )
+
+    _ = tl.inline_asm_elementwise(
+        "{\n\t"
+        ".reg .pred %pm;\n\t"
+        ".reg .u32 %w0, %w1, %w2, %w3;\n\t"
+        "setp.ne.u32 %pm, $3, 0;\n\t"
+        "@%pm ld.relaxed.sys.global.v4.u32 {%w0, %w1, %w2, %w3}, [$1];\n\t"
+        "@%pm st.global.v4.u32 [$2], {%w0, %w1, %w2, %w3};\n\t"
+        "mov.u32 $0, 0;\n\t"
+        "}",
+        "=r,l,l,r",
+        [slot_src, dst_addr, m.to(tl.int32)],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
 def _add_v4_bf16_kernel(mine_ptr, recv_addr, out_ptr, n_packs, BLOCK: tl.constexpr):
     """16-byte system-scope load of NIC-written recv_slot + BF16x2 vector sum."""
     pid = tl.program_id(0).to(tl.int64)
@@ -954,6 +1055,16 @@ class AsyncIntoGatherHandle:
 
 
 @dataclass
+class AsyncMxfp8ScoresGatherHandle:
+    seq: int
+    recv_addr: int
+    peer_rows: int
+    val_peer_dst: torch.Tensor
+    sf_peer_dst: torch.Tensor
+    scores_peer_dst: torch.Tensor
+
+
+@dataclass
 class StashedSharedDbo:
     seq: int
     recv_addr: int
@@ -1017,6 +1128,7 @@ class SpAsyncRoceChannel:
         self.ready_fp8_dbo_gather: tuple[
             int, AsyncDboGatherHandle, torch.Tensor, torch.Tensor, slice, slice
         ] | None = None
+        self.ready_local_fp8: tuple[int, torch.Tensor, torch.Tensor] | None = None
         self.skip_shared_experts_once: bool = False
 
     def send_slot_addr(self, seq: int) -> int:
@@ -1069,6 +1181,7 @@ class SpAsyncRoceChannel:
         self.pending_mhc_add_pair = None
         self.ready_routed_sys_add = None
         self.ready_fp8_dbo_gather = None
+        self.ready_local_fp8 = None
         if self.stashed_shared_dbo is not None:
             hd = self.stashed_shared_dbo
             self.stashed_shared_dbo = None
@@ -2140,10 +2253,54 @@ class ErnieSPRows:
         )
         ch.ready_fp8_dbo_gather = (x_ptr, dbo_h, q_mine, s_mine, my_sl, peer_sl)
 
+    def begin_mhc_fused_local_fp8(
+        self, hidden: int, device: torch.device
+    ) -> tuple[int, torch.Tensor, torch.Tensor] | None:
+        """Allocate rank-local (q_mine, s_mine) so mHC pre-norm packs FP8 inline without RDMA."""
+        ch = _ASYNC_ROCE
+        if ch is None or self.world_size != 2 or hidden % 1024 != 0:
+            return None
+        ch.ready_local_fp8 = None
+        L = self.local_rows
+        T = self.num_tokens
+        my_rows = L if self.rank == 0 else T - L
+        peer_rows = T - L if self.rank == 0 else L
+        if my_rows <= 64 or peer_rows <= 64:
+            return None
+        s_cols = hidden // 512
+        q_mine = torch.empty((my_rows, hidden), dtype=torch.float8_e4m3fn, device=device)
+        s_mine = _alloc_tma_scale(my_rows, s_cols, device)
+        return my_rows, q_mine, s_mine
+
+    def finish_mhc_fused_local_fp8(
+        self, x_ptr: int, ctx: tuple[int, torch.Tensor, torch.Tensor]
+    ) -> None:
+        """Stash rank-local (q_mine, s_mine) keyed by layer_input data_ptr."""
+        _my_rows, q_mine, s_mine = ctx
+        ch = _ASYNC_ROCE
+        assert ch is not None
+        ch.ready_local_fp8 = (x_ptr, q_mine, s_mine)
+
+    def pop_ready_local_fp8(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Consume stashed rank-local (q_mine, s_mine) if it matches ``x.data_ptr()``."""
+        ch = _ASYNC_ROCE
+        if ch is None or ch.ready_local_fp8 is None:
+            return None
+        ptr, q_mine, s_mine = ch.ready_local_fp8
+        ch.ready_local_fp8 = None
+        if ptr == x.data_ptr() and q_mine.shape[1] == x.shape[-1]:
+            return q_mine, s_mine
+        return None
+
     def discard_ready_fp8_dbo_gather(self) -> None:
         """Wait and clear any unconsumed mHC-fused FP8 DBO gather."""
         ch = _ASYNC_ROCE
-        if ch is None or ch.ready_fp8_dbo_gather is None:
+        if ch is None:
+            return
+        ch.ready_local_fp8 = None
+        if ch.ready_fp8_dbo_gather is None:
             return
         _, dbo_h, _, _, _, _ = ch.ready_fp8_dbo_gather
         ch.ready_fp8_dbo_gather = None
@@ -2160,6 +2317,8 @@ class ErnieSPRows:
         NICs transfer the peer shard in the background.
         """
         ch = _ASYNC_ROCE
+        if ch is not None:
+            ch.ready_local_fp8 = None
         if ch is not None and ch.ready_fp8_dbo_gather is not None:
             ptr, dbo_h, q_mine, s_mine, my_sl, peer_sl = ch.ready_fp8_dbo_gather
             ch.ready_fp8_dbo_gather = None
@@ -2434,6 +2593,104 @@ class ErnieSPRows:
         ch.wait_op(h.seq)
         peer_packs = h.peer_nbytes // 16
         copy_recv_slot_into_gpu(h.recv_addr, h.peer_dst, peer_packs)
+
+    def start_gather_mxfp8_and_scores_into(
+        self,
+        val_mine: torch.Tensor,
+        sf_mine: torch.Tensor,
+        scores_local: torch.Tensor,
+        val_peer_dst: torch.Tensor,
+        sf_peer_dst: torch.Tensor,
+        scores_full: torch.Tensor,
+    ) -> AsyncMxfp8ScoresGatherHandle | None:
+        """Start 0-SM RDMA gather of local [MXFP8 val (2048B) | sf (64B) | scores_f16 (1024B)]."""
+        ch = _ASYNC_ROCE
+        if ch is None or ch.inflight_seq is not None or self.world_size != 2:
+            return None
+        L = self.local_rows
+        T = self.num_tokens
+        my_rows = L if self.rank == 0 else T - L
+        peer_rows = T - L if self.rank == 0 else L
+        if my_rows <= 64 or peer_rows <= 64:
+            return None
+        if (
+            val_mine.shape != (my_rows, 2048)
+            or val_peer_dst.shape != (peer_rows, 2048)
+            or sf_mine.shape != (my_rows, 64)
+            or sf_peer_dst.shape != (peer_rows, 64)
+            or scores_local.shape != (L, 512)
+            or scores_full.shape != (T, 512)
+            or val_mine.element_size() != 1
+            or val_peer_dst.element_size() != 1
+            or sf_mine.element_size() != 1
+            or sf_peer_dst.element_size() != 1
+            or scores_local.dtype != torch.float16
+            or scores_full.dtype != torch.float16
+            or not val_mine.is_contiguous()
+            or not val_peer_dst.is_contiguous()
+            or not sf_mine.is_contiguous()
+            or not sf_peer_dst.is_contiguous()
+            or not scores_local.is_contiguous()
+            or not scores_full.is_contiguous()
+        ):
+            return None
+        my_sl = slice(0, L) if self.rank == 0 else slice(L, T)
+        peer_sl = slice(L, T) if self.rank == 0 else slice(0, L)
+        scores_mine_dst = scores_full[my_sl]
+        scores_peer_dst = scores_full[peer_sl]
+        for t in (
+            val_mine,
+            sf_mine,
+            scores_local,
+            scores_mine_dst,
+            val_peer_dst,
+            sf_peer_dst,
+            scores_peer_dst,
+        ):
+            if (t.data_ptr() & 15) != 0:
+                return None
+        row_bytes = 3136  # 2048 + 64 + 1024 = 196 x 16B v4.u32 packs
+        send_nbytes = my_rows * row_bytes
+        recv_nbytes = peer_rows * row_bytes
+        if (
+            send_nbytes <= 0
+            or send_nbytes > ch.slot_bytes
+            or recv_nbytes > ch.slot_bytes
+        ):
+            return None
+        seq, send_addr, recv_addr = ch.begin_op(send_nbytes)
+        _pack_mxfp8_scores_slot_kernel[(my_rows,)](
+            val_mine,
+            sf_mine,
+            scores_local,
+            scores_mine_dst,
+            send_addr,
+            num_warps=8,
+        )
+        ch.ring_doorbell(seq, send_nbytes)
+        return AsyncMxfp8ScoresGatherHandle(
+            seq=seq,
+            recv_addr=recv_addr,
+            peer_rows=peer_rows,
+            val_peer_dst=val_peer_dst,
+            sf_peer_dst=sf_peer_dst,
+            scores_peer_dst=scores_peer_dst,
+        )
+
+    def finish_gather_mxfp8_and_scores_into(
+        self, h: AsyncMxfp8ScoresGatherHandle
+    ) -> None:
+        """Wait for 0-SM RDMA gather and unpack peer MXFP8 + scores directly into target slices."""
+        ch = _ASYNC_ROCE
+        assert ch is not None
+        ch.wait_op(h.seq)
+        _unpack_mxfp8_scores_slot_kernel[(h.peer_rows,)](
+            h.recv_addr,
+            h.val_peer_dst,
+            h.sf_peer_dst,
+            h.scores_peer_dst,
+            num_warps=8,
+        )
 
     def stash_shared_dbo(
         self,

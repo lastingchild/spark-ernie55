@@ -41,6 +41,9 @@ _INVARIANT_PREFILL_MISC = (
 _STRICT_PREFILL_INVARIANCE = (
     os.environ.get("SPARK_ERNIE_STRICT_PREFILL_INVARIANCE", "0") != "0"
 )
+_MOE_SP_LOCAL_FC1 = (
+    os.environ.get("SPARK_ERNIE_MOE_SP_LOCAL_FC1", "1") != "0"
+)
 
 
 @triton.jit
@@ -1182,52 +1185,88 @@ class Ernie5_5MoE(nn.Module):
                     dtype=torch.float16,
                     device=hidden_states.device,
                 )
-                scores_h = sp.start_gather_f16_into(scores_local_f16, scores_f16)
-                if hmerge:
-                    w_cat, s_cat, fc1_n, use_e8 = hmerge
-                    both_p = torch.empty(
-                        (q_peer.shape[0], w_cat.shape[0]),
+                mxfp8_scores_h = (
+                    sp.start_gather_mxfp8_and_scores_into(
+                        mxfp8_routed.values[my_sl],
+                        mxfp8_routed.scales[my_sl],
+                        scores_local_f16,
+                        mxfp8_routed.values[peer_sl],
+                        mxfp8_routed.scales[peer_sl],
+                        scores_f16,
+                    )
+                    if (_MOE_SP_LOCAL_FC1 and mxfp8_routed is not None)
+                    else None
+                )
+                if mxfp8_scores_h is not None:
+                    gu_peer = torch.empty(
+                        (
+                            q_peer.shape[0],
+                            self.shared_experts.gate_up_proj.weight.shape[0],
+                        ),
                         dtype=hidden_states.dtype,
                         device=hidden_states.device,
                     )
-                    torch.ops.vllm.fp8_gemm_nt_op(
-                        q_peer, s_peer, w_cat, s_cat, both_p, use_e8
-                    )
-                    if mxfp8_routed is not None:
-                        cast_mxfp8_into(
-                            both_p[:, :fc1_n],
-                            mxfp8_routed.values[peer_sl],
-                            mxfp8_routed.scales[peer_sl],
-                        )
-                    else:
-                        routed_hidden_states[peer_sl].copy_(both_p[:, :fc1_n])
-                    gu_peer = both_p[:, fc1_n:]
-                else:
                     apply_fp8_linear_into(
-                        self.fc1_latent_proj,
+                        self.shared_experts.gate_up_proj,
                         q_peer,
-                        routed_hidden_states[peer_sl],
+                        gu_peer,
                         scale=s_peer,
                     )
-                    if mxfp8_routed is not None:
-                        cast_mxfp8_into(
-                            routed_hidden_states[peer_sl],
-                            mxfp8_routed.values[peer_sl],
-                            mxfp8_routed.scales[peer_sl],
-                        )
-                    with prequant_fp8_context(q_peer, s_peer):
-                        gu_peer, _ = self.shared_experts.gate_up_proj(q_peer)
-                q_gu_p, s_gu_p = situ_mul_fp8_quant_deepgemm(
-                    gu_peer, act_fn.beta, act_fn.linear_beta
-                )
-                if q_peer.shape[0] > 64:
-                    from .l2_discard import discard_dead_l2 as _discard_l2
+                    q_gu_p, s_gu_p = situ_mul_fp8_quant_deepgemm(
+                        gu_peer, act_fn.beta, act_fn.linear_beta
+                    )
+                    if q_peer.shape[0] > 64:
+                        from .l2_discard import discard_dead_l2 as _discard_l2
 
-                    _discard_l2(both_p if hmerge else gu_peer)
-                if scores_h is not None:
-                    sp.finish_gather_f16_into(scores_h)
+                        _discard_l2(gu_peer)
+                    sp.finish_gather_mxfp8_and_scores_into(mxfp8_scores_h)
                 else:
-                    scores_f16 = sp.gather(scores_local_f16)
+                    scores_h = sp.start_gather_f16_into(scores_local_f16, scores_f16)
+                    if hmerge:
+                        w_cat, s_cat, fc1_n, use_e8 = hmerge
+                        both_p = torch.empty(
+                            (q_peer.shape[0], w_cat.shape[0]),
+                            dtype=hidden_states.dtype,
+                            device=hidden_states.device,
+                        )
+                        torch.ops.vllm.fp8_gemm_nt_op(
+                            q_peer, s_peer, w_cat, s_cat, both_p, use_e8
+                        )
+                        if mxfp8_routed is not None:
+                            cast_mxfp8_into(
+                                both_p[:, :fc1_n],
+                                mxfp8_routed.values[peer_sl],
+                                mxfp8_routed.scales[peer_sl],
+                            )
+                        else:
+                            routed_hidden_states[peer_sl].copy_(both_p[:, :fc1_n])
+                        gu_peer = both_p[:, fc1_n:]
+                    else:
+                        apply_fp8_linear_into(
+                            self.fc1_latent_proj,
+                            q_peer,
+                            routed_hidden_states[peer_sl],
+                            scale=s_peer,
+                        )
+                        if mxfp8_routed is not None:
+                            cast_mxfp8_into(
+                                routed_hidden_states[peer_sl],
+                                mxfp8_routed.values[peer_sl],
+                                mxfp8_routed.scales[peer_sl],
+                            )
+                        with prequant_fp8_context(q_peer, s_peer):
+                            gu_peer, _ = self.shared_experts.gate_up_proj(q_peer)
+                    q_gu_p, s_gu_p = situ_mul_fp8_quant_deepgemm(
+                        gu_peer, act_fn.beta, act_fn.linear_beta
+                    )
+                    if q_peer.shape[0] > 64:
+                        from .l2_discard import discard_dead_l2 as _discard_l2
+
+                        _discard_l2(both_p if hmerge else gu_peer)
+                    if scores_h is not None:
+                        sp.finish_gather_f16_into(scores_h)
+                    else:
+                        scores_f16 = sp.gather(scores_local_f16)
 
                 def _run_shared_mine() -> torch.Tensor:
                     q_gu_m, s_gu_m = situ_mul_fp8_quant_deepgemm(
@@ -1282,9 +1321,16 @@ class Ernie5_5MoE(nn.Module):
                     scale=s_gu_p,
                 )
                 if sp.stash_precomputed_shared_halves(shared_mine, shared_peer):
+                    if mxfp8_routed is not None:
+                        with provide_mxfp8(mxfp8_routed):
+                            return self.experts(
+                                hidden_states=routed_hidden_states,
+                                router_logits=scores_f16,
+                                shared_experts_input=shared_mine[:1].expand(T, -1),
+                            )
                     return self.experts(
                         hidden_states=routed_hidden_states,
-                        router_logits=r_logits,
+                        router_logits=scores_f16,
                         shared_experts_input=shared_mine[:1].expand(T, -1),
                     )
             logits_local = self._compute_gate_logits(hidden_states)

@@ -297,7 +297,168 @@ def verify_hca_sp_full_heads_kernels() -> None:
     )
 
 
+def verify_residual_prefill_optimizations() -> None:
+    from vllm.models.ernie5_5.nvidia.l2_discard import (
+        L2_CACHE_LINE_BYTES,
+        compute_discard_l2_aligned_range,
+    )
+
+    # 1) Pure-address 24 MiB trailing-window L2 discard range invariants
+    cap_24m = 24 * 1024 * 1024
+    big_nbytes = 518 * 1024 * 1024 + 73
+    base_addr = 0x7F00_0000_0038  # intentionally unaligned (+56 B)
+    a_begin, n_lines = compute_discard_l2_aligned_range(
+        base_addr, big_nbytes, max_bytes=cap_24m
+    )
+    a_end = a_begin + n_lines * L2_CACHE_LINE_BYTES
+    assert (a_begin & 127) == 0 and (a_end & 127) == 0
+    assert base_addr <= a_begin < a_end <= base_addr + big_nbytes
+    assert (a_end - a_begin) <= cap_24m
+    assert (base_addr + big_nbytes) - a_end < L2_CACHE_LINE_BYTES
+    print(
+        f"\n[Track 3] PASS compute_discard_l2_aligned_range 24 MiB clamp: "
+        f"{n_lines} lines ({(a_end - a_begin) / (1 << 20):.3f} MiB <= 24.000 MiB)"
+    )
+
+    if not torch.cuda.is_available():
+        return
+
+    from vllm.models.ernie5_5.nvidia.mhc_prefill import get_fn_bf16x2_sm121
+    from vllm.models.ernie5_5.nvidia.sm121_ops import has_sm121_op
+    from vllm.models.ernie5_5.nvidia.sp_prefill import (
+        _alloc_tma_scale,
+        _pack_mxfp8_scores_slot_kernel,
+        _unpack_mxfp8_scores_slot_kernel,
+        fused_q_fp8_kv_rmsnorm_deepgemm,
+    )
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(20261225)
+
+    # 2) _pack_mxfp8_scores_slot_kernel + _unpack_mxfp8_scores_slot_kernel 0-ULP round-trip
+    L, my_rows = 1025, 1024
+    val_src = torch.randint(0, 256, (my_rows, 2048), dtype=torch.uint8, device=dev)
+    sf_src = torch.randint(0, 256, (my_rows, 64), dtype=torch.uint8, device=dev)
+    sc_local = torch.randn((L, 512), dtype=torch.float16, device=dev)
+    sc_mine_dst = torch.empty((my_rows, 512), dtype=torch.float16, device=dev)
+    slot_buf = torch.empty((my_rows * 3136,), dtype=torch.uint8, device=dev)
+
+    k_pack = _pack_mxfp8_scores_slot_kernel[(my_rows,)](
+        val_src, sf_src, sc_local, sc_mine_dst, slot_buf.data_ptr(), num_warps=8
+    )
+    val_dst = torch.empty_like(val_src)
+    sf_dst = torch.empty_like(sf_src)
+    sc_peer_dst = torch.empty_like(sc_mine_dst)
+    k_unpack = _unpack_mxfp8_scores_slot_kernel[(my_rows,)](
+        slot_buf.data_ptr(), val_dst, sf_dst, sc_peer_dst, num_warps=8
+    )
+    assert getattr(k_pack, "n_spills", 0) == 0
+    assert getattr(k_unpack, "n_spills", 0) == 0
+    assert torch.equal(val_src, val_dst), "MXFP8 values pack/unpack mismatch!"
+    assert torch.equal(sf_src, sf_dst), "MXFP8 scales pack/unpack mismatch!"
+    assert torch.equal(
+        sc_local[:my_rows].view(torch.uint16), sc_mine_dst.view(torch.uint16)
+    ), "Own scores copy mismatch!"
+    assert torch.equal(
+        sc_local[:my_rows].view(torch.uint16), sc_peer_dst.view(torch.uint16)
+    ), "Peer scores unpack mismatch!"
+    print("[Track 3] PASS MXFP8 + router-scores 16B v4.u32 pack/unpack: 0-ULP, spills=0")
+
+    # 3) Strided kv_out directly into pack_local[:my_rows, :512]
+    qr_kv = torch.randn((my_rows, 1536), dtype=torch.bfloat16, device=dev)
+    qr_in, kv_in = qr_kv.split([1024, 512], dim=-1)
+    qw = torch.randn((1024,), dtype=torch.bfloat16, device=dev)
+    kvw = torch.randn((512,), dtype=torch.bfloat16, device=dev)
+    kv_contig = torch.empty((L, 512), dtype=torch.bfloat16, device=dev)
+    pack_strided = torch.full((L, 1088), -1.0, dtype=torch.bfloat16, device=dev)
+    q_ref, s_ref = fused_q_fp8_kv_rmsnorm_deepgemm(
+        qr_in, kv_in, kv_contig[:my_rows], qw, kvw, 1e-6
+    )
+    q_str, s_str = fused_q_fp8_kv_rmsnorm_deepgemm(
+        qr_in, kv_in, pack_strided[:my_rows, :512], qw, kvw, 1e-6
+    )
+    assert torch.equal(q_ref.view(torch.uint8), q_str.view(torch.uint8))
+    assert torch.equal(s_ref, s_str)
+    assert torch.equal(
+        kv_contig[:my_rows].view(torch.uint16),
+        pack_strided[:my_rows, :512].view(torch.uint16),
+    )
+    assert (pack_strided[:, 512:] == -1.0).all(), "Strided kv_out clobbered c128 columns!"
+    print("[Track 3] PASS strided fused_q_fp8_kv_rmsnorm_deepgemm into pack_local: 0-ULP")
+
+    # 4) SM121 mHC local-only inline FP8 (SEND_DBO=false) vs DBO (SEND_DBO=true) 0-ULP parity
+    if has_sm121_op("mhc_sp_fused_post_pre_rmsnorm_fp8") and has_sm121_op(
+        "prepare_mhc_fn_bf16x2"
+    ):
+        M_l, my_r = 513, 512
+        x_in = torch.randn((M_l, 4096), dtype=torch.bfloat16, device=dev)
+        r_in = torch.randn((M_l, 4, 4096), dtype=torch.bfloat16, device=dev)
+        post_prev = torch.randn((M_l, 4), dtype=torch.float32, device=dev)
+        comb_prev = torch.randn((M_l, 16), dtype=torch.float32, device=dev)
+        fn_fp32 = torch.randn((24, 16384), dtype=torch.float32, device=dev) * 0.02
+        fn_packed = get_fn_bf16x2_sm121(fn_fp32)
+        hc_scale = torch.tensor([0.5, 0.5, 0.5], dtype=torch.float32, device=dev)
+        hc_base = torch.randn((24,), dtype=torch.float32, device=dev) * 0.1
+        nw = torch.randn((4096,), dtype=torch.bfloat16, device=dev)
+        p_scr = torch.empty((16, 384, 24), dtype=torch.float32, device=dev)
+        s_scr = torch.empty((16, 384), dtype=torch.float32, device=dev)
+
+        r_dbo = r_in.clone()
+        post_dbo = torch.empty((M_l, 4), dtype=torch.float32, device=dev)
+        comb_dbo = torch.empty((M_l, 16), dtype=torch.float32, device=dev)
+        lay_dbo = torch.empty((M_l, 4096), dtype=torch.bfloat16, device=dev)
+        q_dbo = torch.empty((my_r, 4096), dtype=torch.float8_e4m3fn, device=dev)
+        s_dbo = _alloc_tma_scale(my_r, 8, dev)
+        dummy_slot = torch.empty((M_l * 1032 * 4,), dtype=torch.uint8, device=dev)
+
+        torch.ops.ernie55_sm121.mhc_sp_fused_post_pre_rmsnorm_fp8(
+            x_in, None, None, r_in, r_dbo, post_prev, comb_prev, fn_packed,
+            hc_scale, hc_base, nw, post_dbo, comb_dbo, lay_dbo, p_scr, s_scr,
+            1e-6, 1e-4, 1e-6, 2.0, 20, 1e-6,
+            dummy_slot.data_ptr(), q_dbo, s_dbo, my_r, 1032, True, 384,
+        )
+
+        r_loc = r_in.clone()
+        post_loc = torch.empty_like(post_dbo)
+        comb_loc = torch.empty_like(comb_dbo)
+        lay_loc = torch.empty_like(lay_dbo)
+        q_loc = torch.empty_like(q_dbo)
+        s_loc = _alloc_tma_scale(my_r, 8, dev)
+
+        torch.ops.ernie55_sm121.mhc_sp_fused_post_pre_rmsnorm_fp8(
+            x_in, None, None, r_in, r_loc, post_prev, comb_prev, fn_packed,
+            hc_scale, hc_base, nw, post_loc, comb_loc, lay_loc, p_scr, s_scr,
+            1e-6, 1e-4, 1e-6, 2.0, 20, 1e-6,
+            0, q_loc, s_loc, my_r, 0, True, 384,
+        )
+        assert torch.equal(r_dbo.view(torch.uint16), r_loc.view(torch.uint16))
+        assert torch.equal(post_dbo.view(torch.uint32), post_loc.view(torch.uint32))
+        assert torch.equal(comb_dbo.view(torch.uint32), comb_loc.view(torch.uint32))
+        assert torch.equal(lay_dbo.view(torch.uint16), lay_loc.view(torch.uint16))
+        assert torch.equal(q_dbo.view(torch.uint8), q_loc.view(torch.uint8))
+        assert torch.equal(s_dbo, s_loc)
+        print("[Track 3] PASS mhc_sp_fused_post_pre_rmsnorm_fp8 local-FP8 (SEND_DBO=false): 0-ULP")
+
+    if has_sm121_op("sigmoid_mul_fp8_quant_deepgemm"):
+        z_3d = torch.randn((4, my_rows, 1024), dtype=torch.bfloat16, device=dev)
+        gate_8k = torch.randn((my_rows, 8192), dtype=torch.bfloat16, device=dev)
+        for sl in (slice(0, 4096), slice(4096, 8192)):
+            g_str = gate_8k[:, sl]
+            g_ctg = g_str.contiguous()
+            q0 = torch.empty((my_rows, 4096), dtype=torch.float8_e4m3fn, device=dev)
+            s0 = _alloc_tma_scale(my_rows, 8, dev)
+            q1 = torch.empty_like(q0)
+            s1 = _alloc_tma_scale(my_rows, 8, dev)
+            torch.ops.ernie55_sm121.sigmoid_mul_fp8_quant_deepgemm(z_3d, g_ctg, q0, s0)
+            torch.ops.ernie55_sm121.sigmoid_mul_fp8_quant_deepgemm(z_3d, g_str, q1, s1)
+            assert torch.equal(q0.view(torch.uint8), q1.view(torch.uint8))
+            assert torch.equal(s0, s1)
+        print("[Track 3] PASS strided gate_local[:, :4096]/[4096:] SM121 Op 19: 0-ULP")
+
+
 if __name__ == "__main__":
-    verify_moe_packed_fp4_and_l2_ticket()
-    verify_hca_sp_full_heads_kernels()
+    verify_residual_prefill_optimizations()
+    if torch.cuda.is_available():
+        verify_moe_packed_fp4_and_l2_ticket()
+        verify_hca_sp_full_heads_kernels()
     print("\nALL WAVE 6 STANDALONE PARITY & SPILL CHECKS PASSED!")

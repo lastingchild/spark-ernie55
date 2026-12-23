@@ -2003,7 +2003,7 @@ __device__ __forceinline__ uint32_t ue8m0_exp_from_amax128(float amax_128) {
     return (exp_u < 254u) ? exp_u : 254u;
 }
 
-template <bool FUSE_FP8_DBO, bool EMIT_BF16>
+template <bool FUSE_FP8, bool SEND_DBO, bool EMIT_BF16>
 __global__ void __launch_bounds__(256, 4) mhc_sp_pre_sinkhorn_rmsnorm_dbo_kernel(
     const float* __restrict__ p_in,                // [16, m_tile, 24]
     const float* __restrict__ s_in,                // [16, m_tile]
@@ -2176,11 +2176,13 @@ __global__ void __launch_bounds__(256, 4) mhc_sp_pre_sinkhorn_rmsnorm_dbo_kernel
 
     if constexpr (EMIT_BF16) {
         const int64_t out_row = static_cast<int64_t>(row) * 4096;
-        __stcs(reinterpret_cast<uint4*>(layer_out + out_row + c_a), ya);
-        __stcs(reinterpret_cast<uint4*>(layer_out + out_row + c_b), yb);
+        // Retain layer_out tail in GB10 24 MiB L2 for immediate consumer GEMMs
+        // (compressor.fused_wkv_wgate, wk_weights_proj, gate).
+        *reinterpret_cast<uint4*>(layer_out + out_row + c_a) = ya;
+        *reinterpret_cast<uint4*>(layer_out + out_row + c_b) = yb;
     }
 
-    if constexpr (FUSE_FP8_DBO) {
+    if constexpr (FUSE_FP8) {
         // 16 consecutive lanes (0..15 or 16..31) cover 16 * 8 = 128 contiguous cols!
         float amax_a = 0.0f, amax_b = 0.0f;
         auto upd_amax = [](float& am, __nv_bfloat162 y) {
@@ -2215,12 +2217,14 @@ __global__ void __launch_bounds__(256, 4) mhc_sp_pre_sinkhorn_rmsnorm_dbo_kernel
         const int64_t g_row = row_offset + row;
         const bool is_valid_mine = (g_row < my_rows);
 
-        uint8_t* slot_row_u8 = send_slot_ptr + g_row * (out_w_i32 * 4);
-        __stcs(reinterpret_cast<uint2*>(slot_row_u8 + c_a), qa);
-        __stcs(reinterpret_cast<uint2*>(slot_row_u8 + c_b), qb);
+        if constexpr (SEND_DBO) {
+            uint8_t* slot_row_u8 = send_slot_ptr + g_row * (out_w_i32 * 4);
+            __stcs(reinterpret_cast<uint2*>(slot_row_u8 + c_a), qa);
+            __stcs(reinterpret_cast<uint2*>(slot_row_u8 + c_b), qb);
+        }
         if (is_valid_mine) {
-            __stcs(reinterpret_cast<uint2*>(q_mine_ptr + g_row * 4096 + c_a), qa);
-            __stcs(reinterpret_cast<uint2*>(q_mine_ptr + g_row * 4096 + c_b), qb);
+            *reinterpret_cast<uint2*>(q_mine_ptr + g_row * 4096 + c_a) = qa;
+            *reinterpret_cast<uint2*>(q_mine_ptr + g_row * 4096 + c_b) = qb;
         }
 
         const uint32_t e0 = __shfl_sync(0xffffffffu, exp_a, 0);
@@ -2231,8 +2235,11 @@ __global__ void __launch_bounds__(256, 4) mhc_sp_pre_sinkhorn_rmsnorm_dbo_kernel
             const int32_t packed_s = static_cast<int32_t>(
                 (e0 & 0xffu) | ((e1 & 0xffu) << 8) | ((e2 & 0xffu) << 16) | ((e3 & 0xffu) << 24)
             );
-            int32_t* slot_row_i32 = reinterpret_cast<int32_t*>(slot_row_u8);
-            slot_row_i32[1024 + warp_id] = packed_s;  // q_w = 4096 / 4 = 1024
+            if constexpr (SEND_DBO) {
+                int32_t* slot_row_i32 =
+                    reinterpret_cast<int32_t*>(send_slot_ptr + g_row * (out_w_i32 * 4));
+                slot_row_i32[1024 + warp_id] = packed_s;  // q_w = 4096 / 4 = 1024
+            }
             if (is_valid_mine) {
                 s_mine_ptr[static_cast<int64_t>(warp_id) * s_mine_stride_col + g_row] = packed_s;
             }
@@ -5537,6 +5544,8 @@ void mhc_sp_fused_post_pre_rmsnorm_fp8(
     }
 
     const bool fuse_dbo = (send_addr != 0);
+    const bool fuse_local_fp8 = (!fuse_dbo && q_mine.has_value() && q_mine->defined());
+    const bool fuse_fp8 = (fuse_dbo || fuse_local_fp8);
     uint8_t* slot_ptr = nullptr;
     uint8_t* q_mine_ptr = nullptr;
     int32_t* s_mine_ptr = nullptr;
@@ -5544,8 +5553,15 @@ void mhc_sp_fused_post_pre_rmsnorm_fp8(
     if (fuse_dbo) {
         TORCH_CHECK((send_addr & 15LL) == 0LL && out_w_i32 >= 1032 && (out_w_i32 % 4) == 0,
                     "mhc_sp_fused_post_pre_rmsnorm_fp8 invalid send_addr/out_w_i32");
-        TORCH_CHECK(q_mine.has_value() && q_mine->defined() && s_mine.has_value() && s_mine->defined(),
-                    "mhc_sp_fused_post_pre_rmsnorm_fp8 requires q_mine and s_mine when send_addr != 0");
+        TORCH_CHECK(q_mine.has_value() && q_mine->defined(),
+                    "mhc_sp_fused_post_pre_rmsnorm_fp8 requires q_mine when send_addr != 0");
+        slot_ptr = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(send_addr));
+    }
+    if (fuse_fp8) {
+        TORCH_CHECK(s_mine.has_value() && s_mine->defined(),
+                    "mhc_sp_fused_post_pre_rmsnorm_fp8 requires s_mine when q_mine is provided");
+        TORCH_CHECK(my_rows >= 0 && my_rows <= num_tokens,
+                    "mhc_sp_fused_post_pre_rmsnorm_fp8 invalid my_rows");
         TORCH_CHECK(q_mine->is_cuda() && q_mine->is_contiguous() && q_mine->element_size() == 1 &&
                     q_mine->dim() == 2 && q_mine->size(0) == my_rows && q_mine->size(1) == 4096,
                     "mhc_sp_fused_post_pre_rmsnorm_fp8 invalid q_mine");
@@ -5553,7 +5569,6 @@ void mhc_sp_fused_post_pre_rmsnorm_fp8(
                     s_mine->dim() == 2 && s_mine->size(0) == my_rows && s_mine->size(1) == 8 &&
                     s_mine->stride(0) == 1,
                     "mhc_sp_fused_post_pre_rmsnorm_fp8 expects col-major int32 s_mine [my_rows, 8]");
-        slot_ptr = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(send_addr));
         q_mine_ptr = static_cast<uint8_t*>(q_mine->data_ptr());
         s_mine_ptr = s_mine->data_ptr<int32_t>();
         s_mine_stride_col = s_mine->stride(1);
@@ -5620,22 +5635,38 @@ void mhc_sp_fused_post_pre_rmsnorm_fp8(
         const dim3 pre_grid(static_cast<unsigned int>(n));
         if (fuse_dbo) {
             if (emit_bf16) {
-                mhc_sp_pre_sinkhorn_rmsnorm_dbo_kernel<true, true><<<pre_grid, 256, 0, stream>>>(
+                mhc_sp_pre_sinkhorn_rmsnorm_dbo_kernel<true, true, true><<<pre_grid, 256, 0, stream>>>(
                     p_scr, s_scr, scale_p, base_p, rout_p + s * 16384, nw_p,
                     post_out_p + s * 4, comb_out_p + s * 16, layer_out_p + s * 4096,
                     slot_ptr, q_mine_ptr, s_mine_ptr, s, my_rows, out_w_i32, s_mine_stride_col,
                     n, rms_eps_f, pre_eps_f, sk_eps_f, post_mult_f, sk_rep_i, norm_eps_f
                 );
             } else {
-                mhc_sp_pre_sinkhorn_rmsnorm_dbo_kernel<true, false><<<pre_grid, 256, 0, stream>>>(
+                mhc_sp_pre_sinkhorn_rmsnorm_dbo_kernel<true, true, false><<<pre_grid, 256, 0, stream>>>(
                     p_scr, s_scr, scale_p, base_p, rout_p + s * 16384, nw_p,
                     post_out_p + s * 4, comb_out_p + s * 16, layer_out_p + s * 4096,
                     slot_ptr, q_mine_ptr, s_mine_ptr, s, my_rows, out_w_i32, s_mine_stride_col,
                     n, rms_eps_f, pre_eps_f, sk_eps_f, post_mult_f, sk_rep_i, norm_eps_f
                 );
             }
+        } else if (fuse_local_fp8) {
+            if (emit_bf16) {
+                mhc_sp_pre_sinkhorn_rmsnorm_dbo_kernel<true, false, true><<<pre_grid, 256, 0, stream>>>(
+                    p_scr, s_scr, scale_p, base_p, rout_p + s * 16384, nw_p,
+                    post_out_p + s * 4, comb_out_p + s * 16, layer_out_p + s * 4096,
+                    nullptr, q_mine_ptr, s_mine_ptr, s, my_rows, 0, s_mine_stride_col,
+                    n, rms_eps_f, pre_eps_f, sk_eps_f, post_mult_f, sk_rep_i, norm_eps_f
+                );
+            } else {
+                mhc_sp_pre_sinkhorn_rmsnorm_dbo_kernel<true, false, false><<<pre_grid, 256, 0, stream>>>(
+                    p_scr, s_scr, scale_p, base_p, rout_p + s * 16384, nw_p,
+                    post_out_p + s * 4, comb_out_p + s * 16, layer_out_p + s * 4096,
+                    nullptr, q_mine_ptr, s_mine_ptr, s, my_rows, 0, s_mine_stride_col,
+                    n, rms_eps_f, pre_eps_f, sk_eps_f, post_mult_f, sk_rep_i, norm_eps_f
+                );
+            }
         } else {
-            mhc_sp_pre_sinkhorn_rmsnorm_dbo_kernel<false, true><<<pre_grid, 256, 0, stream>>>(
+            mhc_sp_pre_sinkhorn_rmsnorm_dbo_kernel<false, false, true><<<pre_grid, 256, 0, stream>>>(
                 p_scr, s_scr, scale_p, base_p, rout_p + s * 16384, nw_p,
                 post_out_p + s * 4, comb_out_p + s * 16, layer_out_p + s * 4096,
                 nullptr, nullptr, nullptr, s, 0, 0, 0,
