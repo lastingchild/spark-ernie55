@@ -912,6 +912,41 @@ def _vha_tp2_fp8_inv_rope_quant_noz_kernel(
                 tl.store(scale_i32_ptr + scale_idx, packed_scale)
 
 
+_R0_PRE_WOA_ENV = (
+    os.environ.get("SPARK_ERNIE_R0_PRE_WOA_GROUPS", "auto").strip().lower()
+)
+_R0_PRE_SMQ_ENV = os.environ.get("SPARK_ERNIE_R0_PRE_SMQ", "auto").strip().lower()
+
+
+def _resolve_r0_pre_woa_schedule(num_tokens: int, n_groups: int) -> tuple[int, bool]:
+    """Select how many `wo_a[0:s0]` groups (+ optional `smq`) Rank 0 runs behind `seq1`.
+
+    Wave 3A 16K profiling measured a 72.08 ms (37 x 1.95 ms) pure GPU idle bubble on
+    Rank 0 at `_vha_wait_and_stage_recv(seq1)` because Rank 0 deferred all `wo_a[0:s0]`
+    work behind `wo_b` while Rank 1 executed `wo_a[0:s0] + smq` before `wait(seq1)`.
+    """
+    if _R0_PRE_WOA_ENV == "auto":
+        if num_tokens > 8448:
+            pre_groups = n_groups
+        elif num_tokens > 4096:
+            pre_groups = min(2, n_groups)
+        else:
+            pre_groups = 0
+    else:
+        try:
+            pre_groups = max(0, min(n_groups, int(_R0_PRE_WOA_ENV)))
+        except ValueError:
+            pre_groups = n_groups if num_tokens > 8448 else 0
+
+    if pre_groups < n_groups:
+        pre_smq = False
+    elif _R0_PRE_SMQ_ENV == "auto":
+        pre_smq = num_tokens > 8448
+    else:
+        pre_smq = _R0_PRE_SMQ_ENV not in ("0", "false", "no")
+    return pre_groups, pre_smq
+
+
 @triton.jit
 def _vha_tp2_fp8_gated_quant_noz_kernel(
     o_ptr,
@@ -3259,6 +3294,10 @@ class Ernie5_5HCAAttentionMixin:
                             dtype=orig_dtype,
                             device=dev,
                         )
+                        r0_pre_groups = 0
+                        r0_pre_smq = False
+                        q_wob0_pre = None
+                        s_wob0_pre = None
                         if sp.rank != 0:
                             for g in range(self.n_local_groups):
                                 fp8_gemm_nt(
@@ -3268,6 +3307,21 @@ class Ernie5_5HCAAttentionMixin:
                                     recipe=self._einsum_recipe,
                                 )
                             q_wob0, s_wob0 = sigmoid_mul_quant_fp8(z_g0, gate_out[:s0])
+                        else:
+                            r0_pre_groups, r0_pre_smq = _resolve_r0_pre_woa_schedule(
+                                num_tokens, self.n_local_groups
+                            )
+                            for g in range(r0_pre_groups):
+                                fp8_gemm_nt(
+                                    (o_in0[g], o_sc0[g].transpose(0, 1)[:s0]),
+                                    (w_woa[g], w_scale[g]),
+                                    z_g0[g],
+                                    recipe=self._einsum_recipe,
+                                )
+                            if r0_pre_smq and r0_pre_groups == self.n_local_groups:
+                                q_wob0_pre, s_wob0_pre = sigmoid_mul_quant_fp8(
+                                    z_g0, gate_out[:s0]
+                                )
 
                         # 7) Wait seq1 and stage recv_a1 into cached GPU scratch
                         rq1_arg, rsc1_arg = _vha_wait_and_stage_recv(
@@ -3338,7 +3392,9 @@ class Ernie5_5HCAAttentionMixin:
                                 z_g1, gate_out[s0:num_tokens]
                             )
                             def _prep_mine_r0():
-                                for g in range(self.n_local_groups):
+                                if q_wob0_pre is not None and s_wob0_pre is not None:
+                                    return q_wob0_pre, s_wob0_pre
+                                for g in range(r0_pre_groups, self.n_local_groups):
                                     fp8_gemm_nt(
                                         (o_in0[g], o_sc0[g].transpose(0, 1)[:s0]),
                                         (w_woa[g], w_scale[g]),
