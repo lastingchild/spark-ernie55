@@ -916,6 +916,104 @@ _R0_PRE_WOA_ENV = (
     os.environ.get("SPARK_ERNIE_R0_PRE_WOA_GROUPS", "auto").strip().lower()
 )
 _R0_PRE_SMQ_ENV = os.environ.get("SPARK_ERNIE_R0_PRE_SMQ", "auto").strip().lower()
+_USE_SM121_VHA_QUANT = (
+    os.environ.get("SPARK_ERNIE_SM121_VHA_QUANT", "0").strip() != "0"
+)
+_SM121_SIGMOID_QUANT_MODE = (
+    os.environ.get("SPARK_ERNIE_SM121_SIGMOID_QUANT", "0").strip().lower()
+)
+_DSA_VHA_2SLICE = (
+    os.environ.get("SPARK_ERNIE_DSA_VHA_2SLICE", "0").strip() != "0"
+)
+
+
+def _launch_vha_tp2_fp8_inv_rope_quant_noz(
+    o: torch.Tensor,
+    u_t_bf16: torch.Tensor,
+    v_bf16: torch.Tensor,
+    recv_q: torch.Tensor,
+    recv_sc: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    out: torch.Tensor,
+    scale_i32: torch.Tensor,
+    num_tokens: int,
+    aligned_tokens: int,
+    num_heads: int,
+    rank_vha: int,
+    heads_per_group: int,
+    head_dim: int,
+    nope_dim: int,
+    half_rope: int,
+    fp8_max: float,
+    tpc: int,
+) -> None:
+    if aligned_tokens <= 0:
+        return
+    if _USE_SM121_VHA_QUANT and num_heads == 32 and rank_vha == 16 and heads_per_group == 8 and head_dim == 512 and nope_dim == 448 and half_rope == 32:
+        from .sm121_ops import has_sm121_op
+
+        if (
+            has_sm121_op("vha_tp2_fp8_inv_rope_quant_noz")
+            and o.dtype == torch.bfloat16
+            and o.stride(2) == 1
+            and (o.data_ptr() & 15) == 0
+            and (o.stride(0) & 7) == 0
+            and (o.stride(1) & 7) == 0
+            and u_t_bf16.is_contiguous()
+            and v_bf16.is_contiguous()
+            and recv_q.is_contiguous()
+            and recv_sc.is_contiguous()
+            and positions.is_contiguous()
+            and (num_tokens == 0 or ((recv_q.data_ptr() & 15) == 0 and (recv_sc.data_ptr() & 15) == 0 and (out.data_ptr() & 15) == 0 and (out.stride(0) & 15) == 0))
+            and out.stride(1) == 4096
+            and out.stride(2) == 1
+            and scale_i32.stride(2) == 1
+            and cos_sin_cache.stride(-1) == 1
+            and cos_sin_cache.dtype in (torch.float32, torch.bfloat16)
+        ):
+            torch.ops.ernie55_sm121.vha_tp2_fp8_inv_rope_quant_noz(
+                o,
+                u_t_bf16,
+                v_bf16,
+                recv_q,
+                recv_sc,
+                positions,
+                cos_sin_cache,
+                out,
+                scale_i32,
+                num_tokens,
+                aligned_tokens,
+            )
+            return
+    _vha_tp2_fp8_inv_rope_quant_noz_kernel[(triton.cdiv(aligned_tokens, tpc),)](
+        o,
+        u_t_bf16,
+        v_bf16,
+        recv_q,
+        recv_sc,
+        positions,
+        cos_sin_cache,
+        out,
+        scale_i32,
+        num_tokens,
+        aligned_tokens,
+        o.stride(0),
+        o.stride(1),
+        cos_sin_cache.stride(0),
+        out.stride(0),
+        scale_i32.stride(0),
+        scale_i32.stride(1),
+        NUM_HEADS=num_heads,
+        RANK=rank_vha,
+        HEADS_PER_GROUP=heads_per_group,
+        HEAD_DIM=head_dim,
+        NOPE_DIM=nope_dim,
+        HALF_ROPE=half_rope,
+        FP8_MAX=fp8_max,
+        TOKENS_PER_CTA=tpc,
+        num_warps=4,
+    )
 
 
 def _resolve_r0_pre_woa_schedule(num_tokens: int, n_groups: int) -> tuple[int, bool]:
@@ -1245,7 +1343,7 @@ def vha_tp2_inv_rope_fp8_quant(
             ch, seq, recv_addr, vha_bytes, num_tokens, rank, o.device, scratch_idx=0
         )
         if aligned:
-            _vha_tp2_fp8_inv_rope_quant_noz_kernel[(triton.cdiv(aligned, tpc),)](
+            _launch_vha_tp2_fp8_inv_rope_quant_noz(
                 o,
                 vha._u_t_bf16,
                 vha._v_bf16,
@@ -1257,21 +1355,14 @@ def vha_tp2_inv_rope_fp8_quant(
                 scale,
                 num_tokens,
                 aligned,
-                o.stride(0),
-                o.stride(1),
-                cos_sin_cache.stride(0),
-                out.stride(0),
-                scale.stride(0),
-                scale.stride(1),
-                NUM_HEADS=num_heads,
-                RANK=rank,
-                HEADS_PER_GROUP=heads_per_group,
-                HEAD_DIM=head_dim,
-                NOPE_DIM=nope_dim,
-                HALF_ROPE=rope_dim // 2,
-                FP8_MAX=fp8_max,
-                TOKENS_PER_CTA=tpc,
-                num_warps=4,
+                num_heads,
+                rank,
+                heads_per_group,
+                head_dim,
+                nope_dim,
+                rope_dim // 2,
+                fp8_max,
+                tpc,
             )
         return out.transpose(0, 1), scale.permute(2, 0, 1)[:num_tokens], overlap_res
 
@@ -1487,8 +1578,20 @@ def sigmoid_mul_quant_fp8(
     out = torch.empty((num_rows, hidden), dtype=torch.float8_e4m3fn, device=x.device)
     packs = hidden // (4 * block)
     scale = _alloc_tma_scale(num_rows, packs, x.device)
-    block_m = 4
     if num_rows:
+        use_sm121_smq = (
+            _SM121_SIGMOID_QUANT_MODE in ("1", "true", "all")
+            or (_SM121_SIGMOID_QUANT_MODE == "2d" and x.ndim == 2)
+        )
+        if use_sm121_smq and x.dtype == torch.bfloat16 and gate.dtype == torch.bfloat16:
+            from .sm121_ops import has_sm121_op
+
+            if has_sm121_op("sigmoid_mul_fp8_quant_deepgemm"):
+                torch.ops.ernie55_sm121.sigmoid_mul_fp8_quant_deepgemm(
+                    x, gate, out, scale
+                )
+                return out, scale
+        block_m = 4
         _sigmoid_mul_quant_kernel[(packs, triton.cdiv(num_rows, block_m))](
             x,
             gate,
@@ -3261,7 +3364,7 @@ class Ernie5_5HCAAttentionMixin:
                             dtype=torch.int32,
                             device=dev,
                         )
-                        _vha_tp2_fp8_inv_rope_quant_noz_kernel[(triton.cdiv(aligned0, tpc),)](
+                        _launch_vha_tp2_fp8_inv_rope_quant_noz(
                             o_0,
                             self.vha._u_t_bf16,
                             self.vha._v_bf16,
@@ -3273,21 +3376,14 @@ class Ernie5_5HCAAttentionMixin:
                             o_sc0,
                             s0,
                             aligned0,
-                            o_0.stride(0),
-                            o_0.stride(1),
-                            self.rotary_emb.cos_sin_cache.stride(0),
-                            o_in0.stride(0),
-                            o_sc0.stride(0),
-                            o_sc0.stride(1),
-                            NUM_HEADS=num_heads,
-                            RANK=rank_vha,
-                            HEADS_PER_GROUP=heads_per_group,
-                            HEAD_DIM=self.head_dim,
-                            NOPE_DIM=self.nope_head_dim,
-                            HALF_ROPE=self.rope_head_dim // 2,
-                            FP8_MAX=fp8_max,
-                            TOKENS_PER_CTA=tpc,
-                            num_warps=4,
+                            num_heads,
+                            rank_vha,
+                            heads_per_group,
+                            self.head_dim,
+                            self.nope_head_dim,
+                            self.rope_head_dim // 2,
+                            fp8_max,
+                            tpc,
                         )
                         z_g0 = torch.empty(
                             (self.n_local_groups, s0, self.o_lora_rank),
@@ -3345,7 +3441,7 @@ class Ernie5_5HCAAttentionMixin:
                             dtype=torch.int32,
                             device=dev,
                         )
-                        _vha_tp2_fp8_inv_rope_quant_noz_kernel[(triton.cdiv(aligned1, tpc),)](
+                        _launch_vha_tp2_fp8_inv_rope_quant_noz(
                             o_1,
                             self.vha._u_t_bf16,
                             self.vha._v_bf16,
@@ -3357,21 +3453,14 @@ class Ernie5_5HCAAttentionMixin:
                             o_sc1,
                             s1,
                             aligned1,
-                            o_1.stride(0),
-                            o_1.stride(1),
-                            self.rotary_emb.cos_sin_cache.stride(0),
-                            o_in1.stride(0),
-                            o_sc1.stride(0),
-                            o_sc1.stride(1),
-                            NUM_HEADS=num_heads,
-                            RANK=rank_vha,
-                            HEADS_PER_GROUP=heads_per_group,
-                            HEAD_DIM=self.head_dim,
-                            NOPE_DIM=self.nope_head_dim,
-                            HALF_ROPE=self.rope_head_dim // 2,
-                            FP8_MAX=fp8_max,
-                            TOKENS_PER_CTA=tpc,
-                            num_warps=4,
+                            num_heads,
+                            rank_vha,
+                            heads_per_group,
+                            self.head_dim,
+                            self.nope_head_dim,
+                            self.rope_head_dim // 2,
+                            fp8_max,
+                            tpc,
                         )
                         z_g1 = torch.empty(
                             (self.n_local_groups, s1, self.o_lora_rank),
@@ -5853,6 +5942,134 @@ class Ernie5_5DSAAttention(nn.Module):
             s1 = T - L
             my_rows = s0 if sp.rank == 0 else s1  # type: ignore[union-attr]
             peer_rows = s1 if sp.rank == 0 else s0  # type: ignore[union-attr]
+            if (
+                _DSA_VHA_2SLICE
+                and ch is not None
+                and ch.inflight_seq is None
+                and self._fused_wo_b is not None
+                and self.vha.tp_size == 2
+                and self.v_head_dim == 256
+                and self.num_local_heads == 32
+                and my_rows >= 2048
+                and peer_rows >= 2048
+                and o_3d.stride(2) == 1
+                and 0 < s0 * rank_vha * 264 <= ch.slot_bytes
+                and 0 < s1 * rank_vha * 264 <= ch.slot_bytes
+            ):
+                tpc = 2
+                fp8_max = torch.finfo(torch.float8_e4m3fn).max
+                o_0 = o_3d[:s0]
+                o_1 = o_3d[s0:T]
+                seq_v0, recv_a0, vha_b0 = _vha_ut_only_send_slot(
+                    ch,
+                    o_0,
+                    self.vha._u_t_bf16,
+                    s0,
+                    32,
+                    rank_vha,
+                    fp8_max,
+                    tpc=tpc,
+                    head_dim=256,
+                )
+                _compute_dsa_gate()  # type: ignore[possibly-undefined]
+                rqv0_arg, rscv0_arg = _vha_wait_and_stage_recv(
+                    ch,
+                    seq_v0,
+                    recv_a0,
+                    vha_b0,
+                    s0,
+                    rank_vha,
+                    o_3d.device,
+                    scratch_idx=0,
+                    head_dim=256,
+                )
+                seq_v1, recv_a1, vha_b1 = _vha_ut_only_send_slot(
+                    ch,
+                    o_1,
+                    self.vha._u_t_bf16,
+                    s1,
+                    32,
+                    rank_vha,
+                    fp8_max,
+                    tpc=tpc,
+                    head_dim=256,
+                )
+                hid_wob = 32 * 256
+                n_packs = hid_wob // 512
+                q_s0 = torch.empty(
+                    (s0, hid_wob), dtype=torch.float8_e4m3fn, device=o_3d.device
+                )
+                s_s0 = _alloc_tma_scale(s0, n_packs, o_3d.device)
+                _vha_tp2_fp8_gated_quant_hd256_noz_kernel[(triton.cdiv(s0, tpc),)](
+                    o_0,
+                    self.vha._u_t_bf16,
+                    self.vha._v_bf16,
+                    rqv0_arg,
+                    rscv0_arg,
+                    gate[:s0],
+                    q_s0,
+                    s_s0,
+                    s0,
+                    0,
+                    s0,
+                    o_0.stride(0),
+                    o_0.stride(1),
+                    gate.stride(0),
+                    s_s0.stride(1),
+                    NUM_HEADS=32,
+                    RANK=rank_vha,
+                    FP8_MAX=fp8_max,
+                    TOKENS_PER_CTA=tpc,
+                    num_warps=4,
+                )
+                rqv1_arg, rscv1_arg = _vha_wait_and_stage_recv(
+                    ch,
+                    seq_v1,
+                    recv_a1,
+                    vha_b1,
+                    s1,
+                    rank_vha,
+                    o_3d.device,
+                    scratch_idx=1,
+                    head_dim=256,
+                )
+                q_s1 = torch.empty(
+                    (s1, hid_wob), dtype=torch.float8_e4m3fn, device=o_3d.device
+                )
+                s_s1 = _alloc_tma_scale(s1, n_packs, o_3d.device)
+                _vha_tp2_fp8_gated_quant_hd256_noz_kernel[(triton.cdiv(s1, tpc),)](
+                    o_1,
+                    self.vha._u_t_bf16,
+                    self.vha._v_bf16,
+                    rqv1_arg,
+                    rscv1_arg,
+                    gate[s0:T],
+                    q_s1,
+                    s_s1,
+                    s1,
+                    0,
+                    s1,
+                    o_1.stride(0),
+                    o_1.stride(1),
+                    gate.stride(0),
+                    s_s1.stride(1),
+                    NUM_HEADS=32,
+                    RANK=rank_vha,
+                    FP8_MAX=fp8_max,
+                    TOKENS_PER_CTA=tpc,
+                    num_warps=4,
+                )
+                q_wm, s_wm = (q_s0, s_s0) if sp.rank == 0 else (q_s1, s_s1)  # type: ignore[union-attr]
+                q_wp, s_wp = (q_s1, s_s1) if sp.rank == 0 else (q_s0, s_s0)  # type: ignore[union-attr]
+                res_dbo = sp.peer_first_fp8_linear_rs_dbo(  # type: ignore[union-attr]
+                    self.wo_b,
+                    q_wm,
+                    s_wm,
+                    q_wp,
+                    s_wp,
+                )
+                if res_dbo is not None:
+                    return res_dbo
             if (
                 ch is not None
                 and ch.inflight_seq is None

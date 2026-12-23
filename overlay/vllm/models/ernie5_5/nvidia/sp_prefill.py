@@ -41,6 +41,9 @@ logger = init_logger(__name__)
 # 80 MiB per slot covers 16K HCA VHA SendRecv (67+ MiB) and SP FP8 gather.
 SP_ASYNC_ROCE_SLOT_BYTES = 80 * 1024 * 1024
 SP_ASYNC_ROCE_TIMEOUT_NS = 5_000_000_000
+_USE_SM121_UNPACK_SLOT = (
+    os.environ.get("SPARK_ERNIE_SM121_UNPACK_SLOT", "0").strip() != "0"
+)
 
 
 def _alloc_tma_scale(m: int, cols: int, device: torch.device) -> torch.Tensor:
@@ -2280,6 +2283,30 @@ class ErnieSPRows:
         )
         s_peer = _alloc_tma_scale(h.peer_rows, gh.s_cols, gh.device)
         has_extra = h.e_full is not None
+        if _USE_SM121_UNPACK_SLOT:
+            from .sm121_ops import has_sm121_op
+
+            if (
+                has_sm121_op("sp_unpack_peer_fp8_dbo")
+                and (gh.recv_addr & 15) == 0
+                and (gh.total_w & 3) == 0
+                and (gh.q_w & 3) == 0
+                and (not has_extra or (h.e_full is not None and h.e_full.is_contiguous()))
+            ):
+                torch.ops.ernie55_sm121.sp_unpack_peer_fp8_dbo(
+                    gh.recv_addr,
+                    q_peer,
+                    s_peer,
+                    h.e_full if has_extra else None,
+                    h.peer_e_offset if has_extra else 0,
+                    gh.q_w,
+                    gh.s_cols,
+                    gh.e_w if has_extra else 0,
+                    gh.total_w,
+                )
+                if h.e_full is not None:
+                    return q_peer, s_peer, h.e_full
+                return q_peer, s_peer
         if has_extra:
             assert h.e_full is not None
             e_out_i32 = h.e_full.view(torch.int32).reshape(gh.num_tokens, gh.e_w)

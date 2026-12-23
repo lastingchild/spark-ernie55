@@ -17,6 +17,9 @@ import torch
 _STRICT_PREFILL_INVARIANCE = (
     os.environ.get("SPARK_ERNIE_STRICT_PREFILL_INVARIANCE", "0") != "0"
 )
+_USE_DSA_SM121_EXTEND = (
+    os.environ.get("SPARK_ERNIE_DSA_SM121_EXTEND", "0").strip() != "0"
+)
 
 NOPE_DIM = 512
 ROPE_DIM = 64
@@ -803,10 +806,10 @@ def dsa_sm120_forward(
     if rows == 0:
         return torch.empty((0, heads, NOPE_DIM), dtype=q.dtype, device=q.device)
     kv_flat = kv_cache.view(torch.uint8).view(kv_cache.shape[0], -1)
-    extend_k, decode_k, merge_k, num_segs = _get_dsa_kernels(
-        heads, capacity, float(sm_scale)
-    )
     if rows <= 64 and not _STRICT_PREFILL_INVARIANCE:
+        _, decode_k, merge_k, num_segs = _get_dsa_kernels(
+            heads, capacity, float(sm_scale)
+        )
         out = torch.empty((rows, heads, NOPE_DIM), dtype=q.dtype, device=q.device)
         partial = torch.empty(
             (rows, num_segs, heads, NOPE_DIM), dtype=torch.float32, device=q.device
@@ -818,5 +821,31 @@ def dsa_sm120_forward(
         merge_k(partial, stats, sinks, out)
         return out
     out_h_major = torch.empty((heads, rows, NOPE_DIM), dtype=q.dtype, device=q.device)
+    if (
+        not _STRICT_PREFILL_INVARIANCE
+        and _USE_DSA_SM121_EXTEND
+        and heads == 32
+        and q.shape[2] == Q_DIM
+        and q.dtype == torch.bfloat16
+        and q.stride(2) == 1
+        and (q.data_ptr() & 3) == 0
+        and (q.stride(0) & 1) == 0
+        and (q.stride(1) & 1) == 0
+        and kv_flat.stride(1) == 1
+        and (kv_flat.data_ptr() & 15) == 0
+        and (kv_flat.stride(0) & 15) == 0
+        and indices.dtype == torch.int32
+        and indices.stride(1) == 1
+        and sinks.dtype == torch.float32
+        and sinks.is_contiguous()
+    ):
+        from .sm121_ops import has_sm121_op
+
+        if has_sm121_op("dsa_sparse_mla_extend_bf16"):
+            torch.ops.ernie55_sm121.dsa_sparse_mla_extend_bf16(
+                q, kv_flat, indices, sinks, out_h_major, float(sm_scale)
+            )
+            return out_h_major.transpose(0, 1)
+    extend_k, _, _, _ = _get_dsa_kernels(heads, capacity, float(sm_scale))
     extend_k(q, kv_flat, indices, sinks, out_h_major)
     return out_h_major.transpose(0, 1)

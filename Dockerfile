@@ -486,6 +486,10 @@ for op_name in (
     "roce_add_sys_bf16_v4",
     "prepare_mhc_fn_bf16x2",
     "mhc_sp_fused_post_pre_rmsnorm_fp8",
+    "vha_tp2_fp8_inv_rope_quant_noz",
+    "sigmoid_mul_fp8_quant_deepgemm",
+    "sp_unpack_peer_fp8_dbo",
+    "dsa_sparse_mla_extend_bf16",
 ):
     assert hasattr(torch.ops.ernie55_sm121, op_name), f"missing op {op_name}"
 

@@ -7,15 +7,32 @@ You may obtain a copy of the License at
 
     http://www.apache.org/licenses/LICENSE-2.0
 
-This project builds on and incorporates patches, runtime recipes, and code from
-the following upstream open-source projects:
+This project builds on and incorporates patches, runtime recipes, code, and
+architectural ideas from the following upstream open-source projects:
 
 - spark-ds41f (https://github.com/christopherowen/spark-ds41f), Apache-2.0
-  CUDA 13.5 SBSA packaging, NCCL SM121 patches, TileLang/TileKernels/sparknet
-  patch series, and TileLang kernel backend integration on DGX Spark (GB10).
+  By Christopher Owen. CUDA 13.5 SBSA packaging, NCCL SM121 patches,
+  TileLang/TileKernels/sparknet patch series, sequence-parallel / DirectMesh
+  prefill overlap concepts, and TileLang kernel backend integration on DGX
+  Spark (GB10).
 
 - dgx-spark-networking / sparknet (https://github.com/christopherowen/dgx-spark-networking),
-  Apache-2.0 — One-shot RoCE collectives for DGX Spark.
+  Apache-2.0
+  By Christopher Owen (with contributions from @drvincentvenus). One-shot
+  RoCEv2 decode collectives (ABI v10, split-phase multi-CTA) and Zero-SM
+  DirectMesh prefill collectives (ABI v2, L2-cached mmap + cudaHostRegister UMA
+  slab and stream-memop RDMA worker) over ConnectX-7, extended in
+  patches/sparknet-v0.9.4-multicta.patch for rank-asymmetric TP=2 P2P
+  (ROCE_MESH_OP_P2P_TP2) and dual-stage proxy CPU isolation.
+
+- ds41-fast (https://github.com/knapcio/ds41-fast), MIT
+  By Zbigniew Majewski (@knapcio) and contributors. Explicit PTX
+  `discard.global.L2 [ptr], 128` dead MoE prefill buffer eviction (eliminating
+  L2 cache pollution and dirty LPDDR5X write-backs on GB10), TP=2
+  sequence-parallel 2-strided cyclic (`rank::2`) DSA indexer query split
+  (50%/50% causal FLOP balance), in-place prefill residual update concepts
+  adapted for ERNIE 5.5 4-stream mHC, and `SPARKNET_ROCE_HOST_WAKE=0`
+  switchless RoCE wakeup hardening.
 
 - local-inference-lab/vllm (https://github.com/local-inference-lab/vllm) and
   vllm-project/vllm (https://github.com/vllm-project/vllm), Apache-2.0.
@@ -37,8 +54,8 @@ Licensing Scope
 --------------------------------------------------------------------------------
 
 - First-party files and original additions authored by Seoul Information
-  Evaluation Co., Ltd. (including scripts/, tools/, docs/, original additions in
-  patches/flashinfer/, and original standalone modules under
+  Evaluation Co., Ltd. (including csrc/, scripts/, tools/, docs/, original
+  additions in patches/flashinfer/, and original standalone modules under
   overlay/vllm/models/ernie5_5/ marked with
   `SPDX-License-Identifier: LicenseRef-MITNC-1.0`):
   Licensed under the MIT + NO CLAUDE License (MITNC-1.0), see LICENSE-MITNC-1.0.
@@ -48,9 +65,11 @@ Licensing Scope
   Remain exclusively under their respective upstream licenses listed above:
   * Packaging recipes, CUDA 13.5 SBSA setup, and patch series derived from
     spark-ds41f (Dockerfile, requirements/, patches/): Apache-2.0
+  * Prefill L2 cache discard / cyclic SP indexer adaptations derived from
+    ds41-fast: MIT / Apache-2.0
   * overlay/vllm/ upstream code (local-inference-lab/vllm, vllm-project/vllm,
     baidu/vLLM-ERNIE): Apache-2.0
-  * patches/sparknet/: Apache-2.0
+  * patches/sparknet-v0.9.4-multicta.patch and patches/sparknet/: Apache-2.0
   * patches/tilelang/: MIT
   * patches/tile_kernels/: MIT
   * patches/nccl/: BSD-3-Clause (upstream NCCL license)
