@@ -506,17 +506,35 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
                 lookahead_hidden=hidden_states,
             )
         else:
-            use_direct_out = not self.defer_combine or self._plan.uses_l2_ticket(
-                hidden_states.shape[0]
-            )
+            rows = hidden_states.shape[0]
+            uses_l2_t = self._plan.uses_l2_ticket(rows)
+            split_out_hook = None
+            post_w2_hook = None
+            if self.defer_combine and uses_l2_t and not self.fold_shared:
+                from vllm.models.ernie5_5.nvidia.sp_prefill import current_sp
+
+                sp = current_sp()
+                if sp is not None and sp.can_direct_l2_ticket_routed_rs(
+                    rows, self._plan.hidden, self.output_dtype
+                ):
+                    dev = hidden_states.device
+                    split_out_hook = (
+                        lambda: sp.begin_direct_l2_ticket_routed_rs(
+                            rows, self._plan.hidden, self.output_dtype, dev
+                        )
+                    )
+                    post_w2_hook = sp.ring_direct_l2_ticket_routed_rs
+            use_direct_out = not self.defer_combine or uses_l2_t
             combine = self._plan.run(
                 x_mxfp8,
                 topk_ids,
                 topk_weights,
                 weights,
-                output if use_direct_out else None,
+                output if (use_direct_out and split_out_hook is None) else None,
                 workspace,
                 shared,
+                split_out_hook=split_out_hook,
+                post_w2_hook=post_w2_hook,
             )
             if use_direct_out:
                 combine = None

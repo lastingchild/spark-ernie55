@@ -1261,6 +1261,8 @@ __device__ __forceinline__ void tl_w2_l2_ticket_combine_out(
     uint32_t* __restrict__ tickets,
     const void* __restrict__ shared_bf16,
     void* __restrict__ out_bf16,
+    void* __restrict__ out_hi_bf16,
+    int split_row,
     int sm_row_base,
     int global_col,
     int hidden_dim,
@@ -1274,6 +1276,7 @@ __device__ __forceinline__ void tl_w2_l2_ticket_combine_out(
   const uint16_t* sm = reinterpret_cast<const uint16_t*>(c_smem_bf16);
   const uint16_t* sh = reinterpret_cast<const uint16_t*>(shared_bf16);
   uint16_t* out_p = reinterpret_cast<uint16_t*>(out_bf16);
+  uint16_t* out_hi_p = reinterpret_cast<uint16_t*>(out_hi_bf16);
 
   uint64_t pol_ef = 0, pol_el = 0;
   asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
@@ -1388,7 +1391,9 @@ __device__ __forceinline__ void tl_w2_l2_ticket_combine_out(
         }
         const uint2 out0 = make_uint2(tl_w2_pack_bf16x2(a0.x, a0.y), tl_w2_pack_bf16x2(a0.z, a0.w));
         const uint2 out1 = make_uint2(tl_w2_pack_bf16x2(a1.x, a1.y), tl_w2_pack_bf16x2(a1.z, a1.w));
-        uint16_t* dst_row = out_p + static_cast<size_t>(tok) * hidden_dim + global_col;
+        uint16_t* dst_row = (tok < split_row)
+            ? (out_p + static_cast<size_t>(tok) * hidden_dim + global_col)
+            : (out_hi_p + static_cast<size_t>(tok - split_row) * hidden_dim + global_col);
         asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
                      :: "l"(dst_row + 4 * lane), "r"(out0.x), "r"(out0.y), "l"(pol_ef) : "memory");
         asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
@@ -1883,20 +1888,31 @@ def moe_w2_l2_ticket_2bit(
     num_sms: int = 48,
     block_M: int = 96,
     a_evict: str | None = "evict_first",
+    group_sb: int = 1,
 ):
     """Persistent 512-thread packed-FP4 SMEM TMA W2 GEMM fused with L2-resident
     FP32 ticket-ordered combine and 2bit_narrow (+ 4-bit fallback) scale decode
     (0-ULP bit-exact with ascending-expert-id combine, zero intermediate ``y`` write).
+
+    When ``group_sb > 1``, each CTA processes ``group_sb`` consecutive 256-col
+    sub-bands per popped ``hq`` tile ``t`` (retaining ``hq[t]`` in L2 for
+    ``gs < group_sb - 1`` and marking ``evict_first`` on ``gs == group_sb - 1``),
+    cutting ``hq`` LPDDR5X DRAM re-reads by ``group_sb``-fold with zero extra
+    registers or shared memory. Supports optional direct split-row writes into
+    ``(Out, OutHi)`` at ``split_row`` for zero-copy DirectMesh Reduce-Scatter.
     """
     block_N, block_K, slab_N, stages, threads = 256, FP4_TMA_K, 128, 2, 512
     chunk_a = 16
     use_cond_a = block_M > chunk_a and block_M % chunk_a == 0
     n_achunks = block_M // chunk_a
-    a_tma_kw = {"eviction_policy": a_evict} if a_evict is not None else {}
+    a_tma_evict_kw = {"eviction_policy": a_evict} if a_evict is not None else {}
     slabs = block_N // slab_N  # 2
     tail = K % block_K
     k_full = K // block_K
     assert tail in (0, 64) and k_full >= 2 and N % block_N == 0
+    sub_bands = N // block_N
+    assert group_sb >= 1 and sub_bands % group_sb == 0
+    macro_bands = sub_bands // group_sb
     k_blocks = k_full + (tail > 0)
     c_rows = (
         32
@@ -1907,7 +1923,6 @@ def moe_w2_l2_ticket_2bit(
     c_chunks = block_M // c_rows
     sfa_total = block_M * k_blocks
     sfa_copies = tilelang.cdiv(sfa_total, threads)
-    sub_bands = N // block_N
     n_slabs = N // slab_N
     sf_words = scale_words(K)
     c_stride = 264
@@ -1915,9 +1930,193 @@ def moe_w2_l2_ticket_2bit(
     sfb_tile_count = slabs * k_blocks
     sfb_warp_iters = tilelang.cdiv(sfb_tile_count, num_warps)
 
-    M, tiles, code_rows = T.dynamic("M, tiles, code_rows")
+    M, sh_rows, out_lo_rows, out_hi_rows, tiles, code_rows = T.dynamic(
+        "M, sh_rows, out_lo_rows, out_hi_rows, tiles, code_rows"
+    )
     b_shape = (num_experts * n_slabs * k_full, slab_N, block_K)
     bt_shape = (num_experts * n_slabs, slab_N, tail // 2) if tail > 0 else None
+
+    @T.macro
+    def load_a_tile(A, A_shared, sm_tok, loaded, t, k_idx, stage_idx, gs):
+        if group_sb > 1 and a_evict == "evict_first":
+            if gs + 1 < group_sb:
+                if use_cond_a:
+                    for ac in T.unroll(n_achunks):
+                        if (ac == 0) | (sm_tok[ac * chunk_a] >= 0):
+                            T.tma_copy(
+                                A[
+                                    t * block_M + ac * chunk_a : t * block_M
+                                    + (ac + 1) * chunk_a,
+                                    k_idx * block_K : (k_idx + 1) * block_K,
+                                ],
+                                A_shared[
+                                    stage_idx,
+                                    ac * chunk_a : (ac + 1) * chunk_a,
+                                    0:block_K,
+                                ],
+                                barrier=loaded[stage_idx],
+                            )
+                else:
+                    T.tma_copy(
+                        A[
+                            t * block_M : (t + 1) * block_M,
+                            k_idx * block_K : (k_idx + 1) * block_K,
+                        ],
+                        A_shared[stage_idx, 0:block_M, 0:block_K],
+                        barrier=loaded[stage_idx],
+                    )
+            else:
+                if use_cond_a:
+                    for ac in T.unroll(n_achunks):
+                        if (ac == 0) | (sm_tok[ac * chunk_a] >= 0):
+                            T.tma_copy(
+                                A[
+                                    t * block_M + ac * chunk_a : t * block_M
+                                    + (ac + 1) * chunk_a,
+                                    k_idx * block_K : (k_idx + 1) * block_K,
+                                ],
+                                A_shared[
+                                    stage_idx,
+                                    ac * chunk_a : (ac + 1) * chunk_a,
+                                    0:block_K,
+                                ],
+                                barrier=loaded[stage_idx],
+                                eviction_policy="evict_first",
+                            )
+                else:
+                    T.tma_copy(
+                        A[
+                            t * block_M : (t + 1) * block_M,
+                            k_idx * block_K : (k_idx + 1) * block_K,
+                        ],
+                        A_shared[stage_idx, 0:block_M, 0:block_K],
+                        barrier=loaded[stage_idx],
+                        eviction_policy="evict_first",
+                    )
+        else:
+            if use_cond_a:
+                for ac in T.unroll(n_achunks):
+                    if (ac == 0) | (sm_tok[ac * chunk_a] >= 0):
+                        T.tma_copy(
+                            A[
+                                t * block_M + ac * chunk_a : t * block_M
+                                + (ac + 1) * chunk_a,
+                                k_idx * block_K : (k_idx + 1) * block_K,
+                            ],
+                            A_shared[
+                                stage_idx,
+                                ac * chunk_a : (ac + 1) * chunk_a,
+                                0:block_K,
+                            ],
+                            barrier=loaded[stage_idx],
+                            **a_tma_evict_kw,
+                        )
+            else:
+                T.tma_copy(
+                    A[
+                        t * block_M : (t + 1) * block_M,
+                        k_idx * block_K : (k_idx + 1) * block_K,
+                    ],
+                    A_shared[stage_idx, 0:block_M, 0:block_K],
+                    barrier=loaded[stage_idx],
+                    **a_tma_evict_kw,
+                )
+
+    @T.macro
+    def load_tail_stage(
+        A, A_shared, BT, B_shared_u8, sm_tok, t, expert, bx, nxt, nxt_s, tx, gs
+    ):
+        r = tx // 4
+        col = (tx % 4) * 16
+        if r < block_M:
+            if a_evict == "evict_first":
+                if gs == group_sb - 1:
+                    T.call_extern(
+                        "handle",
+                        "tl_w2_cp_async_ef16_z",
+                        T.address_of(A_shared[nxt_s, r, col]),
+                        T.address_of(A[t * block_M + r, nxt * block_K + col]),
+                        T.if_then_else(sm_tok[r] >= 0, 16, 0),
+                    )
+                else:
+                    T.ptx_cp_async(
+                        T.access_ptr(A_shared[nxt_s, r, col], "w", 16),
+                        T.access_ptr(A[t * block_M + r, nxt * block_K + col], "r", 16),
+                        16,
+                        sm_tok[r] >= 0,
+                    )
+            else:
+                T.ptx_cp_async(
+                    T.access_ptr(A_shared[nxt_s, r, col], "w", 16),
+                    T.access_ptr(A[t * block_M + r, nxt * block_K + col], "r", 16),
+                    16,
+                    sm_tok[r] >= 0,
+                )
+        j = tx // 2
+        bcol = (tx % 2) * 16
+        T.call_extern(
+            "handle",
+            "tl_w2_cp_async_ef16",
+            T.address_of(B_shared_u8[nxt_s, j, bcol]),
+            T.address_of(
+                BT[
+                    expert * n_slabs + bx * slabs + j // slab_N,
+                    j % slab_N,
+                    bcol,
+                ]
+            ),
+        )
+        T.ptx_commit_group()
+
+    @T.macro
+    def combine_epilogue(
+        C_local,
+        C_chunk,
+        sm_tok,
+        sm_slot,
+        BandFP32,
+        Tickets,
+        Shared,
+        Out,
+        OutHi,
+        split_row,
+        bx,
+        gs,
+        tk_base,
+        is_last_sub,
+        has_shared,
+        tx,
+    ):
+        for ch in T.unroll(c_chunks):
+            if (ch == 0) | (sm_tok[ch * c_rows] >= 0):
+                if ch > 0:
+                    T.sync_threads()
+                for i, j in T.Parallel(block_M, block_N):
+                    if (i >= ch * c_rows) & (i < (ch + 1) * c_rows):
+                        C_chunk[i - ch * c_rows, j] = T.cast(
+                            C_local[i, j], T.bfloat16
+                        )
+                T.sync_threads()
+                T.call_extern(
+                    "handle",
+                    f"tl_w2_l2_ticket_combine_out<{c_rows}, {c_stride}, 16, {topk}>",
+                    T.address_of(C_chunk[0, 0]),
+                    T.address_of(sm_tok[0]),
+                    T.address_of(sm_slot[0]),
+                    T.address_of(BandFP32[gs, 0, 0]),
+                    T.address_of(Tickets[gs, 0]),
+                    T.address_of(Shared[0, 0]),
+                    T.address_of(Out[0, 0]),
+                    T.address_of(OutHi[0, 0]),
+                    split_row,
+                    ch * c_rows,
+                    bx * block_N,
+                    N,
+                    tk_base,
+                    is_last_sub,
+                    has_shared,
+                    tx,
+                )
 
     @T.macro
     def body(
@@ -1937,6 +2136,8 @@ def moe_w2_l2_ticket_2bit(
         Tickets,
         WorkCtrs,
         Out,
+        OutHi,
+        split_row,
         has_shared,
     ):
         with T.Kernel(num_sms, threads=threads) as (sm_id,):
@@ -1967,10 +2168,9 @@ def moe_w2_l2_ticket_2bit(
             lane = tx % 32
             num_tiles = NumTiles[0]
 
-            for sb in T.serial(sub_bands):
-                bx = sb
-                tk_base = T.cast(sb * topk, T.uint32)
-                is_last_sub = T.if_then_else(sb == sub_bands - 1, 1, 0)
+            for mb in T.serial(macro_bands):
+                tk_base = T.cast(mb * topk, T.uint32)
+                is_last_sub = T.if_then_else(mb == macro_bands - 1, 1, 0)
                 done = T.alloc_var(T.int32)
                 done = 0
                 while done == 0:
@@ -1979,7 +2179,7 @@ def moe_w2_l2_ticket_2bit(
                             T.call_extern(
                                 "uint32",
                                 "tl_w2_atomic_inc_u32",
-                                T.address_of(WorkCtrs[sb]),
+                                T.address_of(WorkCtrs[mb]),
                             ),
                             T.int32,
                         )
@@ -1990,292 +2190,191 @@ def moe_w2_l2_ticket_2bit(
                     else:
                         expert = TileExpert[t]
                         if expert >= 0:
-                            if use_cond_a:
-                                if tx < block_M:
-                                    route = Order[t * block_M + tx]
-                                    if route >= 0:
-                                        sm_tok[tx] = route // topk
-                                        sm_slot[tx] = T.cast(route % topk, T.uint8)
-                                    else:
-                                        sm_tok[tx] = -1
-                                        sm_slot[tx] = T.uint8(0)
-                                T.sync_threads()
-                                for ac in T.unroll(n_achunks):
-                                    if (ac == 0) | (sm_tok[ac * chunk_a] >= 0):
-                                        T.tma_copy(
-                                            A[
-                                                t * block_M + ac * chunk_a : t * block_M
-                                                + (ac + 1) * chunk_a,
-                                                0:block_K,
-                                            ],
-                                            A_shared[
-                                                0,
-                                                ac * chunk_a : (ac + 1) * chunk_a,
-                                                0:block_K,
-                                            ],
-                                            barrier=loaded[0],
-                                            **a_tma_kw,
-                                        )
-                            else:
-                                T.tma_copy(
-                                    A[t * block_M : (t + 1) * block_M, 0:block_K],
-                                    A_shared[0, 0:block_M, 0:block_K],
-                                    barrier=loaded[0],
-                                    **a_tma_kw,
-                                )
-                            for q in T.unroll(slabs):
-                                tile0 = (expert * n_slabs + bx * slabs + q) * k_full
-                                T.tma_copy(
-                                    B[tile0 : tile0 + 1, 0:slab_N, 0:block_K],
-                                    B_shared[
-                                        0:1,
-                                        q * slab_N : (q + 1) * slab_N,
-                                        0:block_K,
-                                    ],
-                                    barrier=loaded[0],
-                                    eviction_policy="evict_first",
-                                )
-                            if tx < 32:
-                                T.barrier_arrive(loaded[0])
-
-                            if not use_cond_a:
-                                if tx < block_M:
-                                    route = Order[t * block_M + tx]
-                                    if route >= 0:
-                                        sm_tok[tx] = route // topk
-                                        sm_slot[tx] = T.cast(route % topk, T.uint8)
-                                    else:
-                                        sm_tok[tx] = -1
-                                        sm_slot[tx] = T.uint8(0)
+                            if tx < block_M:
+                                route = Order[t * block_M + tx]
+                                if route >= 0:
+                                    sm_tok[tx] = route // topk
+                                    sm_slot[tx] = T.cast(route % topk, T.uint8)
+                                else:
+                                    sm_tok[tx] = -1
+                                    sm_slot[tx] = T.uint8(0)
+                            T.sync_threads()
                             for sc in T.unroll(sfa_copies):
                                 sidx = sc * threads + tx
                                 if sidx < sfa_total:
                                     r_s = sidx // k_blocks
                                     k_s = sidx % k_blocks
-                                    if use_cond_a:
-                                        SFA_all[k_s, r_s, 0] = T.if_then_else(
-                                            sm_tok[r_s] >= 0,
-                                            SFA[t * block_M + r_s, k_s],
-                                            T.uint32(0),
-                                        )
-                                    else:
-                                        SFA_all[k_s, r_s, 0] = T.if_then_else(
-                                            Order[t * block_M + r_s] >= 0,
-                                            SFA[t * block_M + r_s, k_s],
-                                            T.uint32(0),
-                                        )
+                                    SFA_all[k_s, r_s, 0] = T.if_then_else(
+                                        sm_tok[r_s] >= 0,
+                                        SFA[t * block_M + r_s, k_s],
+                                        T.uint32(0),
+                                    )
                             nc = T.cast(Narrow[expert], T.int32)
                             is_narrow = nc & 1
                             unit_base = nc >> 1
                             width_mult = 2 - is_narrow
-                            for it in T.unroll(sfb_warp_iters):
-                                tidx = it * num_warps + wid
-                                if tidx < sfb_tile_count:
-                                    q_i = tidx // k_blocks
-                                    kk_i = tidx % k_blocks
-                                    code_row = (
-                                        unit_base * n_slabs
-                                        + width_mult * (bx * slabs + q_i)
-                                    ) * k_blocks + width_mult * kk_i
-                                    T.call_extern(
-                                        "handle",
-                                        "tl_decode_2bit_narrow_w2_par",
-                                        T.address_of(SFB8[code_row, 0]),
-                                        T.address_of(
-                                            SFBase[
-                                                expert, bx * block_N + q_i * slab_N
-                                            ]
-                                        ),
-                                        T.address_of(
-                                            SFB_all[kk_i, q_i * slab_N, 0]
-                                        ),
-                                        is_narrow,
-                                        lane,
-                                    )
-                            T.clear(C_local)
 
-                            for ko in T.unroll(k_blocks):
-                                s = ko % 2
-                                nxt_s = (ko + 1) % 2
-                                flip = ((ko // 2) % 2) ^ (
-                                    tile_phase_0 if s == 0 else tile_phase_1
-                                )
-                                if ko > 0 and ko < k_full:
-                                    T.sync_threads()
-                                if ko + 1 < k_blocks:
-                                    nxt = ko + 1
-                                    if nxt < k_full:
-                                        if use_cond_a:
-                                            for ac in T.unroll(n_achunks):
-                                                if (ac == 0) | (sm_tok[ac * chunk_a] >= 0):
-                                                    T.tma_copy(
-                                                        A[
-                                                            t * block_M + ac * chunk_a : t
-                                                            * block_M
-                                                            + (ac + 1) * chunk_a,
-                                                            nxt * block_K : (nxt + 1)
-                                                            * block_K,
-                                                        ],
-                                                        A_shared[
-                                                            nxt_s,
-                                                            ac * chunk_a : (ac + 1)
-                                                            * chunk_a,
-                                                            0:block_K,
-                                                        ],
-                                                        barrier=loaded[nxt_s],
-                                                        **a_tma_kw,
-                                                    )
-                                        else:
-                                            T.tma_copy(
-                                                A[
-                                                    t * block_M : (t + 1) * block_M,
-                                                    nxt * block_K : (nxt + 1) * block_K,
-                                                ],
-                                                A_shared[nxt_s, 0:block_M, 0:block_K],
-                                                barrier=loaded[nxt_s],
-                                                **a_tma_kw,
-                                            )
-                                        for q in T.unroll(slabs):
-                                            tilen = (
-                                                expert * n_slabs + bx * slabs + q
-                                            ) * k_full + nxt
-                                            T.tma_copy(
-                                                B[
-                                                    tilen : tilen + 1,
-                                                    0:slab_N,
-                                                    0:block_K,
-                                                ],
-                                                B_shared[
-                                                    nxt_s : nxt_s + 1,
-                                                    q * slab_N : (q + 1) * slab_N,
-                                                    0:block_K,
-                                                ],
-                                                barrier=loaded[nxt_s],
-                                                eviction_policy="evict_first",
-                                            )
-                                        if tx < 32:
-                                            T.barrier_arrive(loaded[nxt_s])
-                                    elif tail > 0:
-                                        r = tx // 4
-                                        col = (tx % 4) * 16
-                                        if r < block_M:
-                                            if a_evict == "evict_first":
-                                                T.call_extern(
-                                                    "handle",
-                                                    "tl_w2_cp_async_ef16_z",
-                                                    T.address_of(
-                                                        A_shared[nxt_s, r, col]
-                                                    ),
-                                                    T.address_of(
-                                                        A[
-                                                            t * block_M + r,
-                                                            nxt * block_K + col,
-                                                        ]
-                                                    ),
-                                                    T.if_then_else(sm_tok[r] >= 0, 16, 0),
-                                                )
-                                            else:
-                                                T.ptx_cp_async(
-                                                    T.access_ptr(
-                                                        A_shared[nxt_s, r, col],
-                                                        "w",
-                                                        16,
-                                                    ),
-                                                    T.access_ptr(
-                                                        A[
-                                                            t * block_M + r,
-                                                            nxt * block_K + col,
-                                                        ],
-                                                        "r",
-                                                        16,
-                                                    ),
-                                                    16,
-                                                    sm_tok[r] >= 0,
-                                                )
-                                        j = tx // 2
-                                        bcol = (tx % 2) * 16
+                            for gs in T.serial(group_sb):
+                                bx = mb * group_sb + gs
+                                load_a_tile(A, A_shared, sm_tok, loaded, t, 0, 0, gs)
+                                for q in T.unroll(slabs):
+                                    tile0 = (
+                                        expert * n_slabs + bx * slabs + q
+                                    ) * k_full
+                                    T.tma_copy(
+                                        B[tile0 : tile0 + 1, 0:slab_N, 0:block_K],
+                                        B_shared[
+                                            0:1,
+                                            q * slab_N : (q + 1) * slab_N,
+                                            0:block_K,
+                                        ],
+                                        barrier=loaded[0],
+                                        eviction_policy="evict_first",
+                                    )
+                                if tx < 32:
+                                    T.barrier_arrive(loaded[0])
+
+                                for it in T.unroll(sfb_warp_iters):
+                                    tidx = it * num_warps + wid
+                                    if tidx < sfb_tile_count:
+                                        q_i = tidx // k_blocks
+                                        kk_i = tidx % k_blocks
+                                        code_row = (
+                                            unit_base * n_slabs
+                                            + width_mult * (bx * slabs + q_i)
+                                        ) * k_blocks + width_mult * kk_i
                                         T.call_extern(
                                             "handle",
-                                            "tl_w2_cp_async_ef16",
+                                            "tl_decode_2bit_narrow_w2_par",
+                                            T.address_of(SFB8[code_row, 0]),
                                             T.address_of(
-                                                B_shared_u8[nxt_s, j, bcol]
-                                            ),
-                                            T.address_of(
-                                                BT[
-                                                    expert * n_slabs
-                                                    + bx * slabs
-                                                    + j // slab_N,
-                                                    j % slab_N,
-                                                    bcol,
+                                                SFBase[
+                                                    expert,
+                                                    bx * block_N + q_i * slab_N,
                                                 ]
                                             ),
+                                            T.address_of(
+                                                SFB_all[kk_i, q_i * slab_N, 0]
+                                            ),
+                                            is_narrow,
+                                            lane,
                                         )
-                                        T.ptx_commit_group()
+                                T.clear(C_local)
 
-                                if ko < k_full:
-                                    T.barrier_wait(loaded[s], flip)
-                                elif tail > 0:
-                                    T.ptx_wait_group(0)
-                                if ko == 0 or ko == k_full:
-                                    T.sync_threads()
-                                if ko < k_full:
-                                    T.mma_gemm_blockscaled(
-                                        A_shared[s, :, :],
-                                        B_shared[s, :, :],
-                                        C_local,
-                                        SFA_all[ko, :, :],
-                                        SFB_all[ko, :, :],
-                                        transpose_B=True,
-                                        k_start=0,
-                                        sf_a_granularity_k=SF_BLOCK,
-                                        sf_b_granularity_k=SF_BLOCK,
+                                for ko in T.unroll(k_blocks):
+                                    s = ko % 2
+                                    nxt_s = (ko + 1) % 2
+                                    flip = ((ko // 2) % 2) ^ (
+                                        tile_phase_0 if s == 0 else tile_phase_1
                                     )
-                                else:
-                                    T.mma_gemm_blockscaled(
-                                        A_shared[s, :, 0:tail],
-                                        B_shared[s, :, 0:tail],
-                                        C_local,
-                                        SFA_all[ko, :, :],
-                                        SFB_all[ko, :, :],
-                                        transpose_B=True,
-                                        k_start=0,
-                                        sf_a_granularity_k=SF_BLOCK,
-                                        sf_b_granularity_k=SF_BLOCK,
-                                    )
-
-                            for ch in T.unroll(c_chunks):
-                                if (ch == 0) | (sm_tok[ch * c_rows] >= 0):
-                                    if ch > 0:
+                                    if ko > 0 and ko < k_full:
                                         T.sync_threads()
-                                    for i, j in T.Parallel(block_M, block_N):
-                                        if (i >= ch * c_rows) & (i < (ch + 1) * c_rows):
-                                            C_chunk[i - ch * c_rows, j] = T.cast(
-                                                C_local[i, j], T.bfloat16
+                                    if ko + 1 < k_blocks:
+                                        nxt = ko + 1
+                                        if nxt < k_full:
+                                            load_a_tile(
+                                                A,
+                                                A_shared,
+                                                sm_tok,
+                                                loaded,
+                                                t,
+                                                nxt,
+                                                nxt_s,
+                                                gs,
                                             )
-                                    T.sync_threads()
-                                    T.call_extern(
-                                        "handle",
-                                        f"tl_w2_l2_ticket_combine_out<{c_rows}, {c_stride}, 16, {topk}>",
-                                        T.address_of(C_chunk[0, 0]),
-                                        T.address_of(sm_tok[0]),
-                                        T.address_of(sm_slot[0]),
-                                        T.address_of(BandFP32[0, 0]),
-                                        T.address_of(Tickets[0]),
-                                        T.address_of(Shared[0, 0]),
-                                        T.address_of(Out[0, 0]),
-                                        ch * c_rows,
-                                        bx * block_N,
-                                        N,
-                                        tk_base,
-                                        is_last_sub,
-                                        has_shared,
-                                        tx,
-                                    )
-                            if flip_phase_0:
-                                tile_phase_0 = tile_phase_0 ^ 1
-                            if flip_phase_1:
-                                tile_phase_1 = tile_phase_1 ^ 1
-                            T.sync_threads()
+                                            for q in T.unroll(slabs):
+                                                tilen = (
+                                                    expert * n_slabs
+                                                    + bx * slabs
+                                                    + q
+                                                ) * k_full + nxt
+                                                T.tma_copy(
+                                                    B[
+                                                        tilen : tilen + 1,
+                                                        0:slab_N,
+                                                        0:block_K,
+                                                    ],
+                                                    B_shared[
+                                                        nxt_s : nxt_s + 1,
+                                                        q * slab_N : (q + 1)
+                                                        * slab_N,
+                                                        0:block_K,
+                                                    ],
+                                                    barrier=loaded[nxt_s],
+                                                    eviction_policy="evict_first",
+                                                )
+                                            if tx < 32:
+                                                T.barrier_arrive(loaded[nxt_s])
+                                        elif tail > 0:
+                                            load_tail_stage(
+                                                A,
+                                                A_shared,
+                                                BT,
+                                                B_shared_u8,
+                                                sm_tok,
+                                                t,
+                                                expert,
+                                                bx,
+                                                nxt,
+                                                nxt_s,
+                                                tx,
+                                                gs,
+                                            )
+
+                                    if ko < k_full:
+                                        T.barrier_wait(loaded[s], flip)
+                                    elif tail > 0:
+                                        T.ptx_wait_group(0)
+                                    if ko == 0 or ko == k_full:
+                                        T.sync_threads()
+                                    if ko < k_full:
+                                        T.mma_gemm_blockscaled(
+                                            A_shared[s, :, :],
+                                            B_shared[s, :, :],
+                                            C_local,
+                                            SFA_all[ko, :, :],
+                                            SFB_all[ko, :, :],
+                                            transpose_B=True,
+                                            k_start=0,
+                                            sf_a_granularity_k=SF_BLOCK,
+                                            sf_b_granularity_k=SF_BLOCK,
+                                        )
+                                    else:
+                                        T.mma_gemm_blockscaled(
+                                            A_shared[s, :, 0:tail],
+                                            B_shared[s, :, 0:tail],
+                                            C_local,
+                                            SFA_all[ko, :, :],
+                                            SFB_all[ko, :, :],
+                                            transpose_B=True,
+                                            k_start=0,
+                                            sf_a_granularity_k=SF_BLOCK,
+                                            sf_b_granularity_k=SF_BLOCK,
+                                        )
+
+                                combine_epilogue(
+                                    C_local,
+                                    C_chunk,
+                                    sm_tok,
+                                    sm_slot,
+                                    BandFP32,
+                                    Tickets,
+                                    Shared,
+                                    Out,
+                                    OutHi,
+                                    split_row,
+                                    bx,
+                                    gs,
+                                    tk_base,
+                                    is_last_sub,
+                                    has_shared,
+                                    tx,
+                                )
+                                if flip_phase_0:
+                                    tile_phase_0 = tile_phase_0 ^ 1
+                                if flip_phase_1:
+                                    tile_phase_1 = tile_phase_1 ^ 1
+                                T.sync_threads()
                 T.sync_threads()
 
     if tail > 0:
@@ -2293,11 +2392,13 @@ def moe_w2_l2_ticket_2bit(
             Order: T.Tensor((tiles * block_M,), T.int32),
             TileExpert: T.Tensor((tiles,), T.int32),
             NumTiles: T.Tensor((1,), T.int32),
-            Shared: T.Tensor((M, N), T.bfloat16),
-            BandFP32: T.Tensor((M, 256), T.float32),
-            Tickets: T.Tensor((M,), T.uint32),
-            WorkCtrs: T.Tensor((sub_bands,), T.uint32),
-            Out: T.Tensor((M, N), T.bfloat16),
+            Shared: T.Tensor((sh_rows, N), T.bfloat16),
+            BandFP32: T.Tensor((group_sb, M, 256), T.float32),
+            Tickets: T.Tensor((group_sb, M), T.uint32),
+            WorkCtrs: T.Tensor((macro_bands,), T.uint32),
+            Out: T.Tensor((out_lo_rows, N), T.bfloat16),
+            OutHi: T.Tensor((out_hi_rows, N), T.bfloat16),
+            split_row: T.int32,
             has_shared: T.int32,
         ):
             body(
@@ -2317,6 +2418,8 @@ def moe_w2_l2_ticket_2bit(
                 Tickets,
                 WorkCtrs,
                 Out,
+                OutHi,
+                split_row,
                 has_shared,
             )
 
@@ -2334,11 +2437,13 @@ def moe_w2_l2_ticket_2bit(
             Order: T.Tensor((tiles * block_M,), T.int32),
             TileExpert: T.Tensor((tiles,), T.int32),
             NumTiles: T.Tensor((1,), T.int32),
-            Shared: T.Tensor((M, N), T.bfloat16),
-            BandFP32: T.Tensor((M, 256), T.float32),
-            Tickets: T.Tensor((M,), T.uint32),
-            WorkCtrs: T.Tensor((sub_bands,), T.uint32),
-            Out: T.Tensor((M, N), T.bfloat16),
+            Shared: T.Tensor((sh_rows, N), T.bfloat16),
+            BandFP32: T.Tensor((group_sb, M, 256), T.float32),
+            Tickets: T.Tensor((group_sb, M), T.uint32),
+            WorkCtrs: T.Tensor((macro_bands,), T.uint32),
+            Out: T.Tensor((out_lo_rows, N), T.bfloat16),
+            OutHi: T.Tensor((out_hi_rows, N), T.bfloat16),
+            split_row: T.int32,
             has_shared: T.int32,
         ):
             body(
@@ -2358,6 +2463,8 @@ def moe_w2_l2_ticket_2bit(
                 Tickets,
                 WorkCtrs,
                 Out,
+                OutHi,
+                split_row,
                 has_shared,
             )
 
@@ -3525,6 +3632,11 @@ def workspace_bytes(specs) -> int:
     return _spans(specs)[1]
 
 
+_L2_TICKET_STREAM_BUFFERS: dict[
+    tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+] = {}
+
+
 class MoeExpertsV41Plan:
     """Routed MXFP4 experts, MXFP8 activations: dispatch, two grouped GEMMs, combine.
 
@@ -3899,6 +4011,7 @@ class MoeExpertsV41Plan:
                     48,
                     block_M,
                     a_evict="evict_first",
+                    group_sb=1,
                 )
                 kernels["prefill_down_l2_ticket_l2"] = prepare.call(
                     moe_w2_l2_ticket_2bit,
@@ -3909,7 +4022,39 @@ class MoeExpertsV41Plan:
                     48,
                     block_M,
                     a_evict=None,
+                    group_sb=1,
                 )
+                sub_b = hidden // 256
+                if sub_b % 2 == 0:
+                    kernels["prefill_down_l2_ticket_g2"] = prepare.call(
+                        moe_w2_l2_ticket_2bit,
+                        num_experts,
+                        hidden,
+                        inter,
+                        topk,
+                        48,
+                        block_M,
+                        a_evict="evict_first",
+                        group_sb=2,
+                    )
+                if sub_b % 4 == 0 and (
+                    os.environ.get("SPARK_ERNIE_MOE_W2_GROUP_SB", "auto")
+                    .strip()
+                    .lower()
+                    in ("4", "g4")
+                    or int(os.environ.get("SPARK_ERNIE_MOE_W2_G4_MAX_ROWS", "0")) > 0
+                ):
+                    kernels["prefill_down_l2_ticket_g4"] = prepare.call(
+                        moe_w2_l2_ticket_2bit,
+                        num_experts,
+                        hidden,
+                        inter,
+                        topk,
+                        48,
+                        block_M,
+                        a_evict="evict_first",
+                        group_sb=4,
+                    )
             else:
                 kernels[f"{prefix}down"] = prepare.call(
                     grouped_fp8_fp4_gemm,
@@ -3984,44 +4129,84 @@ class MoeExpertsV41Plan:
 
     def _l2_ticket_kernel_for(self, rows: int):
         if not self.uses_l2_ticket(rows):
-            return None
+            return None, 1
         fits_l2 = (
             rows * (self.topk * self.intermediate + 1024) <= 23 * 1024 * 1024
         )
-        kname = (
-            "prefill_down_l2_ticket_l2" if fits_l2 else "prefill_down_l2_ticket"
-        )
-        return getattr(
-            self, kname, getattr(self, "prefill_down_l2_ticket", None)
-        )
+        mode = os.environ.get("SPARK_ERNIE_MOE_W2_GROUP_SB", "auto").strip().lower()
+        sub_b = self.hidden // 256
+        if mode in ("4", "g4") and sub_b % 4 == 0:
+            k = getattr(self, "prefill_down_l2_ticket_g4", None)
+            if k is not None:
+                return k, 4
+        if mode in ("2", "g2") and sub_b % 2 == 0:
+            k = getattr(self, "prefill_down_l2_ticket_g2", None)
+            if k is not None:
+                return k, 2
+        if mode in ("1", "g1"):
+            kname = (
+                "prefill_down_l2_ticket_l2" if fits_l2 else "prefill_down_l2_ticket"
+            )
+            return (
+                getattr(
+                    self, kname, getattr(self, "prefill_down_l2_ticket", None)
+                ),
+                1,
+            )
+        if fits_l2:
+            k = getattr(self, "prefill_down_l2_ticket_l2", None)
+            if k is not None:
+                return k, 1
+        g4_max = int(os.environ.get("SPARK_ERNIE_MOE_W2_G4_MAX_ROWS", "0"))
+        g2_max = int(os.environ.get("SPARK_ERNIE_MOE_W2_G2_MAX_ROWS", "9216"))
+        if rows <= g4_max and sub_b % 4 == 0:
+            k4 = getattr(self, "prefill_down_l2_ticket_g4", None)
+            if k4 is not None:
+                return k4, 4
+        if rows <= g2_max and sub_b % 2 == 0:
+            k2 = getattr(self, "prefill_down_l2_ticket_g2", None)
+            if k2 is not None:
+                return k2, 2
+        return getattr(self, "prefill_down_l2_ticket", None), 1
 
     def _ensure_l2_ticket_buffers(
-        self, rows: int, sub_bands: int, device: torch.device
+        self,
+        rows: int,
+        group_sb: int,
+        macro_bands: int,
+        device: torch.device,
     ):
-        if (
-            self._l2_band_fp32 is None
-            or self._l2_band_fp32.shape[0] < rows
-            or self._l2_band_fp32.device != device
-        ):
-            cap = max(rows, 16896)
-            self._l2_band_fp32 = torch.empty(
-                (cap, 256), dtype=torch.float32, device=device
+        stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+        key = (device, stream_id)
+        entry = _L2_TICKET_STREAM_BUFFERS.get(key)
+        need_flat = group_sb * rows
+        if entry is None or entry[0].shape[0] < need_flat:
+            cap_flat = max(need_flat, 18432)
+            band_buf = torch.empty(
+                (cap_flat, 256), dtype=torch.float32, device=device
             )
-            self._l2_tickets = torch.zeros(
-                (cap,), dtype=torch.uint32, device=device
+            tick_buf = torch.zeros(
+                (cap_flat,), dtype=torch.uint32, device=device
             )
-        if (
-            self._l2_work_ctrs is None
-            or self._l2_work_ctrs.shape[0] < sub_bands
-            or self._l2_work_ctrs.device != device
-        ):
-            self._l2_work_ctrs = torch.zeros(
-                (sub_bands,), dtype=torch.uint32, device=device
+            ctr_buf = torch.zeros(
+                (max(macro_bands, 16),), dtype=torch.uint32, device=device
             )
+            entry = (band_buf, tick_buf, ctr_buf)
+            _L2_TICKET_STREAM_BUFFERS[key] = entry
+        elif entry[2].shape[0] < macro_bands:
+            entry = (
+                entry[0],
+                entry[1],
+                torch.zeros(
+                    (max(macro_bands, 16),), dtype=torch.uint32, device=device
+                ),
+            )
+            _L2_TICKET_STREAM_BUFFERS[key] = entry
+        band_buf, tick_buf, ctr_buf = entry
         return (
-            self._l2_band_fp32[:rows],
-            self._l2_tickets[:rows],
-            self._l2_work_ctrs[:sub_bands],
+            band_buf[:need_flat].view(group_sb, rows, 256),
+            tick_buf[:need_flat].view(group_sb, rows),
+            ctr_buf[:macro_bands],
         )
 
     def declare_kernels(self) -> None:
@@ -4150,13 +4335,15 @@ class MoeExpertsV41Plan:
         *,
         expert_to_slot=None,
         wait_w2=None,
+        split_out_hook=None,
+        post_w2_hook=None,
     ):
         rows = topk_ids.shape[0]
         if rows == 0:
             if callable(shared):
                 shared()
             return out
-        l2_ticket_kernel = self._l2_ticket_kernel_for(rows)
+        l2_ticket_kernel, group_sb = self._l2_ticket_kernel_for(rows)
         assert l2_ticket_kernel is not None
         dispatch = self._dispatch_for(rows, topk_ids.dtype)
         gate_up_kernel, swiglu_kernel, _ = self._kernels_for(rows)
@@ -4170,11 +4357,11 @@ class MoeExpertsV41Plan:
         count = len(dispatch.workspace_specs(rows))
         gate_up, down = weights
         sub_bands = self.hidden // 256
+        macro_bands = sub_bands // group_sb
         band_fp32, tickets, work_ctrs = self._ensure_l2_ticket_buffers(
-            rows, sub_bands, dev
+            rows, group_sb, macro_bands, dev
         )
         work_ctrs.zero_()
-        tickets.zero_()
         layout = (
             dispatch.dispatch(
                 topk_ids, topk_weights, buffers[:count], expert_to_slot=expert_to_slot
@@ -4208,8 +4395,13 @@ class MoeExpertsV41Plan:
             wait_w2()
         if callable(shared):
             shared = shared()
+        split_targets = split_out_hook() if split_out_hook is not None else None
+        if split_targets is not None:
+            out_lo, out_hi, split_row = split_targets
+        else:
+            out_lo, out_hi, split_row = out, out, rows
         has_sh = 1 if shared is not None else 0
-        sh_buf = shared if shared is not None else out
+        sh_buf = shared if shared is not None else out_lo
         l2_ticket_kernel(
             hq,
             h_words,
@@ -4221,9 +4413,13 @@ class MoeExpertsV41Plan:
             band_fp32,
             tickets,
             work_ctrs,
-            out,
+            out_lo,
+            out_hi,
+            int(split_row),
             int(has_sh),
         )
+        if post_w2_hook is not None:
+            post_w2_hook()
         if rows > 64:
             from vllm.models.ernie5_5.nvidia.l2_discard import discard_dead_l2
 
@@ -4242,6 +4438,8 @@ class MoeExpertsV41Plan:
         *,
         expert_to_slot=None,
         wait_w2=None,
+        split_out_hook=None,
+        post_w2_hook=None,
     ):
         """``out[t] = sum_k w[t, k] * down_e(swiglu(gate_up_e(x[t]))) (+ shared[t])``.
 
@@ -4262,7 +4460,7 @@ class MoeExpertsV41Plan:
         """
         rows = topk_ids.shape[0]
         if self.uses_l2_ticket(rows):
-            if out is not None:
+            if out is not None or split_out_hook is not None:
                 return self._run_l2_ticket_direct(
                     x,
                     topk_ids,
@@ -4273,6 +4471,8 @@ class MoeExpertsV41Plan:
                     shared=shared,
                     expert_to_slot=expert_to_slot,
                     wait_w2=wait_w2,
+                    split_out_hook=split_out_hook,
+                    post_w2_hook=post_w2_hook,
                 )
             target = torch.empty(
                 (rows, self.hidden), dtype=self.out_dtype, device=x.values.device

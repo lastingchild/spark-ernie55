@@ -1121,6 +1121,12 @@ class SpAsyncRoceChannel:
         self.inflight_seq: int | None = None
         self.stashed_shared_rs: AsyncRSHandle | None = None
         self.stashed_shared_dbo: StashedSharedDbo | None = None
+        self.pending_direct_routed_rs: tuple[
+            int, int, int, torch.Tensor, int, int, StashedSharedDbo, torch.Tensor
+        ] | None = None
+        self.stashed_direct_routed_rs: tuple[
+            int, int, torch.Tensor, int, int, StashedSharedDbo, torch.Tensor
+        ] | None = None
         self.ready_shared_reduced: tuple[torch.Tensor, int, int] | None = None
         self.ready_shared_pair: tuple[torch.Tensor, torch.Tensor, int, int] | None = None
         self.pending_mhc_add_pair: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -1182,6 +1188,12 @@ class SpAsyncRoceChannel:
         self.ready_routed_sys_add = None
         self.ready_fp8_dbo_gather = None
         self.ready_local_fp8 = None
+        self.pending_direct_routed_rs = None
+        if self.stashed_direct_routed_rs is not None:
+            seq_d, *_ = self.stashed_direct_routed_rs
+            self.stashed_direct_routed_rs = None
+            if self.inflight_seq == seq_d:
+                self.wait_op(seq_d)
         if self.stashed_shared_dbo is not None:
             hd = self.stashed_shared_dbo
             self.stashed_shared_dbo = None
@@ -2762,6 +2774,100 @@ class ErnieSPRows:
         rt_my_nbytes = my_rows * row_elems * 2
         return rt_send_nbytes <= ch.slot_bytes and rt_my_nbytes <= ch.slot_bytes
 
+    def can_direct_l2_ticket_routed_rs(
+        self, rows: int, row_elems: int, dtype: torch.dtype
+    ) -> bool:
+        """Whether ``moe_w2_l2_ticket_2bit`` can write peer rows straight into ``send_slot``."""
+        if os.environ.get("SPARK_ERNIE_MOE_DIRECT_RS_SLOT", "1") == "0":
+            return False
+        ch = _ASYNC_ROCE
+        if (
+            ch is None
+            or ch.stashed_shared_dbo is None
+            or ch.pending_direct_routed_rs is not None
+            or ch.stashed_direct_routed_rs is not None
+            or rows != self.num_tokens
+        ):
+            return False
+        return self.can_defer_routed_combine(row_elems, dtype)
+
+    def begin_direct_l2_ticket_routed_rs(
+        self,
+        rows: int,
+        row_elems: int,
+        dtype: torch.dtype,
+        dev: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+        """Complete ``shared_peer`` RDMA after ``ws_gate_up`` and expose ``(out_lo, out_hi, L)``."""
+        if not self.can_direct_l2_ticket_routed_rs(rows, row_elems, dtype):
+            return None
+        ch = _ASYNC_ROCE
+        assert ch is not None and ch.stashed_shared_dbo is not None
+        L = self.local_rows
+        T = self.num_tokens
+        my_rows = L if self.rank == 0 else T - L
+        peer_rows = T - L if self.rank == 0 else L
+        rt_send_nbytes = peer_rows * row_elems * 2
+        rt_my_nbytes = my_rows * row_elems * 2
+
+        hd = ch.stashed_shared_dbo
+        ch.stashed_shared_dbo = None
+        ch.wait_op(hd.seq)
+        sh_my_nbytes = hd.my_rows * hd.out_dim * 2
+        sh_recv_gpu = copy_recv_slot_to_gpu(
+            hd.recv_addr, sh_my_nbytes, dev, scratch_idx=0
+        )
+
+        seq_rt, send_rt_addr, recv_rt_addr = ch.begin_op(rt_send_nbytes)
+        send_rt_view = ptr_as_cuda_tensor(
+            send_rt_addr, (peer_rows, row_elems), dtype, dev
+        )
+        mine_rt = (
+            get_vha_gpu_scratch(1, rt_my_nbytes, dev)
+            .view(dtype)
+            .view(my_rows, row_elems)
+        )
+        ch.pending_direct_routed_rs = (
+            seq_rt,
+            rt_send_nbytes,
+            recv_rt_addr,
+            mine_rt,
+            L,
+            my_rows,
+            hd,
+            sh_recv_gpu,
+        )
+        if self.rank == 0:
+            return mine_rt, send_rt_view, L
+        return send_rt_view, mine_rt, L
+
+    def ring_direct_l2_ticket_routed_rs(self) -> None:
+        """Ring 0-SM RDMA doorbell immediately after ``moe_w2_l2_ticket_2bit`` finishes."""
+        ch = _ASYNC_ROCE
+        if ch is None or ch.pending_direct_routed_rs is None:
+            return
+        (
+            seq_rt,
+            rt_send_nbytes,
+            recv_rt_addr,
+            mine_rt,
+            L,
+            my_rows,
+            hd,
+            sh_recv_gpu,
+        ) = ch.pending_direct_routed_rs
+        ch.pending_direct_routed_rs = None
+        ch.ring_doorbell(seq_rt, rt_send_nbytes)
+        ch.stashed_direct_routed_rs = (
+            seq_rt,
+            recv_rt_addr,
+            mine_rt,
+            L,
+            my_rows,
+            hd,
+            sh_recv_gpu,
+        )
+
     def reduce_scatter_routed_with_stashed_shared_dbo(
         self,
         fused_output: torch.Tensor,
@@ -2769,6 +2875,48 @@ class ErnieSPRows:
     ) -> torch.Tensor | None:
         """Causally stage shared recv_slot BEFORE starting 0-SM routed RS, then overlap mine_fn."""
         ch = _ASYNC_ROCE
+        if ch is not None and ch.stashed_direct_routed_rs is not None:
+            (
+                seq_rt,
+                recv_rt_addr,
+                mine_rt,
+                L,
+                my_rows,
+                hd,
+                sh_recv_gpu,
+            ) = ch.stashed_direct_routed_rs
+            ch.stashed_direct_routed_rs = None
+            dev = mine_rt.device
+            dtype = mine_rt.dtype
+            row_elems = mine_rt.shape[1]
+            sh_mine = hd.mine_fn().contiguous()
+            if hd.my_rows > 0:
+                ch.ready_shared_pair = (
+                    sh_mine,
+                    sh_recv_gpu,
+                    hd.local_rows,
+                    hd.my_rows,
+                )
+            else:
+                ch.ready_shared_reduced = (sh_mine, hd.local_rows, hd.my_rows)
+            ch.wait_op(seq_rt)
+            if row_elems == 2048 and my_rows > 64:
+                ch.ready_routed_sys_add = (mine_rt, recv_rt_addr, L, my_rows)
+                if my_rows == L:
+                    return mine_rt
+                return (
+                    get_vha_gpu_scratch(2, L * row_elems * 2, dev)
+                    .view(dtype)
+                    .view(L, row_elems)
+                )
+            out_rt = torch.empty(
+                (L, *mine_rt.shape[1:]), dtype=dtype, device=dev
+            )
+            rt_my_packs = (my_rows * row_elems * 2) // 16
+            add_recv_slot_bf16_into_gpu(mine_rt, recv_rt_addr, out_rt, rt_my_packs)
+            if my_rows < L:
+                out_rt[my_rows:].zero_()
+            return out_rt
         if (
             ch is None
             or ch.stashed_shared_dbo is None
@@ -3094,6 +3242,7 @@ class ErnieSPRows:
         return ch is not None and (
             ch.stashed_shared_rs is not None
             or ch.stashed_shared_dbo is not None
+            or ch.stashed_direct_routed_rs is not None
             or ch.ready_shared_reduced is not None
             or ch.ready_shared_pair is not None
         )

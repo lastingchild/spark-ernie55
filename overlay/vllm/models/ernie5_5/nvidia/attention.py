@@ -928,6 +928,20 @@ _DSA_VHA_2SLICE = (
 _HCA_SP_FULL_HEADS = (
     os.environ.get("SPARK_ERNIE_HCA_SP_FULL_HEADS", "1").strip() != "0"
 )
+_HCA_O_STRIP_WORKSPACE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _get_hca_o_strip_workspace(
+    device: torch.device, min_rows: int, dtype: torch.dtype
+) -> torch.Tensor:
+    key = (device, dtype)
+    buf = _HCA_O_STRIP_WORKSPACE.get(key)
+    need = max(min_rows, 1)
+    if buf is None or buf.shape[0] < need:
+        cap = max(need, 288)
+        buf = torch.empty((cap, 64, 512), dtype=dtype, device=device)
+        _HCA_O_STRIP_WORKSPACE[key] = buf
+    return buf[:need]
 
 
 @triton.jit
@@ -3141,98 +3155,224 @@ class Ernie5_5HCAAttentionMixin:
             comp_blk_sz,
         )
 
-        # 4) Rank-local 64-head BF16 HCA (zero SendFP8 / VHA RDMA)
-        o_local = torch.empty((my_rows, 64, 512), dtype=orig_dtype, device=dev)
-        hca_fused_qnorm_local_64h_bf16(
-            q_raw_local.view(my_rows, 64, 512),
-            positions[my_sl],
-            self.rotary_emb.cos_sin_cache,
-            swa_bf16,
-            swa_start_1d[my_sl],
-            swa_lens_1d[my_sl],
-            comp_bf16,
-            comp_start_1d[my_sl],
-            comp_lens_1d[my_sl],
-            sink_full,
-            o_local,
-            float(self.scale),
-            float(self.eps),
-        )
-        del q_raw_local
-
-        # 5) Rank-local 64-head VHA + inv-RoPE + 1x128 UE8M0 FP8 quant
+        # 4 & 5) Rank-local 64-head BF16 HCA + VHA/inv-RoPE/FP8 quant.
+        # Interleaving 192-token strips (12.00 MiB < 24 MiB GB10 L2; exact 8.0 and
+        # 2.0 waves on 48 SMs) keeps o_local 100% L2-resident (eliminating ~38.1 GB
+        # of LPDDR5X round-trips at 16K and reclaiming ~503 MiB/rank of UMA scratch)
+        # with 0-ULP bit-exact parity.
         aligned_m = get_tma_aligned_size(my_rows, torch.int32.itemsize)
         o_in = torch.empty(
             (8, my_rows, 4096), dtype=torch.float8_e4m3fn, device=dev
         )
         o_sc = torch.empty((8, 8, aligned_m), dtype=torch.int32, device=dev)
-        if aligned_m > 0:
-            _vha_local64_fp8_inv_rope_quant_kernel[(triton.cdiv(aligned_m, 2),)](
-                o_local,
-                u_t_full_bf16,
-                v_full_bf16,
-                positions[my_sl],
-                self.rotary_emb.cos_sin_cache,
-                o_in,
-                o_sc,
-                my_rows,
-                aligned_m,
-                o_local.stride(0),
-                o_local.stride(1),
-                self.rotary_emb.cos_sin_cache.stride(0),
-                o_in.stride(0),
-                o_sc.stride(0),
-                o_sc.stride(1),
-                NUM_HEADS=64,
-                RANK=16,
-                HEADS_PER_GROUP=8,
-                HEAD_DIM=512,
-                NOPE_DIM=448,
-                HALF_ROPE=32,
-                FP8_MAX=float(torch.finfo(torch.float8_e4m3fn).max),
-                TOKENS_PER_CTA=2,
-                num_warps=8,
+        strip_cfg = int(os.environ.get("SPARK_ERNIE_HCA_O_STRIP_ROWS", "192"))
+        fp8_max = float(torch.finfo(torch.float8_e4m3fn).max)
+        cos_sin = self.rotary_emb.cos_sin_cache
+        if strip_cfg > 0 and my_rows > 0:
+            strip = ((strip_cfg + 15) // 16) * 16
+            pos_local = positions[my_sl]
+            pos_local_i64 = (
+                pos_local
+                if pos_local.dtype == torch.int64
+                else pos_local.to(torch.int64)
             )
-        if my_rows > 64:
-            discard_dead_l2(o_local)
+            q_raw_3d = q_raw_local.view(my_rows, 64, 512)
+            swa_s_loc = swa_start_1d[my_sl]
+            swa_l_loc = swa_lens_1d[my_sl]
+            comp_s_loc = comp_start_1d[my_sl]
+            comp_l_loc = comp_lens_1d[my_sl]
+            o_strip_buf = _get_hca_o_strip_workspace(
+                dev, min(my_rows, strip), orig_dtype
+            )
+            cs_stride0 = cos_sin.stride(0)
+            oin_stride0 = o_in.stride(0)
+            osc_stride0 = o_sc.stride(0)
+            osc_stride1 = o_sc.stride(1)
+            scale_f = float(self.scale)
+            eps_f = float(self.eps)
+            for s in range(0, my_rows, strip):
+                e = min(s + strip, my_rows)
+                n_s = e - s
+                n_al_s = (aligned_m - s) if (e == my_rows) else n_s
+                o_cur = o_strip_buf[:n_s]
+                hca_fused_qnorm_local_64h_bf16(
+                    q_raw_3d[s:e],
+                    pos_local_i64[s:e],
+                    cos_sin,
+                    swa_bf16,
+                    swa_s_loc[s:e],
+                    swa_l_loc[s:e],
+                    comp_bf16,
+                    comp_s_loc[s:e],
+                    comp_l_loc[s:e],
+                    sink_full,
+                    o_cur,
+                    scale_f,
+                    eps_f,
+                )
+                _vha_local64_fp8_inv_rope_quant_kernel[
+                    (triton.cdiv(n_al_s, 2),)
+                ](
+                    o_cur,
+                    u_t_full_bf16,
+                    v_full_bf16,
+                    pos_local_i64[s:e],
+                    cos_sin,
+                    o_in[:, s:e, :],
+                    o_sc[:, :, s : s + n_al_s],
+                    n_s,
+                    n_al_s,
+                    o_cur.stride(0),
+                    o_cur.stride(1),
+                    cs_stride0,
+                    oin_stride0,
+                    osc_stride0,
+                    osc_stride1,
+                    NUM_HEADS=64,
+                    RANK=16,
+                    HEADS_PER_GROUP=8,
+                    HEAD_DIM=512,
+                    NOPE_DIM=448,
+                    HALF_ROPE=32,
+                    FP8_MAX=fp8_max,
+                    TOKENS_PER_CTA=2,
+                    num_warps=8,
+                )
+            del q_raw_3d, q_raw_local
+        else:
+            o_local = torch.empty(
+                (my_rows, 64, 512), dtype=orig_dtype, device=dev
+            )
+            hca_fused_qnorm_local_64h_bf16(
+                q_raw_local.view(my_rows, 64, 512),
+                positions[my_sl],
+                cos_sin,
+                swa_bf16,
+                swa_start_1d[my_sl],
+                swa_lens_1d[my_sl],
+                comp_bf16,
+                comp_start_1d[my_sl],
+                comp_lens_1d[my_sl],
+                sink_full,
+                o_local,
+                float(self.scale),
+                float(self.eps),
+            )
+            del q_raw_local
+            if aligned_m > 0:
+                _vha_local64_fp8_inv_rope_quant_kernel[
+                    (triton.cdiv(aligned_m, 2),)
+                ](
+                    o_local,
+                    u_t_full_bf16,
+                    v_full_bf16,
+                    positions[my_sl],
+                    cos_sin,
+                    o_in,
+                    o_sc,
+                    my_rows,
+                    aligned_m,
+                    o_local.stride(0),
+                    o_local.stride(1),
+                    cos_sin.stride(0),
+                    o_in.stride(0),
+                    o_sc.stride(0),
+                    o_sc.stride(1),
+                    NUM_HEADS=64,
+                    RANK=16,
+                    HEADS_PER_GROUP=8,
+                    HEAD_DIM=512,
+                    NOPE_DIM=448,
+                    HALF_ROPE=32,
+                    FP8_MAX=fp8_max,
+                    TOKENS_PER_CTA=2,
+                    num_warps=8,
+                )
+            if my_rows > 64:
+                discard_dead_l2(o_local)
+            del o_local
 
         # 6) Local 8-group wo_a + 2-half gated FP8 quant + 0-ULP 2-shard wo_b sum
-        z_g = torch.empty((8, my_rows, 1024), dtype=orig_dtype, device=dev)
-        for g in range(8):
-            fp8_gemm_nt(
-                (o_in[g], o_sc[g].transpose(0, 1)[:my_rows]),
-                (woa_full[g], s_woa_full[g]),
-                z_g[g],
-                recipe=self._einsum_recipe,
-            )
-        if my_rows > 64:
-            discard_dead_l2(o_in)
-
-        q_wob0, s_wob0 = sigmoid_mul_quant_fp8(z_g[:4], gate_local[:, :4096])
-        q_wob1, s_wob1 = sigmoid_mul_quant_fp8(z_g[4:], gate_local[:, 4096:])
-        if my_rows > 64:
-            discard_dead_l2(z_g)
-        del gate_local
-
         out_local = torch.empty((L, 4096), dtype=orig_dtype, device=dev)
-        torch.ops.vllm.fp8_gemm_nt_op(
-            q_wob0,
-            s_wob0,
-            wob_shards[0],
-            s_wob_shards[0],
-            out_local[:my_rows],
-            use_e8,
-        )
-        tmp_local = torch.empty((my_rows, 4096), dtype=orig_dtype, device=dev)
-        torch.ops.vllm.fp8_gemm_nt_op(
-            q_wob1,
-            s_wob1,
-            wob_shards[1],
-            s_wob_shards[1],
-            tmp_local,
-            use_e8,
-        )
+        if os.environ.get("SPARK_ERNIE_HCA_SPLIT_Z_HALF", "1") != "0":
+            z_half = torch.empty((4, my_rows, 1024), dtype=orig_dtype, device=dev)
+            for g in range(4):
+                fp8_gemm_nt(
+                    (o_in[g], o_sc[g].transpose(0, 1)[:my_rows]),
+                    (woa_full[g], s_woa_full[g]),
+                    z_half[g],
+                    recipe=self._einsum_recipe,
+                )
+            q_wob0, s_wob0 = sigmoid_mul_quant_fp8(z_half, gate_local[:, :4096])
+            torch.ops.vllm.fp8_gemm_nt_op(
+                q_wob0,
+                s_wob0,
+                wob_shards[0],
+                s_wob_shards[0],
+                out_local[:my_rows],
+                use_e8,
+            )
+            del q_wob0, s_wob0
+            for g in range(4):
+                g_hi = 4 + g
+                fp8_gemm_nt(
+                    (o_in[g_hi], o_sc[g_hi].transpose(0, 1)[:my_rows]),
+                    (woa_full[g_hi], s_woa_full[g_hi]),
+                    z_half[g],
+                    recipe=self._einsum_recipe,
+                )
+            if my_rows > 64:
+                discard_dead_l2(o_in)
+            del o_in, o_sc
+            q_wob1, s_wob1 = sigmoid_mul_quant_fp8(z_half, gate_local[:, 4096:])
+            if my_rows > 64:
+                discard_dead_l2(z_half)
+            del z_half, gate_local
+            tmp_local = torch.empty((my_rows, 4096), dtype=orig_dtype, device=dev)
+            torch.ops.vllm.fp8_gemm_nt_op(
+                q_wob1,
+                s_wob1,
+                wob_shards[1],
+                s_wob_shards[1],
+                tmp_local,
+                use_e8,
+            )
+            del q_wob1, s_wob1
+        else:
+            z_g = torch.empty((8, my_rows, 1024), dtype=orig_dtype, device=dev)
+            for g in range(8):
+                fp8_gemm_nt(
+                    (o_in[g], o_sc[g].transpose(0, 1)[:my_rows]),
+                    (woa_full[g], s_woa_full[g]),
+                    z_g[g],
+                    recipe=self._einsum_recipe,
+                )
+            if my_rows > 64:
+                discard_dead_l2(o_in)
+            q_wob0, s_wob0 = sigmoid_mul_quant_fp8(z_g[:4], gate_local[:, :4096])
+            q_wob1, s_wob1 = sigmoid_mul_quant_fp8(z_g[4:], gate_local[:, 4096:])
+            if my_rows > 64:
+                discard_dead_l2(z_g)
+            del gate_local
+            torch.ops.vllm.fp8_gemm_nt_op(
+                q_wob0,
+                s_wob0,
+                wob_shards[0],
+                s_wob_shards[0],
+                out_local[:my_rows],
+                use_e8,
+            )
+            tmp_local = torch.empty((my_rows, 4096), dtype=orig_dtype, device=dev)
+            torch.ops.vllm.fp8_gemm_nt_op(
+                q_wob1,
+                s_wob1,
+                wob_shards[1],
+                s_wob_shards[1],
+                tmp_local,
+                use_e8,
+            )
         out_local[:my_rows].add_(tmp_local)
+        del tmp_local
         if my_rows < L:
             out_local[my_rows:].zero_()
         return out_local
