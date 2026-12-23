@@ -2542,6 +2542,19 @@ class Ernie5_5HCAAttentionMixin:
             return _l2pf_wo_b
         return lambda z: self.wo_b(z * g)
 
+    def can_use_mhc_fused_fp8_dbo(self, sp: object) -> bool:
+        """Return True when SP prefill attention consumes `start_gather_fp8_dbo(x, extra=None)`."""
+        if sp is None or self.indexer is not None or self.compressor is None:
+            return False
+        from .sp_prefill import can_use_prequant_fp8
+
+        return (
+            can_use_prequant_fp8(self.fused_wqa_wkv)
+            and can_use_prequant_fp8(self.wq_b)
+            and can_use_prequant_fp8(self.o_gate)
+            and _sp_c128_can_run(self, sp)
+        )
+
     def forward(
         self,
         positions: torch.Tensor,

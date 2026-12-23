@@ -40,6 +40,23 @@ _FN_BF16X2_CACHE: dict[
 _FN_BF16X2_SCRATCH: dict[
     tuple[int, tuple[int, ...]], tuple[torch.Tensor, torch.Tensor]
 ] = {}
+_FN_SM121_CACHE: dict[tuple[int, tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor, int]] = {}
+
+
+def get_fn_bf16x2_sm121(fn: torch.Tensor) -> torch.Tensor:
+    """Return cached packed `[16, 4, 4, 2, 24, 64]` BF16 `(fn_hi, fn_lo)` for SM121 Wave 3A."""
+    fnc = fn if fn.is_contiguous() else fn.contiguous()
+    if _MHC_FN_SCRATCH_MODE:
+        return torch.ops.ernie55_sm121.prepare_mhc_fn_bf16x2(fnc)
+    dev_idx = fnc.device.index if fnc.device.index is not None else -1
+    key = (fnc.data_ptr(), tuple(fnc.shape), dev_idx)
+    ver = int(fnc._version)
+    entry = _FN_SM121_CACHE.get(key)
+    if entry is not None and entry[0] is fnc and entry[2] == ver:
+        return entry[1]
+    packed = torch.ops.ernie55_sm121.prepare_mhc_fn_bf16x2(fnc)
+    _FN_SM121_CACHE[key] = (fnc, packed, ver)
+    return packed
 
 
 @triton.jit

@@ -319,8 +319,12 @@ class Ernie5_5DecoderLayer(nn.Module):
                 )
         else:
             extra_pair = None
+            fuse_attn_dbo = False
             if sp is not None:
                 extra_pair = sp.pop_pending_mhc_add_pair()
+                fn_check = getattr(self.attn, "can_use_mhc_fused_fp8_dbo", None)
+                if fn_check is not None:
+                    fuse_attn_dbo = bool(fn_check(sp))
             residual, post_mix, res_mix, x = mhc_fused_post_pre_tilelang(
                 x,
                 residual,
@@ -330,11 +334,19 @@ class Ernie5_5DecoderLayer(nn.Module):
                 n_splits=1,
                 tile_n=1,
                 extra_pair=extra_pair,
+                fuse_fp8_dbo=fuse_attn_dbo,
+                emit_bf16=True,
                 **norm_kwargs,
             )
 
         x = self.attn(positions, x, None)
 
+        fuse_ffn_dbo = False
+        emit_ffn_bf16 = True
+        if sp is not None:
+            fn_check = getattr(self.ffn, "can_use_mhc_fused_fp8_dbo", None)
+            if fn_check is not None:
+                fuse_ffn_dbo, emit_ffn_bf16 = fn_check(sp)
         residual, post_mix, res_mix, x = mhc_fused_post_pre_tilelang(
             x,
             residual,
@@ -345,6 +357,8 @@ class Ernie5_5DecoderLayer(nn.Module):
             tile_n=1,
             norm_weight=self.ffn_norm.weight.data,
             norm_eps=self.ffn_norm.variance_epsilon,
+            fuse_fp8_dbo=fuse_ffn_dbo,
+            emit_bf16=emit_ffn_bf16,
         )
         x = self.ffn(x)
         return x, residual, post_mix, res_mix

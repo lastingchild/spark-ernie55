@@ -233,6 +233,16 @@ class Ernie5_5MLP(nn.Module):
             linear_beta=config.activation_situ_linear_beta,
         )
 
+    def can_use_mhc_fused_fp8_dbo(self, sp: object) -> tuple[bool, bool]:
+        """Return `(fuse_fp8_dbo, needs_bf16)` for Wave 3A mHC inline FP8 DBO pack."""
+        if sp is None or not self.down_proj.reduce_results:
+            return False, True
+        from .sp_prefill import can_use_prequant_fp8
+
+        if can_use_prequant_fp8(self.gate_up_proj):
+            return True, False
+        return False, True
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         from .sp_prefill import (
             apply_fp8_linear_into,
@@ -1058,6 +1068,20 @@ class Ernie5_5MoE(nn.Module):
                 )
         self._merged_fc1_sh_gu = hmerge
         return hmerge if hmerge else None
+
+    def can_use_mhc_fused_fp8_dbo(self, sp: object) -> tuple[bool, bool]:
+        """Return `(fuse_fp8_dbo, needs_bf16)` for Wave 3A mHC inline FP8 DBO pack."""
+        if sp is None:
+            return False, True
+        from .sp_prefill import can_use_prequant_fp8
+
+        fuse = (
+            can_use_prequant_fp8(self.fc1_latent_proj)
+            and can_use_prequant_fp8(self.shared_experts.gate_up_proj)
+            and can_use_prequant_fp8(self.shared_experts.down_proj)
+        )
+        # MoE router (`_compute_gate_logits`) still reads BF16 `hidden_states`.
+        return fuse, True
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         from .sp_prefill import (

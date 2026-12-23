@@ -32,6 +32,10 @@ _MHC_UNIFIED_ALL_M = (
 _MHC_INPLACE_PREFILL = (
     os.environ.get("SPARK_ERNIE_MHC_INPLACE_PREFILL", "1") != "0"
 )
+_SM121_MHC_SP = (
+    os.environ.get("SPARK_ERNIE_SM121_MHC_SP", "1") != "0"
+)
+_MHC_SM121_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 @functools.lru_cache(maxsize=16)
@@ -364,6 +368,8 @@ def mhc_fused_post_pre_tilelang(
     norm_eps: float = 1e-6,
     extra_pair: tuple[torch.Tensor, torch.Tensor] | None = None,
     allow_inplace: bool = True,
+    fuse_fp8_dbo: bool = False,
+    emit_bf16: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run one MHC post block followed by the next MHC pre block.
 
@@ -526,23 +532,13 @@ def mhc_fused_post_pre_tilelang(
             and norm_weight is not None
             and residual_flat.is_cuda
         ):
-            # L2-cache-resident 384-token tiling via direct TVM-FFI handles:
-            # keeps 12.6 MB residual_cur slice + gm/gs hot in GB10's 24 MB L2
-            # with zero per-tile Python wrapper / CompileKey / allocation overhead.
-            from vllm.models.ernie5_5.nvidia.mhc_prefill import get_fn_bf16x2
+            # L2-cache-resident 384-token tiling:
+            # Prefer Wave 3A native SM121 2-kernel C++ pipeline (exact N=24 MMA,
+            # register Sinkhorn, single-pass RMSNorm + optional inline FP8 DBO pack)
+            # when H == 4096 and ernie55_sm121 ops are loaded.
+            from vllm.models.ernie5_5.nvidia.sm121_ops import has_sm121_op
 
             dev_idx = residual_flat.device.index or 0
-            post_k, raw_pre, gm_tile, gs_tile = _get_l2_tiled_mhc_post_pre_exec(
-                dev_idx,
-                hidden_size,
-                float(rms_eps),
-                float(hc_pre_eps),
-                float(hc_sinkhorn_eps),
-                float(hc_post_mult_value),
-                int(sinkhorn_repeat),
-                float(norm_eps),
-                extra_pair=extra_pair is not None,
-            )
             xc = x_flat if x_flat.is_contiguous() else x_flat.contiguous()
             x1c = (
                 (
@@ -578,7 +574,6 @@ def mhc_fused_post_pre_tilelang(
                 else comb_res_mix_flat.contiguous()
             )
             fnc = fn if fn.is_contiguous() else fn.contiguous()
-            fn_hi, fn_lo = get_fn_bf16x2(fnc)
             use_inplace = (
                 allow_inplace
                 and _MHC_INPLACE_PREFILL
@@ -588,97 +583,202 @@ def mhc_fused_post_pre_tilelang(
             residual_cur = (
                 residual_flat if use_inplace else torch.empty_like(residual_flat)
             )
-            rc_out_2d = residual_cur.view(num_tokens, 4 * hidden_size)
-            for s in range(0, num_tokens, _MHC_L2_TILE_ROWS):
-                e = min(s + _MHC_L2_TILE_ROWS, num_tokens)
-                n = e - s
-                if n == _MHC_L2_TILE_ROWS:
-                    gm_s, gs_s = gm_tile, gs_tile
-                else:
-                    tkey = (dev_idx, n)
-                    pair = _MHC_TAIL_SCRATCH.get(tkey)
-                    if pair is None:
-                        pair = (
-                            torch.empty(
-                                (16, n, 24),
-                                dtype=torch.float32,
-                                device=residual_flat.device,
-                            ),
-                            torch.empty(
-                                (16, n),
-                                dtype=torch.float32,
-                                device=residual_flat.device,
-                            ),
-                        )
-                        _MHC_TAIL_SCRATCH[tkey] = pair
-                    gm_s, gs_s = pair
-                # In `post_k` (`block_m=16`), every thread with `token < M` loads
-                # all 4 streams of its own `(token, col)` into registers before
-                # writing `R_out[token, col]`. When `n % 16 == 0` (all full 384-row
-                # tiles and 16-aligned tails), `src == token` for every thread so
-                # aliasing `R_out` to `R` is 100% warp-race-free. For unaligned
-                # tails (`n % 16 != 0`), clamped threads (`token >= n`) read
-                # `R[n - 1]`, so route through a cached 384-row tail scratch.
-                use_tail_buf = use_inplace and (n % 16 != 0)
-                if use_tail_buf:
-                    rkey = (dev_idx, hidden_size)
-                    tail_r = _MHC_TAIL_RESIDUAL_SCRATCH.get(rkey)
-                    if tail_r is None:
-                        tail_r = torch.empty(
-                            (_MHC_L2_TILE_ROWS, 4, hidden_size),
-                            dtype=torch.bfloat16,
-                            device=residual_flat.device,
-                        )
-                        _MHC_TAIL_RESIDUAL_SCRATCH[rkey] = tail_r
-                    r_out_2d_tile = tail_r[:n].view(n, 4 * hidden_size)
-                    r_pre_tile = tail_r[:n]
-                else:
-                    r_out_2d_tile = rc_out_2d[s:e]
-                    r_pre_tile = residual_cur[s:e]
-                p_s = post_mix_cur[s:e]
-                l_s = layer_input_cur[s:e]
-                if x1c is not None and x2c is not None:
-                    post_k(
-                        xc[s:e],
-                        x1c[s:e],
-                        x2c[s:e],
-                        rc_in[s:e],
-                        pc_in[s:e],
-                        cc_in[s:e],
-                        fn_hi,
-                        fn_lo,
-                        r_out_2d_tile,
-                        gm_s,
-                        gs_s,
-                    )
-                else:
-                    post_k(
-                        xc[s:e],
-                        rc_in[s:e],
-                        pc_in[s:e],
-                        cc_in[s:e],
-                        fn_hi,
-                        fn_lo,
-                        r_out_2d_tile,
-                        gm_s,
-                        gs_s,
-                    )
-                raw_pre(
-                    gm_s,
-                    gs_s,
-                    hc_scale,
-                    hc_base,
-                    r_pre_tile,
-                    p_s,
-                    comb_mix_cur[s:e],
-                    l_s,
-                    norm_weight,
-                    p_s,
-                    p_s,
-                    l_s,
+            if (
+                _SM121_MHC_SP
+                and hidden_size == 4096
+                and has_sm121_op("prepare_mhc_fn_bf16x2")
+                and has_sm121_op("mhc_sp_fused_post_pre_rmsnorm_fp8")
+            ):
+                from vllm.models.ernie5_5.nvidia.mhc_prefill import (
+                    get_fn_bf16x2_sm121,
                 )
-                if use_tail_buf:
-                    residual_cur[s:e].copy_(r_pre_tile)
+
+                fn_packed = get_fn_bf16x2_sm121(fnc)
+                scr = _MHC_SM121_SCRATCH.get(dev_idx)
+                if scr is None:
+                    scr = (
+                        torch.empty(
+                            (16, _MHC_L2_TILE_ROWS, 24),
+                            dtype=torch.float32,
+                            device=residual_flat.device,
+                        ),
+                        torch.empty(
+                            (16, _MHC_L2_TILE_ROWS),
+                            dtype=torch.float32,
+                            device=residual_flat.device,
+                        ),
+                    )
+                    _MHC_SM121_SCRATCH[dev_idx] = scr
+                p_scr, s_scr = scr
+
+                dbo_ctx = None
+                sp_ref = None
+                if fuse_fp8_dbo:
+                    from vllm.models.ernie5_5.nvidia.sp_prefill import current_sp
+
+                    sp_ref = current_sp()
+                    if sp_ref is not None and num_tokens == sp_ref.local_rows:
+                        dbo_ctx = sp_ref.begin_mhc_fused_gather_fp8_dbo(
+                            hidden_size, residual_flat.device
+                        )
+
+                if dbo_ctx is not None:
+                    (
+                        _seq,
+                        send_addr,
+                        _recv_addr,
+                        _nbytes,
+                        out_w,
+                        my_rows,
+                        _peer_rows,
+                        q_mine,
+                        s_mine,
+                        _my_sl,
+                        _peer_sl,
+                    ) = dbo_ctx
+                    eff_emit_bf16 = bool(emit_bf16)
+                else:
+                    send_addr = 0
+                    out_w = 0
+                    my_rows = 0
+                    q_mine = None
+                    s_mine = None
+                    eff_emit_bf16 = True
+
+                torch.ops.ernie55_sm121.mhc_sp_fused_post_pre_rmsnorm_fp8(
+                    xc,
+                    x1c,
+                    x2c,
+                    rc_in,
+                    residual_cur,
+                    pc_in,
+                    cc_in,
+                    fn_packed,
+                    hc_scale if hc_scale.is_contiguous() else hc_scale.contiguous(),
+                    hc_base if hc_base.is_contiguous() else hc_base.contiguous(),
+                    norm_weight,
+                    post_mix_cur,
+                    comb_mix_cur,
+                    layer_input_cur,
+                    p_scr,
+                    s_scr,
+                    float(rms_eps),
+                    float(hc_pre_eps),
+                    float(hc_sinkhorn_eps),
+                    float(hc_post_mult_value),
+                    int(sinkhorn_repeat),
+                    float(norm_eps),
+                    int(send_addr),
+                    q_mine,
+                    s_mine,
+                    int(my_rows),
+                    int(out_w),
+                    eff_emit_bf16,
+                    int(_MHC_L2_TILE_ROWS),
+                )
+                if dbo_ctx is not None and sp_ref is not None:
+                    sp_ref.finish_mhc_fused_gather_fp8_dbo(
+                        layer_input_cur.data_ptr(), dbo_ctx
+                    )
+            else:
+                from vllm.models.ernie5_5.nvidia.mhc_prefill import get_fn_bf16x2
+
+                post_k, raw_pre, gm_tile, gs_tile = _get_l2_tiled_mhc_post_pre_exec(
+                    dev_idx,
+                    hidden_size,
+                    float(rms_eps),
+                    float(hc_pre_eps),
+                    float(hc_sinkhorn_eps),
+                    float(hc_post_mult_value),
+                    int(sinkhorn_repeat),
+                    float(norm_eps),
+                    extra_pair=extra_pair is not None,
+                )
+                fn_hi, fn_lo = get_fn_bf16x2(fnc)
+                rc_out_2d = residual_cur.view(num_tokens, 4 * hidden_size)
+                for s in range(0, num_tokens, _MHC_L2_TILE_ROWS):
+                    e = min(s + _MHC_L2_TILE_ROWS, num_tokens)
+                    n = e - s
+                    if n == _MHC_L2_TILE_ROWS:
+                        gm_s, gs_s = gm_tile, gs_tile
+                    else:
+                        tkey = (dev_idx, n)
+                        pair = _MHC_TAIL_SCRATCH.get(tkey)
+                        if pair is None:
+                            pair = (
+                                torch.empty(
+                                    (16, n, 24),
+                                    dtype=torch.float32,
+                                    device=residual_flat.device,
+                                ),
+                                torch.empty(
+                                    (16, n),
+                                    dtype=torch.float32,
+                                    device=residual_flat.device,
+                                ),
+                            )
+                            _MHC_TAIL_SCRATCH[tkey] = pair
+                        gm_s, gs_s = pair
+                    use_tail_buf = use_inplace and (n % 16 != 0)
+                    if use_tail_buf:
+                        rkey = (dev_idx, hidden_size)
+                        tail_r = _MHC_TAIL_RESIDUAL_SCRATCH.get(rkey)
+                        if tail_r is None:
+                            tail_r = torch.empty(
+                                (_MHC_L2_TILE_ROWS, 4, hidden_size),
+                                dtype=torch.bfloat16,
+                                device=residual_flat.device,
+                            )
+                            _MHC_TAIL_RESIDUAL_SCRATCH[rkey] = tail_r
+                        r_out_2d_tile = tail_r[:n].view(n, 4 * hidden_size)
+                        r_pre_tile = tail_r[:n]
+                    else:
+                        r_out_2d_tile = rc_out_2d[s:e]
+                        r_pre_tile = residual_cur[s:e]
+                    p_s = post_mix_cur[s:e]
+                    l_s = layer_input_cur[s:e]
+                    if x1c is not None and x2c is not None:
+                        post_k(
+                            xc[s:e],
+                            x1c[s:e],
+                            x2c[s:e],
+                            rc_in[s:e],
+                            pc_in[s:e],
+                            cc_in[s:e],
+                            fn_hi,
+                            fn_lo,
+                            r_out_2d_tile,
+                            gm_s,
+                            gs_s,
+                        )
+                    else:
+                        post_k(
+                            xc[s:e],
+                            rc_in[s:e],
+                            pc_in[s:e],
+                            cc_in[s:e],
+                            fn_hi,
+                            fn_lo,
+                            r_out_2d_tile,
+                            gm_s,
+                            gs_s,
+                        )
+                    raw_pre(
+                        gm_s,
+                        gs_s,
+                        hc_scale,
+                        hc_base,
+                        r_pre_tile,
+                        p_s,
+                        comb_mix_cur[s:e],
+                        l_s,
+                        norm_weight,
+                        p_s,
+                        p_s,
+                        l_s,
+                    )
+                    if use_tail_buf:
+                        residual_cur[s:e].copy_(r_pre_tile)
         else:
             x_post_fb = (
                 (

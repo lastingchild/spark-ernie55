@@ -30,6 +30,8 @@ EXPECTED_SM121_OPS: tuple[str, ...] = (
     "roce_stage_v4",
     "roce_copy_sys_to_gpu_v4",
     "roce_add_sys_bf16_v4",
+    "prepare_mhc_fn_bf16x2",
+    "mhc_sp_fused_post_pre_rmsnorm_fp8",
 )
 
 
