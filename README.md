@@ -32,20 +32,20 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
 
 ## Verified TP2 Benchmarks (2× DGX Spark GB10)
 
-### SparkModelBench v2 Suite (`2d5a07220`, `v0.4.5`, `ENABLE_FLASHINDEXER=0` Lossless, `1M` Context)
+### SparkModelBench Protocol 3 Suite (`v0.5.1` / `2e4b98f`, `2,200 MHz` GPU / `3,000 MHz` CPU House Protocol, `ENABLE_FLASHINDEXER=0` Lossless, `1M` Context)
 
-Measured on standalone `spark-ernie55:2d5a07220` (`DEV_TREE=0 DEV_UNFREEZE=0 ENABLE_FLASHINDEXER=0`, clean reboot, clocks unlocked: GPU `3,003 MHz`, CPU `performance` governor, remote Docker client) using [`Enntity/sparkmodelbench`](https://github.com/Enntity/sparkmodelbench) (`3d80dc355413`, `protocol v2`, `TP=2 · 256 GB Class`):
+Measured on standalone `spark-ernie55:v0.5.1` (`DEV_TREE=0 DEV_UNFREEZE=0 ENABLE_FLASHINDEXER=0`, unified single served model ID `ERNIE-5.5-Flash-Preview`, `KV_CACHE_MAX_BYTES=18.00 GiB`) under Enntity's DGX Spark house protocol (**`2,200 MHz` GPU ceiling** `nvidia-smi -lgc 0,2200` + **`3,000 MHz` Cortex-X925 CPU cap**, `performance` governor) using [`Enntity/sparkmodelbench`](https://github.com/Enntity/sparkmodelbench) (`b1bb59a4f9a0`, **Protocol 3 / SparkIndex 2.3**, `TP=2 · 256 GB Class`):
 
-- **SparkIndex Composite**: **`98.2 / 100.0`** (`quality 23.3/25` · `fidelity 20.0/20` · `c4 20.0/20` · `prefill 14.9/15` · `decode 12.0/12` · `concurrency 8.0/8`)
-- **RigMark Quality (12 agentic tasks)**: **`11 / 12` passed** in `327.2 s` (`4/4` coding incl. both Go `-race` & `gofmt`, `3/3` stateful tools, `3/3` evidence incl. Korean/Italian, and `security-boundary`; exploratory `statement-redact` passed public test)
-- **2-Hop Long-Context Needles (`16K-128K`)**: **`24 / 24` (`100%`)** in `112.87 s` (`6/6` at `16K`, `32K`, `64K`, `128K`)
-- **Prompt-Logprob Distribution Fidelity (`echo=true, logprobs=1`)**: **`0.94334` nats overall** (`PPL 2.57`, `51,278` tok: `1.36826` short mix, `0.61846` 32K doc, **`0` non-finite**)
-- **RigMark Single-Stream Decode (`T=0, effort=low`)**: **`99.78` `code`** · **`47.27` `prose`** · **`120.00 tok/s` `structured`** (**`15 / 15` output gates passed**)
-- **RigMark Exact-Depth Prefill & Prefix Replay (`ENABLE_FLASHINDEXER=0` exact 64-head DSA, `0` cached tokens verified)**:
-  - Cold: `8K` **`4,046.5`** · `32K` **`4,092.7`** · `64K` **`3,957.0`** · `128K` **`3,652.7`** · `256K` **`3,123.5 tok/s`**
-  - Immediate replay: `8K` `28,935.8` (`0.28 s`) · `32K` `113,913.5` (`0.29 s`, `27.8x`) · `64K` `204,854.4` (`0.32 s`) · `128K` `318,659.5` (`0.41 s`) · `256K` `435,528.2 tok/s` (`0.60 s`)
-- **Staggered C4 (`4x16K`, `400` tok, `1 s` stagger)**: **`32.81 s` median wall**, **`0.94 s` max visible gap**, `100%` complete across all rounds
-- **RigMark Concurrency (`C=1, 2, 4, 8` `code`, `256` tok/stream)**: **`66.29` / `93.77` / `142.02` / `224.01 tok/s`** aggregate (`0.24-0.75 s` stream TTFT)
+- **SparkIndex 2.3 Composite**: **`97.1 / 100.0`** (`97.1415` exact, superseding uncapped `3,003 MHz` `v0.4.5` `95.9`: `quality 22.9/25` · `fidelity 20.0/20` · `c4 19.4/20` · `prefill 14.8/15` [`9.0/9.0` cold] · `decode 12.0/12` · `concurrency 8.0/8`; `badges: {native: false, lossy: null, incomplete: null}`)
+- **RigMark Quality (12 agentic tasks)**: **`11 / 12` passed** (`12 / 12` finished cleanly in `466.4 s`: `4/4` coding incl. `go-worker-pool` `209.0 s` & `go-transfer-ledger` `125.4 s` with `-race` & `gofmt`, `3/3` stateful tools, `3/3` evidence incl. Korean/Italian, and `security-boundary`; exploratory `statement-redact` passed public test)
+- **2-Hop Long-Context Needles (`16K-128K`)**: **`24 / 24` (`100%`)** in **`103.87 s`** (`6/6` at `16K`, `32K`, `64K`, `128K`; `-9.0 s` faster than uncapped `v0.4.5`)
+- **Prompt-Logprob Distribution Fidelity (`echo=true, logprobs=1`)**: **`0.94388` nats overall** (`PPL 2.57`, `51,278` tok: `1.36893` short mix, `0.61890` 32K doc, **`0` non-finite**)
+- **RigMark Single-Stream Decode (`T=0, effort=low`, `2,200 MHz`)**: **`91.48` `code`** · **`46.80` `prose`** · **`115.50 tok/s` `structured`** (**`15 / 15` output gates passed**, **`12.0 / 12.0`**)
+- **RigMark Exact-Depth Prefill & Prefix Replay (`ENABLE_FLASHINDEXER=0` exact 64-head DSA, `0` cached tokens verified across all `15/15` cold samples)**:
+  - Cold (`9.0 / 9.0` max): `8K` **`4,438.3`** · `32K` **`4,463.8`** · `64K` **`4,267.5`** · `128K` **`3,871.4`** · `256K` **`3,254.8 tok/s`** (`+4.2%..+9.7%` faster than uncapped `3,003 MHz` `v0.4.5`)
+  - Immediate replay: `8K` `29,400.4` (`0.28 s`) · `32K` `117,467.0` (`0.28 s`) · `64K` `223,162.1` (`0.29 s`) · `128K` `367,611.8` (`0.36 s`) · `256K` **`526,476.0 tok/s`** (`0.50 s`)
+- **Staggered C4 (`4x16K`, `400` tok, `1 s` stagger)**: **`31.31 s` median wall** (`31.09 / 31.31 / 31.89 s`, `-1.50 s` vs uncapped `v0.4.5`), **`0.72 s` max visible gap** (`3.0/3.0`), `100%` complete across all rounds
+- **RigMark Concurrency (`C=1, 2, 4, 8` `code`, `256` tok/stream)**: **`68.22` / `98.15` / `138.43` / `236.53 tok/s`** aggregate (`8.0 / 8.0` max; `0.27-0.51 s` stream TTFT, `+5.6%` at `C=8` vs uncapped `v0.4.5`)
 
 ---
 
