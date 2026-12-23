@@ -4,9 +4,9 @@
 
 This document records the measured diff size against the base commit so the actual ERNIE 5.5 footprint stays visible and actionable for future rebasing.
 
-## Diff Breakdown (`19f2c20ed` -> `557722c2a`)
+## Diff Breakdown (`19f2c20ed` -> `v0.5.0` / `8f3312602` + Waves 0-6)
 
-`Dockerfile` rebuilds vLLM native extensions at `VLLM_BASE_REV=19f2c20ed` (`local-inference-lab/vllm`, ABI-matched to the `vllm/vllm-openai` base image), while the Python overlay advances to `557722c2a` (`v0.4.6`). The 354 files in `overlay/vllm/` (plus 6 removals in `overlay/deleted.txt`) consist of **two distinct layers**:
+`Dockerfile` rebuilds vLLM native extensions at `VLLM_BASE_REV=19f2c20ed` (`local-inference-lab/vllm`, ABI-matched to the `vllm/vllm-openai` base image), while the Python overlay advances through `557722c2a` (`v0.4.6`), `8f3312602` (`v0.4.7`), and the `v0.5.0` Wave 0-6 additions (`371` files in `overlay/vllm/` plus `6` removals in `overlay/deleted.txt`; `+5,144 / -435` lines across `19` overlay files since `v0.4.6`). The baseline `19f2c20ed..557722c2a` snapshot consists of **two distinct layers**:
 
 | Layer | Commit Range | Commits | Files Changed | Added / Modified / Deleted | Lines (`+` / `-`) | Notes |
 | --- | --- | ---: | ---: | :---: | ---: | --- |
