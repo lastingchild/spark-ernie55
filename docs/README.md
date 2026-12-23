@@ -6,6 +6,7 @@ All development records for this engine (images, vLLM overlay, and kernels) live
 |---|---|
 | [model.md](model.md) | Model facts — layer structure, ERNIE-specific components, weight formats, and why ds41f kernels do not fit |
 | [kernel-map.md](kernel-map.md) | Kernels running per block, source files, 8K prefill timings, and measured GB10 specs |
+| [ideal-ceiling.md](ideal-ceiling.md) | First-principles & `ds41f-1221 (TP=4)`-anchored ideal `tok/s` ceiling vs `v0.5.1` achievement (`3,003` & `2,200 MHz`) |
 | [rejected.md](rejected.md) | Tried-and-rejected attempts with reasons, and lossless verification criteria |
 | [overlay.md](overlay.md) | vLLM Python overlay (`overlay/vllm/`) diff breakdown against upstream base and rebase/plugin migration path |
 | [sessions/](sessions/) | Session logs `YYYY-MM-DD-<topic>.md` — one per session |
