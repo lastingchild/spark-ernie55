@@ -66,7 +66,12 @@ def _doorbell_kernel(out_ptr, ctrl_addr, slot_nbytes_addr, seq, nbytes):
         "st.relaxed.sys.global.u32 [$1], $4;\n\t"
         "mov.u32 $0, 0;",
         "=r,l,l,r,r",
-        [ctrl_addr, slot_nbytes_addr, nbytes, seq],
+        [
+            tl.cast(ctrl_addr, tl.int64),
+            tl.cast(slot_nbytes_addr, tl.int64),
+            nbytes,
+            seq,
+        ],
         dtype=tl.int32,
         is_pure=False,
         pack=1,
@@ -109,7 +114,7 @@ def _wait_bounded_kernel(err_ptr, f0_addr, f1_addr, seq, TIMEOUT_NS: tl.constexp
         f"L_exit:\n\t"
         f"}}",
         "=r,l,l,r",
-        [f0_addr, f1_addr, seq],
+        [tl.cast(f0_addr, tl.int64), tl.cast(f1_addr, tl.int64), seq],
         dtype=tl.int32,
         is_pure=False,
         pack=1,
@@ -441,8 +446,9 @@ def _quant_pack_fp8_dbo_kernel(
     """Single-pass FP8 quant+pack writing BOTH RDMA send_slot and own (q_mine, s_mine)."""
     row = tl.program_id(0).to(tl.int64)
     x_base = x_ptr + row * x_stride_row
-    out_q_u8 = out_addr.to(tl.pointer_type(tl.float8e4nv)) + row * (OUT_W * 4)
-    out_i32 = out_addr.to(tl.pointer_type(tl.int32)) + row * OUT_W
+    out_base = tl.cast(out_addr, tl.int64)
+    out_q_u8 = tl.cast(out_base, tl.pointer_type(tl.float8e4nv)) + row * (OUT_W * 4)
+    out_i32 = tl.cast(out_base, tl.pointer_type(tl.int32)) + row * OUT_W
     is_valid_mine = row < my_rows
     qm_base = q_mine_ptr + row * H
     q_w: tl.constexpr = H // 4
@@ -498,8 +504,9 @@ def _quant_pack_fp8_slot_kernel(
     """Fused 1x128 UE8M0 FP8 quant + pack directly into pinned RDMA send_slot."""
     row = tl.program_id(0).to(tl.int64)
     x_base = x_ptr + row * x_stride_row
-    out_q_u8 = out_addr.to(tl.pointer_type(tl.float8e4nv)) + row * (OUT_W * 4)
-    out_i32 = out_addr.to(tl.pointer_type(tl.int32)) + row * OUT_W
+    out_base = tl.cast(out_addr, tl.int64)
+    out_q_u8 = tl.cast(out_base, tl.pointer_type(tl.float8e4nv)) + row * (OUT_W * 4)
+    out_i32 = tl.cast(out_base, tl.pointer_type(tl.int32)) + row * OUT_W
     q_w: tl.constexpr = H // 4
     offs = tl.arange(0, 128)
     for sg in tl.static_range(0, S_COLS):
@@ -559,7 +566,10 @@ def _unpack_fp8_gather_slots_kernel(
         (row - local_rows) if IS_RANK0 else row,
     )
     if is_mine:
-        in_base = send_addr.to(tl.pointer_type(tl.int32)) + slot_row * IN_W
+        in_base = (
+            tl.cast(tl.cast(send_addr, tl.int64), tl.pointer_type(tl.int32))
+            + slot_row * IN_W
+        )
         q_i32_base = q_ptr + row * Q_W
         for off in tl.static_range(0, Q_W, PACK_BLOCK * 4):
             idx = off + tl.arange(0, PACK_BLOCK * 4)
@@ -684,7 +694,9 @@ def _unpack_mine_slot_kernel(
 ):
     """Unpack own valid rows from L2-hot send_slot while RDMA runs in background."""
     row = tl.program_id(0).to(tl.int64)
-    in_base = send_addr.to(tl.pointer_type(tl.int32)) + row * IN_W
+    in_base = (
+        tl.cast(tl.cast(send_addr, tl.int64), tl.pointer_type(tl.int32)) + row * IN_W
+    )
     q_base = q_ptr + row * Q_W
     for off in tl.static_range(0, Q_W, BLOCK):
         idx = off + tl.arange(0, BLOCK)

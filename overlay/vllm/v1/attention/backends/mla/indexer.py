@@ -76,7 +76,7 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
 
 @triton.jit
 def _popcount_u16_scalar(m):
-    m32 = m.to(tl.int32) & 0xFFFF
+    m32 = tl.cast(m, tl.int32) & 0xFFFF
     c1 = m32 - ((m32 >> 1) & 0x5555)
     c2 = (c1 & 0x3333) + ((c1 >> 2) & 0x3333)
     c4 = (c2 + (c2 >> 4)) & 0x0F0F

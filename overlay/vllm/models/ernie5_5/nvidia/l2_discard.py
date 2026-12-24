@@ -129,7 +129,7 @@ def warmup_l2_discard(device: torch.device) -> bool:
         scratch.data_ptr(), scratch.numel()
     )
     if total_lines >= 17:
-        for n_lines in (16, 17):
+        for n_lines in (1, 16, 17):
             grid = (min(_MAX_GRID_CTAS, triton.cdiv(n_lines, _BLOCK_LINES)),)
             _discard_l2_128b_range_kernel[grid](
                 a_begin, n_lines, BLOCK=_BLOCK_LINES, num_warps=8

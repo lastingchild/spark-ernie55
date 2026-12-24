@@ -178,7 +178,7 @@ def verify_hca_o_strip_interleaving() -> None:
     dev = torch.device("cuda:0")
     torch.manual_seed(20261228)
 
-    for my_rows in (513, 4096, 7866):
+    for my_rows in (1, 193, 513, 769, 4096, 7866):
         n_swa_flat = my_rows + 128
         n_comp_flat = max(16, (my_rows + 128) // 128 + 2)
         q_raw = torch.randn((my_rows, 64, 512), dtype=torch.bfloat16, device=dev)
@@ -238,10 +238,20 @@ def verify_hca_o_strip_interleaving() -> None:
         o_sc_st = torch.full((8, 8, aligned_m), 77, dtype=torch.int32, device=dev)
 
         _run_full(o_in_ref, o_sc_ref)
-        _run_strip(288, o_in_st, o_sc_st)
-        assert torch.equal(o_in_ref.view(torch.uint8), o_in_st.view(torch.uint8)), f"o_in diff @ {my_rows}"
-        assert torch.equal(o_sc_ref, o_sc_st), f"o_sc diff (incl tail!) @ {my_rows}"
-        print(f"\n[HCA Strip] PASS my_rows={my_rows:4d} (aligned={aligned_m}): 0-ULP bit-exact on o_in & o_sc")
+        for strip_sz in (192, 288):
+            o_in_st.fill_(1.0)
+            o_sc_st.fill_(77)
+            _run_strip(strip_sz, o_in_st, o_sc_st)
+            assert torch.equal(
+                o_in_ref.view(torch.uint8), o_in_st.view(torch.uint8)
+            ), f"o_in diff @ my_rows={my_rows}, strip={strip_sz}"
+            assert torch.equal(
+                o_sc_ref, o_sc_st
+            ), f"o_sc diff (incl tail!) @ my_rows={my_rows}, strip={strip_sz}"
+        print(
+            f"\n[HCA Strip] PASS my_rows={my_rows:4d} (aligned={aligned_m}): "
+            "0-ULP bit-exact on o_in & o_sc (strip=192, 288)"
+        )
 
         if my_rows in (4096, 7866):
             ms_full = _bench_ms(lambda: _run_full(o_in_ref, o_sc_ref))

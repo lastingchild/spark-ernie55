@@ -513,9 +513,9 @@ def warmup_flashindexer_kernels(
     _warmed_flashindexer_keys.add(key)
     weight = torch.zeros((n_head, hidden_size), dtype=torch.bfloat16, device=device)
     bias = torch.zeros((n_head,), dtype=torch.float32, device=device)
-    # Warm both 16-aligned and unaligned token counts so Triton compiles both
-    # `B` divisibility specializations at startup.
-    for tokens in (_BLOCK_M, _BLOCK_M + 1):
+    # Warm 1-token (`constexpr` scalar specialization), 16-aligned, and unaligned
+    # token counts so Triton compiles all `B` specializations at startup.
+    for tokens in (1, _BLOCK_M, _BLOCK_M + 1):
         hidden = torch.zeros((tokens, hidden_size), dtype=torch.bfloat16, device=device)
         weights = torch.ones((tokens, n_head), dtype=torch.float32, device=device)
         if use_fp4_kv:

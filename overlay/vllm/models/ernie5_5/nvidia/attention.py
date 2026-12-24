@@ -756,12 +756,15 @@ def _vha_ut_only_send_slot_kernel(
     """VHA U^T @ o writing directly to RDMA send_slot (HEAD_DIM in {256, 512})."""
     pid = tl.program_id(0).to(tl.int64)
     base_tok = pid * TOKENS_PER_CTA
-    n_tok = num_tokens.to(tl.int64)
+    n_tok = tl.cast(num_tokens, tl.int64)
     h = tl.arange(0, H)
     r = tl.arange(0, R)
     u = tl.load(u_ptr + r[:, None] * H + h[None, :])
-    send_fp8_ptr = send_addr.to(tl.pointer_type(tl.float8e4nv))
-    send_sc_ptr = (send_addr + n_tok * (R * HEAD_DIM)).to(tl.pointer_type(tl.float32))
+    send_base = tl.cast(send_addr, tl.int64)
+    send_fp8_ptr = tl.cast(send_base, tl.pointer_type(tl.float8e4nv))
+    send_sc_ptr = tl.cast(
+        send_base + n_tok * (R * HEAD_DIM), tl.pointer_type(tl.float32)
+    )
     N_BD: tl.constexpr = HEAD_DIM // 256
     N_SC: tl.constexpr = HEAD_DIM // 128
     for dt in range(TOKENS_PER_CTA):
@@ -816,8 +819,8 @@ def _vha_tp2_fp8_inv_rope_quant_noz_kernel(
     """Recomputes z_loc = (U^T @ o).bf16 in registers (deletes 12.6 GB z_local DRAM traffic)."""
     pid = tl.program_id(0).to(tl.int64)
     base_tok = pid * TOKENS_PER_CTA
-    n_tok = num_tokens.to(tl.int64)
-    n_aligned = aligned_tokens.to(tl.int64)
+    n_tok = tl.cast(num_tokens, tl.int64)
+    n_aligned = tl.cast(aligned_tokens, tl.int64)
     heads = tl.arange(0, NUM_HEADS)
     group = heads // HEADS_PER_GROUP
     head_in_group = heads % HEADS_PER_GROUP
@@ -973,8 +976,8 @@ def _vha_local64_fp8_inv_rope_quant_kernel(
     """Rank-local 64-head VHA (o + V @ (U^T @ o)) + inv-RoPE + 1x128 UE8M0 FP8 quant."""
     pid = tl.program_id(0).to(tl.int64)
     base_tok = pid * TOKENS_PER_CTA
-    n_tok = num_tokens.to(tl.int64)
-    n_aligned = aligned_tokens.to(tl.int64)
+    n_tok = tl.cast(num_tokens, tl.int64)
+    n_aligned = tl.cast(aligned_tokens, tl.int64)
     heads = tl.arange(0, NUM_HEADS)
     group = heads // HEADS_PER_GROUP
     head_in_group = heads % HEADS_PER_GROUP
@@ -1188,7 +1191,7 @@ def _vha_tp2_fp8_gated_quant_noz_kernel(
     """Fused z_local-free DSA TP2 VHA (o + V @ z) + sigmoid(gate) + UE8M0 FP8 quant."""
     pid = tl.program_id(0).to(tl.int64)
     base_tok = pid * TOKENS_PER_CTA
-    n_slice = slice_rows.to(tl.int64)
+    n_slice = tl.cast(slice_rows, tl.int64)
     heads = tl.arange(0, NUM_HEADS)
     r = tl.arange(0, RANK)
     u = tl.load(u_ptr + r[:, None] * NUM_HEADS + heads[None, :])
@@ -1282,8 +1285,8 @@ def _vha_tp2_fp8_gated_quant_hd256_noz_kernel(
     """Fused z_local-free DSA HD=256 TP2 VHA + sigmoid(gate) + DeepGEMM UE8M0 FP8 quant."""
     pid = tl.program_id(0).to(tl.int64)
     base_tok = pid * TOKENS_PER_CTA
-    n_slice = slice_rows.to(tl.int64)
-    t_off = recv_tok_offset.to(tl.int64)
+    n_slice = tl.cast(slice_rows, tl.int64)
+    t_off = tl.cast(recv_tok_offset, tl.int64)
     heads = tl.arange(0, NUM_HEADS)
     r = tl.arange(0, RANK)
     cols = tl.arange(0, 256)
@@ -6045,6 +6048,7 @@ class Ernie5_5Indexer(nn.Module):
 
 
 _warmed_c128_compress_devices: set[int] = set()
+_warmed_vha_local64_keys: set[tuple[int, torch.dtype]] = set()
 
 
 def _warmup_c128_compress_blocks_kernel() -> None:
@@ -6070,13 +6074,85 @@ def _warmup_c128_compress_blocks_kernel() -> None:
     torch.cuda.synchronize(dev)
 
 
+def _warmup_vha_local64_fp8_inv_rope_quant_kernel(cos_sin: torch.Tensor) -> None:
+    """Pre-compile all reachable strip specializations of `_vha_local64_fp8_inv_rope_quant_kernel`.
+
+    Covers `(num_tokens, aligned_tokens, osc_stride1)` across:
+    - `(1, 4, 4)`: `num_tokens == 1` (`constexpr` scalar specialization on `my_rows % strip == 1`),
+    - `(3, 4, 4)`: non-16-divisible `num_tokens` and `aligned_tokens`,
+    - `(13, 16, 16)`: non-16-divisible `num_tokens` with 16-divisible `aligned_tokens`,
+    - `(16, 16, 16)`: 16-divisible strip with 16-divisible `aligned_m`,
+    - `(16, 16, 20)`: 16-divisible interior strip with non-16-divisible `aligned_m`.
+    """
+    if not current_platform.is_cuda() or not cos_sin.is_cuda:
+        return
+    dev = cos_sin.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    key = (dev_idx, cos_sin.dtype)
+    if key in _warmed_vha_local64_keys:
+        return
+    _warmed_vha_local64_keys.add(key)
+    u_t = torch.zeros((16, 64), dtype=torch.bfloat16, device=dev)
+    v = torch.zeros((64, 16), dtype=torch.bfloat16, device=dev)
+    pos = torch.zeros((20,), dtype=torch.int64, device=dev)
+    o_buf = torch.zeros((20, 64, 512), dtype=torch.bfloat16, device=dev)
+    fp8_max = float(torch.finfo(torch.float8_e4m3fn).max)
+    for n_s, n_al_s, aligned_m in (
+        (1, 4, 4),
+        (3, 4, 4),
+        (13, 16, 16),
+        (16, 16, 16),
+        (16, 16, 20),
+    ):
+        o_cur = o_buf[:n_s]
+        o_in = torch.empty((8, aligned_m, 4096), dtype=torch.float8_e4m3fn, device=dev)
+        o_sc = torch.empty((8, 8, aligned_m), dtype=torch.int32, device=dev)
+        _vha_local64_fp8_inv_rope_quant_kernel[(triton.cdiv(n_al_s, 2),)](
+            o_cur,
+            u_t,
+            v,
+            pos[:n_s],
+            cos_sin,
+            o_in[:, :n_s, :],
+            o_sc[:, :, :n_al_s],
+            n_s,
+            n_al_s,
+            o_cur.stride(0),
+            o_cur.stride(1),
+            cos_sin.stride(0),
+            o_in.stride(0),
+            o_sc.stride(0),
+            o_sc.stride(1),
+            NUM_HEADS=64,
+            RANK=16,
+            HEADS_PER_GROUP=8,
+            HEAD_DIM=512,
+            NOPE_DIM=448,
+            HALF_ROPE=32,
+            FP8_MAX=fp8_max,
+            TOKENS_PER_CTA=2,
+            num_warps=8,
+        )
+    torch.cuda.synchronize(dev)
+
+
 def setup_fused_topk(model: nn.Module) -> None:
     """Set up every indexer's fused top-k; call once its weights are loaded."""
     vllm_config = get_current_vllm_config()
+    hca_cos_sin: torch.Tensor | None = None
     for module in model.modules():
         if isinstance(module, Ernie5_5Indexer):
             module.setup_fused_topk(vllm_config)
+        elif hca_cos_sin is None and isinstance(
+            module, Ernie5_5HCAAttentionMixin
+        ):
+            rot = getattr(module, "rotary_emb", None)
+            cs = getattr(rot, "cos_sin_cache", None)
+            if isinstance(cs, torch.Tensor) and cs.is_cuda:
+                hca_cos_sin = cs
     _warmup_c128_compress_blocks_kernel()
+    if _HCA_SP_FULL_HEADS and hca_cos_sin is not None:
+        _warmup_vha_local64_fp8_inv_rope_quant_kernel(hca_cos_sin)
 
 
 class Ernie5_5MLAAttention(MLAAttention):
