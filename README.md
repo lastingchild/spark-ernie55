@@ -35,20 +35,21 @@ Standalone vLLM + TileLang runtime for serving **`baidu/ERNIE-5.5-Flash-Preview`
 
 ## Verified TP2 Benchmarks (2× DGX Spark GB10)
 
-### SparkModelBench Protocol 3 Suite (`v0.5.1` / `2e4b98f`, `2,200 MHz` GPU / `3,000 MHz` CPU House Protocol, `ENABLE_FLASHINDEXER=0` Lossless, `1M` Context)
+### SparkModelBench Protocol 4 + Full-Features Suite (`v0.5.4` / `219b862a`, `2,200 MHz` GPU / `3,000 MHz` CPU House Protocol, `ENABLE_FLASHINDEXER=0` Lossless, `1M` Context)
 
-Measured on standalone `spark-ernie55:v0.5.1` (`DEV_TREE=0 DEV_UNFREEZE=0 ENABLE_FLASHINDEXER=0`, unified single served model ID `ERNIE-5.5-Flash-Preview`, `KV_CACHE_MAX_BYTES=18.00 GiB`) under Enntity's DGX Spark house protocol (**`2,200 MHz` GPU ceiling** `nvidia-smi -lgc 0,2200` + **`3,000 MHz` Cortex-X925 CPU cap**, `performance` governor) using [`Enntity/sparkmodelbench`](https://github.com/Enntity/sparkmodelbench) (`b1bb59a4f9a0`, **Protocol 3 / SparkIndex 2.3**, `TP=2 · 256 GB Class`):
+Measured on standalone public release [`spark-ernie55:v0.5.4`](https://github.com/lastingchild/spark-ernie55/releases/tag/v0.5.4) (`sha256:fe74ad05031bebcc13daaecbeaa26fc5a1ed31a022f354e079064c1afbaf9010`, `DEV_TREE=0 DEV_UNFREEZE=0 ENABLE_FLASHINDEXER=0`, dual-serving `ERNIE-5.5-Flash-Preview` + `ERNIE-5.5-Flash-Preview-weightless`, `KV_CACHE_MAX_BYTES=19.00 GiB`) under Enntity's DGX Spark house protocol (**`2,200 MHz` GPU ceiling** `nvidia-smi -lgc 0,2200` + **`3,000 MHz` Cortex-X925 CPU cap**, `performance` governor) using [`Enntity/sparkmodelbench`](https://github.com/Enntity/sparkmodelbench) (`736e3fdae0b8`, **Protocol 4**, `TP=2 · 256 GB Class`, [session log](docs/sessions/2026-12-24-v054-sparkmodelbench-protocol4-2200mhz.md)):
 
-- **SparkIndex 2.3 Composite**: **`97.1 / 100.0`** (`97.1415` exact, superseding uncapped `3,003 MHz` `v0.4.5` `95.9`: `quality 22.9/25` · `fidelity 20.0/20` · `c4 19.4/20` · `prefill 14.8/15` [`9.0/9.0` cold] · `decode 12.0/12` · `concurrency 8.0/8`; `badges: {native: false, lossy: null, incomplete: null}`)
-- **RigMark Quality (12 agentic tasks)**: **`11 / 12` passed** (`12 / 12` finished cleanly in `466.4 s`: `4/4` coding incl. `go-worker-pool` `209.0 s` & `go-transfer-ledger` `125.4 s` with `-race` & `gofmt`, `3/3` stateful tools, `3/3` evidence incl. Korean/Italian, and `security-boundary`; exploratory `statement-redact` passed public test)
-- **2-Hop Long-Context Needles (`16K-128K`)**: **`24 / 24` (`100%`)** in **`103.87 s`** (`6/6` at `16K`, `32K`, `64K`, `128K`; `-9.0 s` faster than uncapped `v0.4.5`)
-- **Prompt-Logprob Distribution Fidelity (`echo=true, logprobs=1`)**: **`0.94388` nats overall** (`PPL 2.57`, `51,278` tok: `1.36893` short mix, `0.61890` 32K doc, **`0` non-finite**)
-- **RigMark Single-Stream Decode (`T=0, effort=low`, `2,200 MHz`)**: **`91.48` `code`** · **`46.80` `prose`** · **`115.50 tok/s` `structured`** (**`15 / 15` output gates passed**, **`12.0 / 12.0`**)
+- **SparkIndex Composite**: **`99.1 / 100.0`** (`99.0653` exact, #1 on `ERNIE-5.5-Flash` and #1 among all `2,200 MHz` GPU-clock-capped runs across 248 leaderboard entries, superseding `v0.5.1` `98.5` [`98.5482`] and uncapped `v0.4.5` `95.9` [`95.9169`]: `quality 24.6/25` · `fidelity 20.0/20` · `c4 19.7/20` · `prefill 14.8/15` [`9.0/9.0` cold] · `decode 11.9/12` · `concurrency 8.0/8`; `badges: {native: false, lossy: null, incomplete: null, unchanged: false}`)
+- **Full-Features Capability Verification (`--capabilities ERNIE-5.5-Flash`, `capabilities.json` sealed in `SHA256SUMS`)**: **`5 / 5` probes passed** on the same running server (`text`, `chat`, `tools`, `reasoning`, and native **`1,048,575 + 1 = 1,048,576`-token `1M` context** under exact 64-head `ENABLE_FLASHINDEXER=0` DSA)
+- **RigMark Quality (12 agentic tasks, Protocol 4)**: **`12 / 12` (`100%`) passed live** in **`397.3 s`** (`-69.1 s` faster than `v0.5.1`'s `466.4 s`: `4/4` coding incl. `go-worker-pool` `106.9 s` & `go-transfer-ledger` `128.5 s`, `statement-redact` `public + hidden-1 + hidden-2` `True` in `74.3 s`, `3/3` stateful tools, `3/3` evidence incl. Korean/Italian, and `security-boundary`)
+- **2-Hop Long-Context Needles (`16K-128K`)**: **`24 / 24` (`100%`)** in **`101.22 s`** (`6/6` at `16K`, `32K`, `64K`, `128K`; `-2.65 s` vs `v0.5.1`, `-11.65 s` vs uncapped `v0.4.5`)
+- **Prompt-Logprob Distribution Fidelity (`echo=true, logprobs=1`)**: **`0.94308` nats overall** (`PPL 2.57`, `51,278` tok: `1.36893` short mix, `0.61749` 32K doc, **`0` non-finite**)
+- **RigMark Single-Stream Decode (`T=0, effort=low`, `2,200 MHz`, GLP v4 dual-serving active)**: **`90.87` `code`** · **`46.43` `prose`** · **`114.98 tok/s` `structured`** (**`15 / 15` output gates passed**, `11.9 / 12.0`)
 - **RigMark Exact-Depth Prefill & Prefix Replay (`ENABLE_FLASHINDEXER=0` exact 64-head DSA, `0` cached tokens verified across all `15/15` cold samples)**:
-  - Cold (`9.0 / 9.0` max): `8K` **`4,438.3`** · `32K` **`4,463.8`** · `64K` **`4,267.5`** · `128K` **`3,871.4`** · `256K` **`3,254.8 tok/s`** (`+4.2%..+9.7%` faster than uncapped `3,003 MHz` `v0.4.5`)
-  - Immediate replay: `8K` `29,400.4` (`0.28 s`) · `32K` `117,467.0` (`0.28 s`) · `64K` `223,162.1` (`0.29 s`) · `128K` `367,611.8` (`0.36 s`) · `256K` **`526,476.0 tok/s`** (`0.50 s`)
-- **Staggered C4 (`4x16K`, `400` tok, `1 s` stagger)**: **`31.31 s` median wall** (`31.09 / 31.31 / 31.89 s`, `-1.50 s` vs uncapped `v0.4.5`), **`0.72 s` max visible gap** (`3.0/3.0`), `100%` complete across all rounds
-- **RigMark Concurrency (`C=1, 2, 4, 8` `code`, `256` tok/stream)**: **`68.22` / `98.15` / `138.43` / `236.53 tok/s`** aggregate (`8.0 / 8.0` max; `0.27-0.51 s` stream TTFT, `+5.6%` at `C=8` vs uncapped `v0.4.5`)
+  - Cold (`9.0 / 9.0` max): `8K` **`4,447.8`** · `32K` **`4,572.7`** (`+2.4%`) · `64K` **`4,379.8`** (`+2.6%`) · `128K` **`3,975.4`** (`+2.7%`) · `256K` **`3,332.0 tok/s`** (`+2.4%` vs `v0.5.1`)
+  - Immediate replay: `8K` `30,786.6` (`0.27 s`) · `32K` `119,165.5` (`0.28 s`) · `64K` `224,089.9` (`0.29 s`) · `128K` `358,795.7` (`0.36 s`) · `256K` **`542,000.6 tok/s`** (`0.48 s`)
+- **Staggered C4 (`4x16K`, `400` tok, `1 s` stagger)**: **`30.65 s` median wall** (`31.22 / 30.54 / 30.65 s`, `-0.66 s` vs `v0.5.1` / `-2.16 s` vs uncapped `v0.4.5`), **`0.69-0.73 s` max visible gap** (`3.0/3.0`), `100%` complete across all rounds
+- **RigMark Concurrency (`C=1, 2, 4, 8` `code`, `256` tok/stream)**: **`67.61` / `98.54` / `147.23` / `219.64 tok/s`** aggregate (`8.0 / 8.0` max; peak `C=8` round **`250.0 tok/s`**, `0.27-0.51 s` stream TTFT)
 
 ---
 
