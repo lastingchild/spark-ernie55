@@ -186,7 +186,7 @@ WEIGHTLESS_STEER_MODEL=ERNIE-5.5-Flash-Preview-weightless \
 ./scripts/tp2.sh up spark-ernie55:8f3312602
 ```
 
-When `WEIGHTLESS_STEER_PATH` is set (on the CLI or in `.env.local`), `scripts/tp2.sh` mounts the GGUF read-only into both TP2 containers and exposes `ERNIE-5.5-Flash-Preview-weightless` alongside `0-ULP` bit-identical stock `ERNIE-5.5-Flash-Preview` with isolated KV prefix-cache salts (`WEIGHTLESS_STEER_ALPHA` optionally overrides `glp.alpha_default`).
+When `WEIGHTLESS_STEER_PATH` is set (on the CLI or in `.env.local`), `scripts/tp2.sh` mounts the GGUF read-only into both TP2 containers and exposes `ERNIE-5.5-Flash-Preview-weightless` alongside `0-ULP` bit-identical stock `ERNIE-5.5-Flash-Preview` with isolated KV prefix-cache salts. By default, `WEIGHTLESS_STEER_GENERATION_DEFAULTS='{"temperature":0.6,"top_p":0.95}'` applies calibrated `T=0.6, top_p=0.95` sampling defaults only to requests targeting `WEIGHTLESS_STEER_MODEL` when the caller omits them, leaving stock `ERNIE-5.5-Flash-Preview` at its upstream `generation_config.json` defaults (`T=1.0, top_p=0.95`; pass `WEIGHTLESS_STEER_GENERATION_DEFAULTS=""` to disable, or `WEIGHTLESS_STEER_ALPHA` to override `glp.alpha_default`).
 
 > **Container privileges**: `scripts/tp2.sh` runs containers with `--network=host`, `--ipc=host`, `--cap-add=IPC_LOCK`, `--ulimit=memlock=-1:-1`, and `/dev/infiniband` passthrough — required for direct ConnectX-7 RoCE/RDMA (`ibverbs` pinned memory registration), NCCL/sparknet collectives, and shared-memory IPC on GB10.
 
