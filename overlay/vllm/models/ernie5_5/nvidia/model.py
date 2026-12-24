@@ -294,6 +294,10 @@ class Ernie5_5DecoderLayer(nn.Module):
         post_mix: torch.Tensor | None = None,
         res_mix: torch.Tensor | None = None,
         residual: torch.Tensor | None = None,
+        *,
+        glp=None,
+        layer_idx: int = 0,
+        steer_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         from .sp_prefill import current_sp
 
@@ -341,6 +345,8 @@ class Ernie5_5DecoderLayer(nn.Module):
             )
 
         x = self.attn(positions, x, None)
+        if glp is not None:
+            glp.steer_attn(layer_idx, x, steer_rows)
 
         fuse_ffn_dbo = False
         emit_ffn_bf16 = True
@@ -566,6 +572,19 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
         self.hc_head_base = fp32_param(self.hc_mult)
         self.hc_head_scale = fp32_param(1)
 
+        from vllm.models.ernie5_5.glp import glp_activation_capture, glp_steering
+
+        self.glp = glp_steering(
+            config.num_hidden_layers,
+            config.hidden_size,
+            self.hc_mult,
+            max(max_num_tokens, 1024),
+        )
+        self._glp_capture = glp_activation_capture(
+            config.num_hidden_layers,
+            config.hidden_size,
+        )
+
         spec_config = vllm_config.speculative_config
         self._mtp_hidden_buffer: torch.Tensor | None = None
         if (
@@ -631,7 +650,21 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
             num_in_tokens = intermediate_tensors["hidden_states"].shape[0]
 
         l42_trim = current_l42_trim()
+        steer_rows_full = (
+            self.glp.step_rows(num_in_tokens) if self.glp is not None else None
+        )
+        cap_slot = (
+            self._glp_capture.check_armed_slot(num_in_tokens)
+            if self._glp_capture is not None
+            else -1
+        )
+        cap_vecs: list[torch.Tensor] | None = [] if cap_slot >= 0 else None
         with ernie_sp_context(num_in_tokens) as sp:
+            steer_rows = (
+                sp.slice_local(steer_rows_full)
+                if (sp is not None and steer_rows_full is not None)
+                else steer_rows_full
+            )
             if get_pp_group().is_first_rank:
                 if inputs_embeds is not None:
                     hidden_states = (
@@ -664,6 +697,12 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
                     and get_pp_group().is_last_rank
                     and self._mtp_hidden_buffer is None
                     and isinstance(layer.attn, Ernie5_5DSAAttention)
+                    and cap_vecs is None
+                    and not (
+                        self.glp is not None
+                        and self.glp.should_steer_now()
+                        and (self.end_layer - 1) in self.glp.layers
+                    )
                 ):
                     extra_pair = sp.pop_pending_mhc_add_pair()
                     residual, post_mix, res_mix, x_attn_in = (
@@ -772,8 +811,29 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
                     hidden_states = layer.ffn(x_ffn_in)
                 else:
                     hidden_states, residual, post_mix, res_mix = layer(
-                        hidden_states, positions, post_mix, res_mix, residual
+                        hidden_states,
+                        positions,
+                        post_mix,
+                        res_mix,
+                        residual,
+                        glp=self.glp,
+                        layer_idx=idx,
+                        steer_rows=steer_rows,
                     )
+                if self.glp is not None and idx in self.glp.layers:
+                    if sp is not None and self.glp.should_steer_now():
+                        sp.flush_pending_mhc_add_into(hidden_states)
+                    self.glp.steer(
+                        idx, hidden_states, residual, post_mix, res_mix, steer_rows
+                    )
+                if cap_vecs is not None and sp is None and residual is not None:
+                    last_mean = _mhc_post_mean_triton(
+                        hidden_states[-1:],
+                        residual[-1:],
+                        post_mix[-1:],
+                        res_mix[-1:],
+                    )[0]
+                    cap_vecs.append(last_mean.detach().to(torch.float32))
                 if sp is not None and idx + 1 in self.aux_hidden_state_layers:
                     sp.flush_pending_mhc_add_into(hidden_states)
                 if idx + 1 in self.aux_hidden_state_layers:
@@ -796,6 +856,12 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
                         else:
                             aux_mean = sp.gather(aux_mean)
                     aux_hidden_states.append(aux_mean)
+            if (
+                cap_vecs is not None
+                and self._glp_capture is not None
+                and len(cap_vecs) == self.config.num_hidden_layers
+            ):
+                self._glp_capture.commit_slot(cap_slot, num_in_tokens, cap_vecs)
             if residual is not None:
                 if sp is not None:
                     sp.flush_pending_mhc_add_into(hidden_states)
@@ -1547,3 +1613,9 @@ class Ernie5_5ForCausalLM(
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
+
+    @staticmethod
+    def get_model_state_cls():
+        from .model_state import Ernie5_5ModelState
+
+        return Ernie5_5ModelState

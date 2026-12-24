@@ -21,6 +21,10 @@ API_HOST="${API_HOST:-0.0.0.0}"
 API_PORT="${API_PORT:-8100}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-ERNIE-5.5-Flash-Preview}"
 LEGACY_ERNIE_ALIAS="${LEGACY_ERNIE_ALIAS:-0}"
+WEIGHTLESS_STEER_PATH="${WEIGHTLESS_STEER_PATH:-}"
+WEIGHTLESS_STEER_MODEL="${WEIGHTLESS_STEER_MODEL:-ERNIE-5.5-Flash-Preview-weightless}"
+WEIGHTLESS_STEER_ALPHA="${WEIGHTLESS_STEER_ALPHA:-}"
+WEIGHTLESS_STEER_GENERATION_DEFAULTS="${WEIGHTLESS_STEER_GENERATION_DEFAULTS:-}"
 MODEL="${MODEL:-/models/ERNIE-5.5-Flash-Preview}"
 CACHE_DIR="${CACHE_DIR:-\$HOME/.cache/spark-ernie55-jit}"
 VLLM_DEV="${VLLM_DEV:-\$HOME/vllm-dev}"
@@ -192,6 +196,15 @@ run_args=(
 if [ -n "${KV_OFFLOAD_DIR:-}" ]; then
   run_args+=(-v "$KV_OFFLOAD_DIR:/kv-offload")
 fi
+if [ -n "${WEIGHTLESS_STEER_PATH:-}" ]; then
+  run_args+=(-v "$WEIGHTLESS_STEER_PATH:/models/ernie-glp.gguf:ro")
+  env_args+=(
+    -e "WEIGHTLESS_STEER_PATH=/models/ernie-glp.gguf"
+    -e "WEIGHTLESS_STEER_MODEL=${WEIGHTLESS_STEER_MODEL}"
+  )
+  [ -n "${WEIGHTLESS_STEER_ALPHA:-}" ] && env_args+=(-e "WEIGHTLESS_STEER_ALPHA=${WEIGHTLESS_STEER_ALPHA}")
+  [ -n "${WEIGHTLESS_STEER_GENERATION_DEFAULTS:-}" ] && env_args+=(-e "WEIGHTLESS_STEER_GENERATION_DEFAULTS=${WEIGHTLESS_STEER_GENERATION_DEFAULTS}")
+fi
 for m in ${EXTRA_MOUNTS:-}; do run_args+=(-v "$m"); done
 
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.89}"
@@ -225,6 +238,13 @@ if [ "${LEGACY_ERNIE_ALIAS}" = "1" ]; then
     [ "$_m" = "ernie" ] && _has_legacy=1
   done
   [ "$_has_legacy" = "0" ] && _served_model_names+=("ernie")
+fi
+if [ -n "${WEIGHTLESS_STEER_PATH:-}" ] && [ -n "${WEIGHTLESS_STEER_MODEL:-}" ]; then
+  _has_steered=0
+  for _m in "${_served_model_names[@]}"; do
+    [ "$_m" = "$WEIGHTLESS_STEER_MODEL" ] && _has_steered=1
+  done
+  [ "$_has_steered" = "0" ] && _served_model_names+=("$WEIGHTLESS_STEER_MODEL")
 fi
 serve=(
   /models/ernie --served-model-name "${_served_model_names[@]}" --host "$API_HOST" --port "$API_PORT" --trust-remote-code
@@ -338,6 +358,9 @@ case "${1:-}" in
     fi
     for node in "$HEAD" "$WORKER"; do
       ssh "$node" "docker image inspect $image >/dev/null && test -f $MODEL/config.json"         || { echo "$node: missing $image or $MODEL" >&2; exit 1; }
+      if [ -n "${WEIGHTLESS_STEER_PATH:-}" ]; then
+        ssh "$node" "test -f $(printf '%q' "$WEIGHTLESS_STEER_PATH")" || { echo "$node: missing WEIGHTLESS_STEER_PATH=$WEIGHTLESS_STEER_PATH" >&2; exit 1; }
+      fi
       mem_total_kb="$(ssh "$node" "awk '/^MemTotal:/ {print \$2}' /proc/meminfo")"
       if [ -n "$mem_total_kb" ] && [ "$mem_total_kb" -lt 128000000 ]; then
         mem_gib="$(awk -v kb="$mem_total_kb" 'BEGIN {printf "%.1f", kb / 1048576}')"

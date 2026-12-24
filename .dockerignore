@@ -1,6 +1,7 @@
 .git
 .env.local
 tools
+glp
 README.md
 LICENSE
 NOTICE
