@@ -1201,8 +1201,13 @@ class GLPActivationCapture:
         return True
 
     def check_armed_slot(self, num_in_tokens: int) -> int:
-        if num_in_tokens < 2 or (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        if (
+            not self.is_rank0
+            or num_in_tokens < 2
+            or (
+                torch.cuda.is_available()
+                and torch.cuda.is_current_stream_capturing()
+            )
         ):
             return -1
         if not self._open_if_ready():

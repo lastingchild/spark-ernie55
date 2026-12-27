@@ -415,6 +415,8 @@ class AnthropicServingMessages(OpenAIServingChat):
             else:
                 openai_msg["content"] = content_parts  # type: ignore
         elif not tool_calls and not reasoning_parts:
+            if msg.role == "assistant":
+                openai_msg["content"] = ""
             return
 
     @classmethod
@@ -473,7 +475,7 @@ class AnthropicServingMessages(OpenAIServingChat):
     ) -> None:
         """Convert tool_result block to OpenAI format"""
         if role == "user":
-            cls._convert_user_tool_result(block, openai_messages)
+            cls._convert_user_tool_result(block, openai_messages, content_parts)
         else:
             tool_result_text = str(block.content) if block.content else ""
             content_parts.append(
@@ -482,7 +484,10 @@ class AnthropicServingMessages(OpenAIServingChat):
 
     @classmethod
     def _convert_user_tool_result(
-        cls, block, openai_messages: list[dict[str, Any]]
+        cls,
+        block,
+        openai_messages: list[dict[str, Any]],
+        content_parts: list[dict[str, Any]] | None = None,
     ) -> None:
         """Convert user tool_result with text and image support"""
         tool_text = ""
@@ -531,15 +536,19 @@ class AnthropicServingMessages(OpenAIServingChat):
         )
 
         if tool_image_urls:
-            openai_messages.append(
-                {
-                    "role": "user",
-                    "content": [  # type: ignore[dict-item]
-                        {"type": "image_url", "image_url": {"url": img}}
-                        for img in tool_image_urls
-                    ],
-                }
-            )
+            image_parts = [
+                {"type": "image_url", "image_url": {"url": img}}
+                for img in tool_image_urls
+            ]
+            if content_parts is not None:
+                content_parts.extend(image_parts)
+            else:
+                openai_messages.append(
+                    {
+                        "role": "user",
+                        "content": image_parts,  # type: ignore[dict-item]
+                    }
+                )
 
     @staticmethod
     def _convert_thinking(

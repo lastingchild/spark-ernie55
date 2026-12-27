@@ -490,6 +490,7 @@ for op_name in (
     "sigmoid_mul_fp8_quant_deepgemm",
     "sp_unpack_peer_fp8_dbo",
     "dsa_sparse_mla_extend_bf16",
+    "build_moe_w2_window_tiles",
 ):
     assert hasattr(torch.ops.ernie55_sm121, op_name), f"missing op {op_name}"
 

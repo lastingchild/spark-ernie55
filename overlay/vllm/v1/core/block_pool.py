@@ -193,7 +193,8 @@ class BlockHashToBlockMap:
             blk = self.pop(key, block_id)
             if not self._cache:
                 self._cache = {}
-            return blk
+            if blk is not None:
+                return blk
         entry = self._span_cache.pop(key, None)
         if entry is None:
             return None
@@ -225,6 +226,41 @@ class BlockHashToBlockMap:
         if not self._span_cache:
             self._span_cache = {}
         return found
+
+    def replace_block_in_spans(
+        self,
+        key: BlockHashWithGroupId,
+        src_block_id: int,
+        dst_block: KVCacheBlock,
+    ) -> bool:
+        """Replace ``src_block_id`` with ``dst_block`` inside cached spans."""
+        entry = self._span_cache.get(key)
+        if entry is None:
+            return False
+        replaced = False
+        if isinstance(entry, tuple):
+            if any(b.block_id == src_block_id for b in entry):
+                self._span_cache[key] = tuple(
+                    dst_block if b.block_id == src_block_id else b for b in entry
+                )
+                replaced = True
+        elif isinstance(entry, list):
+            new_entry: list[tuple[KVCacheBlock, ...]] = []
+            for sp in entry:
+                if any(b.block_id == src_block_id for b in sp):
+                    new_entry.append(
+                        tuple(
+                            dst_block if b.block_id == src_block_id else b for b in sp
+                        )
+                    )
+                    replaced = True
+                else:
+                    new_entry.append(sp)
+            if replaced:
+                self._span_cache[key] = new_entry
+        else:
+            self._unexpected_blocks_type(entry)
+        return replaced
 
     def __len__(self) -> int:
         return len(self._cache) + len(self._span_cache)
@@ -1047,9 +1083,40 @@ class BlockPool:
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
-        for block_hash in self._remove_cached_block_hashes(src_block):
-            # `num_tokens` only applies to the first (primary) insertion.
-            self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
+        block_hashes: list[BlockHashWithGroupId] = []
+        if src_block.block_hash is not None:
+            block_hashes.append(src_block.block_hash)
+        block_hashes.extend(
+            self.cached_block_hashes_by_block.pop(src_block.block_id, ())
+        )
+        if not block_hashes:
+            return
+
+        for block_hash in block_hashes:
+            in_span = self.cached_block_hash_to_block.replace_block_in_spans(
+                block_hash, src_block.block_id, dst_block
+            )
+            in_single = (
+                self.cached_block_hash_to_block.pop(block_hash, src_block.block_id)
+                is not None
+            )
+            if not in_span and not in_single:
+                continue
+            if dst_block.block_hash is None:
+                # `num_tokens` only applies to the first (primary) insertion.
+                dst_block.set_block_hash(block_hash, num_tokens=num_tokens)
+            elif dst_block.block_hash != block_hash:
+                self.cached_block_hashes_by_block.setdefault(
+                    dst_block.block_id, set()
+                ).add(block_hash)
+            if in_single:
+                self.cached_block_hash_to_block.insert(block_hash, dst_block)
+
+        src_block.reset_hash()
+        if not self.cached_block_hashes_by_block:
+            self.cached_block_hashes_by_block = {}
+        for cb in self._eviction_callbacks:
+            cb(src_block.block_id)
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.

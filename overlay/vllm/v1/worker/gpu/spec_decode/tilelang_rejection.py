@@ -3400,7 +3400,11 @@ def verify_tree_shard_kernel(
                     ),
                     -T.infinity(T.float32),
                 )
-                has2 = live & (blocks > 1) & (gathered_stats[row, 6] != T.float32(0))
+                has2 = (
+                    live
+                    & (blocks > 1)
+                    & (gathered_stats[row, T.min(6, 4 * blocks - 1)] != T.float32(0))
+                )
                 z2 = gathered_stats[row, T.min(6 + 1, 4 * blocks - 1)]
                 log_p2_s[node] = T.if_then_else(
                     has2,

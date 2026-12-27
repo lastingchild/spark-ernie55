@@ -170,6 +170,7 @@ class NVMeOffloadingWorker(OffloadingWorker):
         staging_bytes: int,
         n_io_threads: int,
         wave_cap: int | None = None,
+        nvme_bytes_to_use: int | None = None,
     ) -> None:
         self._blocks_per_chunk = blocks_per_chunk
         self._num_nvme_chunks = num_nvme_chunks
@@ -267,6 +268,14 @@ class NVMeOffloadingWorker(OffloadingWorker):
                 stale_removed,
             )
         nvme_total_bytes = self._num_nvme_chunks * self._chunk_stride
+        if nvme_bytes_to_use is not None and nvme_total_bytes > nvme_bytes_to_use:
+            logger.warning(
+                "NVMeOffloadingWorker (rank=%d): backing file size (%d bytes) "
+                "exceeds configured budget (%d bytes); check per-tensor page alignment",
+                self._tp_rank,
+                nvme_total_bytes,
+                nvme_bytes_to_use,
+            )
         self._fd, self._o_direct = _open_nvme_file(self._file_path, nvme_total_bytes)
         try:
             fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -742,8 +751,18 @@ class NVMeOffloadingSpec(OffloadingSpec):
         self._engine_id = config.engine_id
 
         raw_chunk_bytes = config.worker_kv_bytes_per_block * self.blocks_per_chunk
+        if getattr(config, "kv_cache_layout", None) in ("BLHNC", "BLNHC"):
+            # Block-outermost packed layout collapses to a single physical tensor.
+            num_tensors_upper = 1
+        else:
+            num_tensors_upper = max(
+                1, sum(len(g.layer_names) for g in getattr(config, "groups", ()))
+            )
         aligned_chunk_bytes = (
-            round_up(raw_chunk_bytes, _PAGE_ALIGN) if raw_chunk_bytes > 0 else 0
+            round_up(raw_chunk_bytes, _PAGE_ALIGN)
+            + (num_tensors_upper - 1) * _PAGE_ALIGN
+            if raw_chunk_bytes > 0
+            else 0
         )
         self.num_chunks = (
             self.nvme_bytes_to_use // aligned_chunk_bytes
@@ -790,5 +809,6 @@ class NVMeOffloadingSpec(OffloadingSpec):
                 staging_bytes=self.staging_bytes,
                 n_io_threads=self.n_io_threads,
                 wave_cap=self.wave_cap,
+                nvme_bytes_to_use=self.nvme_bytes_to_use,
             )
         return self._worker

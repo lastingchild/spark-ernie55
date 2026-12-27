@@ -3000,8 +3000,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         shard_metadata = None
         global_input_batch = input_batch
+        global_no_empty_think_reqs = self._consume_no_empty_think_reqs(
+            global_input_batch
+        )
         no_empty_think_reqs: list[int] | None = None
         if self.batch_sharder is not None:
+            ban_req_slots = (
+                {
+                    int(global_input_batch.idx_mapping_np[r])
+                    for r in global_no_empty_think_reqs
+                }
+                if global_no_empty_think_reqs is not None
+                else None
+            )
             input_batch.ensure_expanded_idx_mapping(self.input_buffers)
             # Shard the inputs along the batch dimension to sample in parallel
             # across TP ranks.
@@ -3015,7 +3026,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             local_logits = self.model.compute_logits_local(sample_hidden_states)
             logits = all_to_all_logits(local_logits, shard_metadata)
             logits = logits[:, : self.vocab_size]
-            no_empty_think_reqs = self._consume_no_empty_think_reqs(input_batch)
+            if ban_req_slots:
+                no_empty_think_reqs = [
+                    r
+                    for r in range(input_batch.num_reqs)
+                    if int(input_batch.idx_mapping_np[r]) in ban_req_slots
+                ] or None
         else:
             if input_batch._logits_rows_contiguous:
                 sample_hidden_states = hidden_states[
@@ -3025,7 +3041,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 sample_hidden_states = tilelang_inputs.gather_hidden_rows(
                     hidden_states, input_batch.logits_indices
                 )
-            no_empty_think_reqs = self._consume_no_empty_think_reqs(input_batch)
+            no_empty_think_reqs = global_no_empty_think_reqs
             has_ytree = input_batch._ytree_batch is not None
             has_sink_rej = self.sink is not None and self.sink.rejection
             if (

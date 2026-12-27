@@ -435,7 +435,6 @@ class KVCacheCoordinator(ABC):
                     manager._req_retained_blocks.clear()
                     manager._req_decode_frontier_blocks.clear()
                     manager._block_prefix_chain.clear()
-                    manager._req_last_chain_node.clear()
         return ok
 
     def free(self, request_id: str) -> None:

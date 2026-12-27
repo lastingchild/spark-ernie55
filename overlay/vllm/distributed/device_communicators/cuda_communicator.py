@@ -320,19 +320,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 device=self.device,
             )
 
-    @property
-    def all_reduce_capacity_bytes(self) -> int:
-        comm = getattr(self, "roce_ar_comm", None) or getattr(
-            self, "b12x_ar_comm", None
-        )
-        return (
-            int(getattr(comm, "all_reduce_capacity_bytes", 0))
-            if comm is not None
-            else 0
-        )
-
-    def _init_collectives(self) -> None:
-
         if self.use_flashinfer_allreduce and self.world_size > 1:
             self.fi_ar_comm = FlashInferAllReduce(
                 group=self.cpu_group,
@@ -468,6 +455,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 self.all2all_manager.__class__.__name__,
                 scope="global",
             )
+
+    @property
+    def all_reduce_capacity_bytes(self) -> int:
+        comm = getattr(self, "roce_ar_comm", None) or getattr(
+            self, "b12x_ar_comm", None
+        )
+        return (
+            int(getattr(comm, "all_reduce_capacity_bytes", 0))
+            if comm is not None
+            else 0
+        )
 
     def _log_all_reduce_backend_selection(self) -> None:
         """Log the all-reduce backends that are active for this group.

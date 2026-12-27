@@ -1444,13 +1444,18 @@ class OffloadingConnectorScheduler:
                     self.config.kv_group_configs, req_status.group_states
                 )
             }
-            max_boundary = min(
-                req.num_prompt_tokens,
-                req_status.max_offload_tokens or req.num_prompt_tokens,
+            max_offload_tokens = (
+                req.num_prompt_tokens
+                if req_status.max_offload_tokens is None
+                else req_status.max_offload_tokens
             )
+            max_boundary = min(req.num_prompt_tokens, max_offload_tokens)
             assert boundary > 0
             assert boundary % self.config.tokens_per_hash == 0
-            assert boundary <= max_boundary
+            if boundary > max_boundary:
+                for _, block_id, _ in entries:
+                    self._release_capture(block_id)
+                continue
 
             cow_blocks = {group_idx: block_id for group_idx, block_id, _ in entries}
             assert self._cow_source_groups.issubset(cow_blocks)

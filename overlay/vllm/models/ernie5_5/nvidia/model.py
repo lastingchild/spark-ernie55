@@ -4,6 +4,7 @@
 
 import typing
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from itertools import islice
 
 import torch
@@ -14,6 +15,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.model_executor.kernels.mhc.tilelang import (
     hc_head_fused_kernel_tilelang,
@@ -653,13 +655,27 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
         steer_rows_full = (
             self.glp.step_rows(num_in_tokens) if self.glp is not None else None
         )
-        cap_slot = (
-            self._glp_capture.check_armed_slot(num_in_tokens)
-            if self._glp_capture is not None
-            else -1
+        cap_slot = -1
+        if self._glp_capture is not None:
+            cap_slot = self._glp_capture.check_armed_slot(num_in_tokens)
+            if get_tensor_model_parallel_world_size() > 1 and not (
+                torch.cuda.is_available()
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                cap_slot = int(get_tp_group().broadcast_object(cap_slot, src=0))
+        cap_armed = cap_slot >= 0
+        cap_vecs: list[torch.Tensor] | None = (
+            []
+            if (
+                cap_armed
+                and self._glp_capture is not None
+                and self._glp_capture.is_rank0
+            )
+            else None
         )
-        cap_vecs: list[torch.Tensor] | None = [] if cap_slot >= 0 else None
-        with ernie_sp_context(num_in_tokens) as sp:
+        with (
+            nullcontext() if cap_armed else ernie_sp_context(num_in_tokens)
+        ) as sp:
             steer_rows = (
                 sp.slice_local(steer_rows_full)
                 if (sp is not None and steer_rows_full is not None)
@@ -697,7 +713,7 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
                     and get_pp_group().is_last_rank
                     and self._mtp_hidden_buffer is None
                     and isinstance(layer.attn, Ernie5_5DSAAttention)
-                    and cap_vecs is None
+                    and not cap_armed
                     and not (
                         self.glp is not None
                         and self.glp.should_steer_now()
